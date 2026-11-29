@@ -13,7 +13,7 @@ Workflow ищет `libclang.dll` в каталогах LLVM и Visual Studio, з
 
 ## Релизный запуск
 
-Workflow запускается при push числового тега в формате `1.9.1` и вручную через
+Workflow запускается при push числового тега в формате `X.Y.Z` и вручную через
 `workflow_dispatch`. Имя тега, заголовок GitHub Release, версия приложения
 и имена артефактов используют один номер без префикса `v`.
 Только запуск по тегу создаёт GitHub Release; ручной запуск собирает
@@ -36,7 +36,7 @@ dev-артефакты.
 ### Описание релиза и заметки обновления
 
 Релизные заметки берутся из одного источника: секции `CHANGELOG.md` для
-тега (`## [1.9.1] - дата`). Workflow извлекает её через
+тега (заголовок секции имеет вид `## [X.Y.Z] - дата`). Workflow извлекает её через
 `node scripts/make-update-manifest.cjs --print-notes` и записывает как описание
 GitHub Release. Бард читает версию, время публикации, описание и список
 файлов через GitHub Releases API. Для установки нужны пара
@@ -86,10 +86,14 @@ Actions ждут проверки. Подробности зафиксирова
 прогон тестов и Windows debug-сборку. Ручной запуск не требует предварительного
 `CI`.
 
-Перед тегом синхронизируйте версию штатным скриптом, проверьте diff и сборку:
+Перед тегом задайте номер релиза в переменной `$releaseVersion` и выполняйте
+все релизные команды от неё: синхронизация версии, извлечение заметок и тег
+используют один и тот же номер, поэтому достаточно изменить его в одном месте.
 
 ```powershell
-node scripts/set-version.cjs 1.9.1
+$releaseVersion = "X.Y.Z"   # номер готовящегося релиза
+
+node scripts/set-version.cjs $releaseVersion
 npm run build
 ./scripts/cargo.ps1 check --manifest-path src-tauri/Cargo.toml --locked
 ```
@@ -98,9 +102,10 @@ npm run build
 `src-tauri/tauri.conf.json` и `src/version.ts`. Также синхронизируйте версию
 корневого пакета в `package-lock.json` (верхний уровень и `packages[""]`)
 и запись пакета `ttsbard` в `src-tauri/Cargo.lock`, не меняя версии зависимостей.
-Заполните секцию `## [1.9.1]` в `CHANGELOG.md` и выполните
+Заполните в `CHANGELOG.md` секцию с заголовком `## [X.Y.Z] - дата` для номера
+`$releaseVersion` и выполните
 `./scripts/check-docs.ps1`. До отправки тега проверьте, что команда
-`node scripts/make-update-manifest.cjs --print-notes --version 1.9.1 --changelog CHANGELOG.md`
+`node scripts/make-update-manifest.cjs --print-notes --version $releaseVersion --changelog CHANGELOG.md`
 выводит текст этой секции. Полную локальную релизную сборку
 запускайте через `./scripts/build.ps1 -Mode release`.
 
@@ -108,12 +113,11 @@ npm run build
 отправить сразу: release workflow дождётся результата `CI` для того же commit
 SHA. Если `CI` завершится ошибкой, выпуск не будет собран и опубликован.
 
-Создайте и отправьте тег, указывающий на нужный commit (номер ниже — пример
-текущего релиза):
+Создайте и отправьте тег, указывающий на нужный commit:
 
 ```powershell
-git tag 1.9.1
-git push origin 1.9.1
+git tag $releaseVersion
+git push origin $releaseVersion
 ```
 
 В CI версия извлекается из имени тега и повторно применяется через
