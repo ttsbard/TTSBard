@@ -770,9 +770,10 @@ fn create_configured_windows(
                 editor_height,
             ));
         }
-        builder
+        let window = builder
             .build()
             .with_context(|| format!("failed to create window {label}"))?;
+        configure_browser_shortcuts(&window)?;
         info!(label, "Window created from config");
     }
     Ok(())
@@ -1446,6 +1447,30 @@ pub fn build_main_window_initialization_script(
     format!(
         "window.__TTSBARD_START_COMPACT__ = {start_compact};\nwindow.__TTSBARD_COMPACT_VIEW__ = \"{view_str}\";\nwindow.__TTSBARD_EDITOR_HEIGHT__ = {editor_height};"
     )
+}
+
+/// Keep browser commands available for development only, in every native window.
+pub(crate) fn configure_browser_shortcuts(window: &tauri::WebviewWindow) -> anyhow::Result<()> {
+    #[cfg(all(windows, not(debug_assertions)))]
+    window.with_webview(|webview| {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+        use windows_core::Interface;
+
+        // SAFETY: Tauri runs this closure on the thread owning the WebView2 controller.
+        let result = unsafe {
+            (|| -> windows_core::Result<()> {
+                let settings = webview.controller().CoreWebView2()?.Settings()?;
+                let settings: ICoreWebView2Settings3 = settings.cast()?;
+                settings.SetAreBrowserAcceleratorKeysEnabled(false)
+            })()
+        };
+        if let Err(error) = result {
+            tracing::error!(%error, "Failed to disable browser keyboard shortcuts");
+        }
+    })?;
+    #[cfg(any(not(windows), debug_assertions))]
+    let _ = window;
+    Ok(())
 }
 
 #[cfg(test)]

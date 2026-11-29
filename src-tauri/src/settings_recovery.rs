@@ -108,9 +108,10 @@ fn create_recovery_window(app: &tauri::App) -> anyhow::Result<()> {
         .cloned()
         .with_context(|| format!("{RECOVERY_WINDOW_LABEL} window config is missing"))?;
 
-    tauri::WebviewWindowBuilder::from_config(app.handle(), &config)
+    let window = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)
         .with_context(|| format!("failed to prepare the {RECOVERY_WINDOW_LABEL} window"))?
         .build()
         .with_context(|| format!("failed to create the {RECOVERY_WINDOW_LABEL} window"))?;
+    crate::setup::configure_browser_shortcuts(&window)?;
     Ok(())
 }
