@@ -109,3 +109,48 @@ VBAN. See [monitoring and duplicate audio](user/virtual-audio-cable.md#listen-to
 Check **Hotkeys** and conflicts with other applications. Local editor bindings
 work only in the editor; see [global/local shortcuts](user/editor.md#global-shortcuts).
 For game-only failures, see the answer above.
+
+## How to collect editor submit diagnostics
+
+If submitting text from the editor misbehaves (text is not cleared, focus is
+not restored, the submit hangs), attach the diagnostic log to your issue.
+Diagnostics are enabled manually through `settings.json`.
+
+### Enabling diagnostics
+
+1. Open **Settings → General → Folders** and click **Open** next to
+   **Configuration** — the log file `logs\ttsbard.log` lives next to
+   `settings.json`.
+2. Close the app and edit `settings.json`: in the `"logging"` section set
+
+   ```json
+   "logging": {
+     "enabled": true,
+     "level": "info",
+     "module_levels": {
+       "frontend::editor_submit": "trace"
+     }
+   }
+   ```
+
+   `enabled` must be `true`: without it nothing is written to the log file.
+   If the `"logging"` section already exists, leave the global `level` as it
+   was, keep the other `module_levels` entries and add only the
+   `frontend::editor_submit` line. Type the module name exactly as shown,
+   with two colons.
+3. Start the app and reproduce the problem once.
+4. Attach the time of the incident (or the exact submit time) and the
+   `logs\ttsbard.log` file to your issue.
+5. After collecting the log, restore the settings and restart the app.
+   If the global `level` is below `trace`, removing the
+   `"frontend::editor_submit": "trace"` line from `module_levels` is
+   enough. If you want to keep the global `level: "trace"` but disable
+   exactly this diagnostics, set `"frontend::editor_submit": "info"` —
+   this closes both the events and the warnings of this module.
+   Alternatively set `"enabled": false` back if you enabled logging only
+   for this.
+
+Changes in `settings.json` take effect after an app restart. Diagnostic
+events of the `frontend::editor_submit` module contain no user text or
+buffer contents — but no such guarantee is made for the rest of the log,
+so share it knowingly.

@@ -167,6 +167,14 @@ export function useSpellContextMenu(
     const v = view.value
     if (!v) return
 
+    // ROADMAP-145: the input lock does not stop a programmatic dispatch, so
+    // the fix must refuse it explicitly while the submit lock is held —
+    // closing like the stale-target path, so the menu cannot linger.
+    if (v.state.readOnly) {
+      closeMenu()
+      return
+    }
+
     const { word, from: storedFrom } = menuState.value
 
     const matches: Array<{ from: number; to: number; distance: number }> = []

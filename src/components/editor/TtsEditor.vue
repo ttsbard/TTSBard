@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, watch, shallowRef, computed, nextTick } from 'vue'
 import { EditorView, keymap, placeholder, drawSelection } from '@codemirror/view'
-import { EditorState, Annotation, Prec } from '@codemirror/state'
+import { Compartment, EditorState, Annotation, Prec } from '@codemirror/state'
 import { defaultKeymap, historyKeymap, history, redo, isolateHistory } from '@codemirror/commands'
 import {
   autocompletion,
@@ -34,12 +34,19 @@ const props = withDefaults(
     replacements?: Record<string, string>
     usernames?: Record<string, string>
     editorHeightPx?: string
+    /**
+     * While true the session does not accept user input (ROADMAP-145). External
+     * replacements — the submit clear, tab switches — keep working: only
+     * typing is refused.
+     */
+    locked?: boolean
   }>(),
   {
     placeholder: '',
     replacements: () => ({}),
     usernames: () => ({}),
     editorHeightPx: '340px',
+    locked: false,
   }
 )
 
@@ -54,6 +61,18 @@ const emit = defineEmits<{
 const editorRef = ref<HTMLDivElement>()
 const view = shallowRef<EditorView | null>(null)
 const ExternalUpdate = Annotation.define<boolean>()
+
+// ROADMAP-145: the input lock is a per-instance compartment, never a module
+// singleton — one editor component, one compartment, so a reconfigure always
+// targets the live view. It is configured from the current prop inside
+// createExtensions(), which every way of installing a state goes through
+// (createState, restoreEditorState, setState): a tab restored while locked
+// comes back locked without relying on the prop watcher.
+const lockCompartment = new Compartment()
+
+function lockExtensions(locked: boolean) {
+  return [EditorState.readOnly.of(locked), EditorView.editable.of(!locked)]
+}
 
 const editorSettings = useEditorSettings()
 const hotkeySettings = useHotkeysSettings()
@@ -193,6 +212,11 @@ function createKeymap() {
     {
       key: ' ',
       run: (targetView) => {
+        // ROADMAP-145: the input lock (readOnly + editable=false) blocks CM's
+        // own commands but not a programmatic dispatch, so the expansion must
+        // refuse explicitly. Returning false falls through to bindings whose
+        // commands check readOnly themselves.
+        if (targetView.state.readOnly) return false
         const doc = targetView.state.doc.toString()
         const pos = targetView.state.selection.main.head
         const beforeCursor = doc.slice(0, pos)
@@ -337,7 +361,7 @@ function createExtensions() {
     placeholder(props.placeholder),
     spellLinter,
     EditorView.lineWrapping,
-    EditorState.readOnly.of(false),
+    lockCompartment.of(lockExtensions(props.locked)),
     EditorView.domEventHandlers({
       keydown: (event, targetView) =>
         handleSpellMenuKeydown(event) || handleEditorHotkey(event, targetView),
@@ -455,6 +479,13 @@ watch(available, (val) => {
   if (!val) closeMenu()
 })
 
+// A lock change is a reconfigure, not a state replacement: the document,
+// selection and undo history stay as they are. The dispatch happens inside
+// Vue's flush, before any later key event can be delivered.
+watch(() => props.locked, (locked) => {
+  view.value?.dispatch({ effects: lockCompartment.reconfigure(lockExtensions(locked)) })
+})
+
 watch(() => editorSettings.value?.autocomplete_enabled, (enabled) => {
   if (enabled === false && view.value) closeCompletion(view.value)
 })
@@ -469,7 +500,49 @@ function focus() {
   view.value?.focus()
 }
 
-defineExpose({ focus, openSpellMenu })
+/**
+ * Whether DOM focus currently sits on this editor's text surface — the content
+ * DOM itself or its focusable scroller (a click on a locked editor can land
+ * there instead of `<body>`). Embedded interactive UI that CodeMirror places
+ * in the editor DOM but outside the scroller — the search panel input and its
+ * buttons, tooltips — keeps its own focus: it is a deliberate control, not the
+ * text surface, so the parent's post-unlock restore must leave it alone.
+ */
+function ownsDomFocus(): boolean {
+  const v = view.value
+  if (!v) return false
+  const active = document.activeElement
+  if (active === null) return false
+  return active === v.contentDOM || v.scrollDOM.contains(active)
+}
+
+interface EditorDiagnosticSummary {
+  /** The live editor session belongs to the tab the sender model came from. */
+  editor_is_sender: boolean
+  /**
+   * The live document equals the expected sender text. Only meaningful when
+   * `editor_is_sender` is true — for any other tab the comparison is against
+   * the wrong document by construction.
+   */
+  editor_matches: boolean
+}
+
+/**
+ * ROADMAP-145: a narrow, content-free summary for the parent's post-flush
+ * diagnostic comparison. The expected sender text never leaves this function:
+ * the comparison is local, and neither the live document text nor the
+ * expected text is logged or returned through IPC.
+ */
+function diagnosticSummary(senderKey: string, expectedText: string): EditorDiagnosticSummary | null {
+  const v = view.value
+  if (!v) return null
+  return {
+    editor_is_sender: props.editorKey === senderKey,
+    editor_matches: v.state.doc.toString() === expectedText,
+  }
+}
+
+defineExpose({ focus, openSpellMenu, diagnosticSummary, ownsDomFocus })
 </script>
 
 <template>

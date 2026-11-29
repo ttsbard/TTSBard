@@ -449,6 +449,11 @@ pub fn run() {
         .manage(speech_queue)
         .manage(system_font_catalog)
         .manage(model_downloads::ModelDownloadsState::default())
+        .manage(commands::editor_submit_diagnostics::EditorSubmitDiagnosticsState {
+            // Startup snapshot of settings.logging.enabled; the logging gate
+            // is immutable for the session, like the logger itself.
+            logging_file_enabled: settings.logging.enabled,
+        })
         .invoke_handler(tauri::generate_handler![
             greet,
             speak_text_raw_export,
@@ -711,6 +716,9 @@ pub fn run() {
             // Logging commands
             get_logging_settings,
             save_logging_settings,
+            // Editor submit diagnostics gate (logging is fixed at startup)
+            commands::editor_submit_diagnostics::get_editor_submit_diagnostics_enabled,
+            commands::editor_submit_diagnostics::record_editor_submit_diagnostic,
             // Localization commands
             commands::localization::get_localization,
             commands::localization::set_ui_language,

@@ -84,3 +84,22 @@ export function resolveKeepText(
       return { keepText: setting, applyQuickPolicy: true }
   }
 }
+
+/**
+ * Whether the editor must stop accepting user input while a submit is in
+ * flight (ROADMAP-145).
+ *
+ * Only when the quick policy is about to move the user out of the editor:
+ * `collapse` hides the window, `return_focus` hands focus to the previous
+ * window. Until that handoff completes the field still owns the keyboard, so
+ * keys meant for the previous window land in the document and the stale-guard
+ * in `acceptClear` then refuses to clear it. In `disabled` mode — and for the
+ * intents that keep the user in the editor (Ctrl+Enter, Ctrl+Alt+Enter) —
+ * typing continues: the user is legitimately starting the next phrase.
+ */
+export function locksEditorDuringSubmit(
+  decision: SubmitKeepDecision,
+  mode: QuickEditorMode,
+): boolean {
+  return decision.applyQuickPolicy && mode !== 'disabled'
+}

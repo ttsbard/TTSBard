@@ -23,10 +23,11 @@ import {
   useSpellContextMenu,
 } from './spellContextMenu'
 
-function makeView(text: string, cursorFrom = 0, cursorTo?: number): EditorView {
+function makeView(text: string, cursorFrom = 0, cursorTo?: number, readOnly = false): EditorView {
   const to = cursorTo ?? cursorFrom
   return {
     state: {
+      readOnly,
       doc: {
         toString: () => text,
         sliceString: (f: number, t: number) => text.slice(f, t),
@@ -164,11 +165,11 @@ describe('useSpellContextMenu', () => {
     mockForEachImpl = () => {}
   })
 
-  function setup(initialText = 'hello wrld', cursorFrom = 0, cursorTo?: number, enabledVal = true) {
+  function setup(initialText = 'hello wrld', cursorFrom = 0, cursorTo?: number, enabledVal = true, readOnly = false) {
     const viewRef = ref(null) as Ref<EditorView | null>
     const enabledRef = ref(enabledVal)
     const ctx = useSpellContextMenu(viewRef, enabledRef)
-    const view = makeView(initialText, cursorFrom, cursorTo)
+    const view = makeView(initialText, cursorFrom, cursorTo, readOnly)
     viewRef.value = view
     return { view, viewRef, enabledRef, ctx }
   }
@@ -413,6 +414,30 @@ describe('useSpellContextMenu', () => {
         changes: { from: 0, to: 4, insert: 'world' },
         selection: { anchor: 5 },
       })
+    })
+
+    // ROADMAP-145: the input lock does not stop a programmatic dispatch, so
+    // the locked editor must refuse the fix itself.
+    it('refuses to apply while the view is locked and closes the menu', () => {
+      const { view, ctx } = setup('wrld', 0, undefined, true, true)
+      ctx.menuState.value = {
+        visible: true,
+        word: 'wrld',
+        message: 'test',
+        suggestions: ['world'],
+        from: 0,
+        to: 4,
+        x: 50,
+        y: 50,
+      }
+
+      mockForEachImpl = (_state, f) => {
+        f(makeDiagnostic({ from: 0, to: 4, actions: [{ name: 'world', apply: vi.fn() }] }), 0, 4)
+      }
+
+      ctx.applySuggestion('world')
+      expect(view.dispatch).not.toHaveBeenCalled()
+      expect(ctx.menuState.value.visible).toBe(false)
     })
   })
 

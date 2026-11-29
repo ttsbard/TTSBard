@@ -7,7 +7,7 @@ use crate::soundpanel::intercept::InterceptSettings;
 use crate::soundpanel_window::update_soundpanel_appearance;
 use crate::state::AppState;
 use tauri::{AppHandle, Manager, State};
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 /// Russian conflict label for a global/main-window-local hotkey name.
 fn global_hotkey_label(name: &str) -> &'static str {
@@ -238,6 +238,11 @@ fn return_previous_hwnd_core(
     match hwnd {
         Some(hwnd) => {
             if !is_valid(hwnd) {
+                trace!(
+                    target: "frontend::editor_submit",
+                    outcome = "invalid_target",
+                    "Saved foreground HWND is no longer valid, window may have been closed"
+                );
                 warn!(
                     hwnd,
                     "Saved foreground HWND is no longer valid, window may have been closed"
@@ -246,6 +251,12 @@ fn return_previous_hwnd_core(
             }
 
             if set_foreground(hwnd) {
+                // Запрошена передача фокуса (не наблюдаемое размытие окна).
+                trace!(
+                    target: "frontend::editor_submit",
+                    outcome = "foreground_requested",
+                    "Foreground activation requested"
+                );
                 info!(
                     hwnd,
                     action = "returned_focus",
@@ -253,6 +264,11 @@ fn return_previous_hwnd_core(
                 );
                 Ok(())
             } else {
+                trace!(
+                    target: "frontend::editor_submit",
+                    outcome = "foreground_refused",
+                    "SetForegroundWindow failed (Windows foreground lock policy)"
+                );
                 // Transient failure — восстанавливаем HWND для retry,
                 // но только если другой поток не сохранил новый HWND.
                 let mut guard = state.previous_foreground_hwnd.lock();
@@ -267,6 +283,11 @@ fn return_previous_hwnd_core(
             }
         }
         None => {
+            trace!(
+                target: "frontend::editor_submit",
+                outcome = "missing_target",
+                "No saved foreground HWND to return to"
+            );
             debug!("No saved foreground HWND to return to");
             Ok(())
         }

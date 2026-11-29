@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll } from 'vitest'
 import {
   enterOutcomeLabel,
   enterOutcomeLabelCompact,
+  locksEditorDuringSubmit,
   nextQuickMode,
   resolveKeepText,
   submitActionState,
@@ -136,5 +137,49 @@ describe('resolveKeepText', () => {
   it('keep_focus always keeps text and never applies the quick policy', () => {
     expect(resolveKeepText(false, 'keep_focus')).toEqual({ keepText: true, applyQuickPolicy: false })
     expect(resolveKeepText(true, 'keep_focus')).toEqual({ keepText: true, applyQuickPolicy: false })
+  })
+})
+
+describe('locksEditorDuringSubmit', () => {
+  const intents: SubmitKeepIntent[] = ['quick', 'continue', 'keep_text', 'keep_focus']
+
+  it('locks only when the quick policy moves the user out of a non-disabled editor', () => {
+    for (const setting of [false, true]) {
+      for (const intent of intents) {
+        for (const mode of modes) {
+          const decision = resolveKeepText(setting, intent)
+          expect(locksEditorDuringSubmit(decision, mode)).toBe(
+            decision.applyQuickPolicy && mode !== 'disabled',
+          )
+        }
+      }
+    }
+  })
+
+  it('locks plain Enter and Alt+Enter in collapse and return_focus', () => {
+    for (const mode of ['collapse', 'return_focus'] as QuickEditorMode[]) {
+      expect(locksEditorDuringSubmit(resolveKeepText(false, 'quick'), mode)).toBe(true)
+      expect(locksEditorDuringSubmit(resolveKeepText(false, 'keep_text'), mode)).toBe(true)
+    }
+  })
+
+  it('never locks in disabled mode: the user keeps typing the next phrase', () => {
+    for (const intent of intents) {
+      expect(locksEditorDuringSubmit(resolveKeepText(false, intent), 'disabled')).toBe(false)
+    }
+  })
+
+  it('never locks Ctrl+Enter and Ctrl+Alt+Enter: they stay in the editor', () => {
+    for (const mode of modes) {
+      expect(locksEditorDuringSubmit(resolveKeepText(false, 'continue'), mode)).toBe(false)
+      expect(locksEditorDuringSubmit(resolveKeepText(false, 'keep_focus'), mode)).toBe(false)
+    }
+  })
+
+  it('does not depend on the keep-text setting', () => {
+    for (const mode of modes) {
+      expect(locksEditorDuringSubmit(resolveKeepText(true, 'quick'), mode))
+        .toBe(locksEditorDuringSubmit(resolveKeepText(false, 'quick'), mode))
+    }
   })
 })

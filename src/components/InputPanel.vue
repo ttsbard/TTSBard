@@ -23,6 +23,9 @@ import { useIncomingTexts } from '../composables/useIncomingTexts'
 import StatusMessage from './shared/StatusMessage.vue'
 import { useTypingBurst, type TypingConsumer } from '../composables/useTypingBurst'
 import { acceptClear, applyAiResponse } from './inputAcceptance'
+import type { EditorTab } from '../composables/useEditorTabs'
+import { createEditorSubmitDiagnostics } from '../ipc/editorSubmitDiagnostics'
+import type { PhaseMetadata, StepOutcome, SubmissionRun, InputSource } from '../ipc/editorSubmitDiagnostics'
 import { presentCommandError } from '../ipc/commandError'
 import { submitSpeech } from '../ipc/speech'
 import { deliverTwitchMessage } from '../ipc/twitchDelivery'
@@ -35,7 +38,7 @@ import {
 import { resolveEditorScopeAction } from './editor/editorScopeActions'
 import { incomingSurfaceHotkey, resolveIncomingTabTransition, type EditorHotkeyAction, type TabCycleDirection } from './editor/incomingHotkeys'
 import { Volume2, Clock, Keyboard, Twitch, ArrowDownToLine, Undo2 } from 'lucide-vue-next'
-import { enterOutcomeLabel, nextQuickMode, submitActionState, resolveKeepText } from './editor/submitAffordance'
+import { enterOutcomeLabel, locksEditorDuringSubmit, nextQuickMode, submitActionState, resolveKeepText } from './editor/submitAffordance'
 import type { SubmitKeepIntent } from './editor/submitAffordance'
 import RouteSelector from './editor/RouteSelector.vue'
 import { decodeRoutePrefix, ROUTE_ORDER } from './editor/routeDecode'
@@ -148,6 +151,17 @@ let correctionIntent = 0
 let completionIntent = 0
 let grammarIntent = 0
 const isSpeakingInFlight = ref(false)
+// ROADMAP-145: true only while a quick-policy submit is in flight and the
+// field still owns the keyboard (see handleSubmit). Released once the focus
+// handoff / hide has completed, before the history write.
+const editorLocked = ref(false)
+// Release review 2026-11-29 (D1): applying the lock turns the editor
+// contenteditable=false, so the browser drops its DOM focus to <body> and it
+// never comes back on its own when the handoff keeps the user in the window
+// (no previous window, a refused foreground switch, a failed hide — or a
+// rejected submit). `panelDisposed` keeps the unlock's focus restore
+// (restoreEditorFocusAfterUnlock) from touching a component that is gone.
+let panelDisposed = false
 const showHistory = ref(false)
 const saveStatusMessage = ref('')
 const replacements = ref<Map<string, string>>(new Map())
@@ -504,6 +518,8 @@ onMounted(async () => {
 })
 
 vueOnUnmounted(async () => {
+  panelDisposed = true
+  submitDiagnostics.dispose()
   compactResize.dispose()
   listenerScope.dispose()
   clearSubmitOutcomeTimer()
@@ -512,19 +528,62 @@ vueOnUnmounted(async () => {
   await flushTabsSave()
 })
 
-async function hideMainWindow() {
+// ROADMAP-145: structured submit diagnostics. One client per panel, dropped
+// with the panel; fire-and-forget — a diagnostics failure never touches the
+// submission path.
+const submitDiagnostics = createEditorSubmitDiagnostics()
+
+/** Safe sync snapshot: compares the editor against the CURRENT sender model
+ * text (post-clear), never the submitted phrase. Guards an absent ref, a
+ * non-function summary (test stubs) and a deleted sender; a switched editor
+ * reports editor_is_sender=false without an invented editor_matches (the
+ * comparison would run against the wrong document). Only the summary
+ * inspection is guarded: a diagnostic failure here must not surface as a
+ * submit error or a duplicate submit_result. */
+function syncMetadata(
+  editor: { diagnosticSummary?: (senderKey: string, expectedText: string) => { editor_is_sender: boolean; editor_matches: boolean } | null } | null,
+  tabs: EditorTab[],
+  senderTabId: string,
+): PhaseMetadata {
+  const senderTab = tabs.find(tab => tab.id === senderTabId)
+  const meta: PhaseMetadata = {
+    sender_exists: senderTab !== undefined,
+    model_empty: senderTab?.text === '',
+  }
+  if (!senderTab || !editor || typeof editor.diagnosticSummary !== 'function') {
+    return meta
+  }
+  try {
+    const summary = editor.diagnosticSummary(senderTabId, senderTab.text)
+    if (summary) {
+      meta.editor_is_sender = summary.editor_is_sender
+      if (summary.editor_is_sender) {
+        meta.editor_matches = summary.editor_matches
+      }
+    }
+  } catch {
+    // Diagnostic inspection failure is swallowed; the submission continues.
+  }
+  return meta
+}
+
+async function hideMainWindow(): Promise<boolean> {
   try {
     await invoke('hide_main_window')
+    return true
   } catch (e) {
     debugError('[InputPanel] Failed to hide window:', e)
+    return false
   }
 }
 
-async function recordHistory(textToRecord: string) {
+async function recordHistory(textToRecord: string): Promise<boolean> {
   try {
     await invoke('record_history', { text: textToRecord })
+    return true
   } catch {
     // silently fail
+    return false
   }
 }
 
@@ -652,13 +711,21 @@ watch(incomingAvailable, (available) => {
   }
 })
 
-async function handleSubmit(intent: SubmitKeepIntent) {
+async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'enter') {
   const currentText = text.value
   const senderTabId = activeId.value
+  // D1 ownership: capture the surface that is asking for this submit. The
+  // unlock's focus restore may only target this same tab/editor and never a
+  // surface that replaced it while the submit was pending.
+  const senderIncomingSurface = showIncomingTab.value
+  const senderEditor = editorRef.value
   const mode = editorSettings.value?.quick ?? 'disabled'
 
   if (!currentText.trim()) return
   if (isSpeakingInFlight.value) return
+
+  // `null` while the gate is disabled/unresolved: no events, no extra work.
+  const diagRun: SubmissionRun | null = submitDiagnostics.begin()
 
   clearSubmitOutcomeTimer()
   typingBurst.stop()
@@ -666,40 +733,100 @@ async function handleSubmit(intent: SubmitKeepIntent) {
 
   const decision = resolveKeepText(editorSettings.value?.keep_text_after_send ?? false, intent)
 
+  diagRun?.emit('start', {
+    intent,
+    input_source: source,
+    quick_mode: mode,
+    keep_text: decision.keepText,
+    keep_text_setting: editorSettings.value?.keep_text_after_send ?? false,
+  })
+
   const submittedDecoded = decodeRoutePrefix(currentText)
   const tabRouteAtSubmit = active.value.route
   const submitRouting = routeSubmit(submittedDecoded, tabRouteAtSubmit, defaultRouteFromSettings.value)
 
+  // ROADMAP-145: until the quick-policy handoff below completes, the window
+  // still owns the keyboard, so keys meant for the previous window land in the
+  // document and the stale-guard in acceptClear then refuses to clear it.
+  // Lock the editor first and let it apply the lock before the first IPC.
+  const lockEditor = locksEditorDuringSubmit(decision, mode)
+  let accepted = false
+  let postAcceptError = false
+
   try {
+    if (lockEditor) {
+      editorLocked.value = true
+      await nextTick()
+    }
+
     if (submitRouting.twitchOnly) {
       await deliverTwitchMessage(submitRouting.outgoingText)
     } else {
       await submitSpeech(submitRouting.outgoingText)
     }
-    await recordHistory(submittedDecoded.text)
+    accepted = true
+    diagRun?.emit('submit_result', { outcome: 'ok' })
 
+    // Pre-clear guard flags captured before acceptClear so the outcome
+    // reflects the actual guard decision, not just a post-clear snapshot.
     if (!decision.keepText) {
+      const preSender = diagRun ? tabs.value.find(tab => tab.id === senderTabId) : undefined
+      const senderExists = preSender !== undefined
+      const textUnchanged = preSender !== undefined && preSender.text === currentText
       tabs.value = acceptClear(tabs.value, senderTabId, currentText)
+      if (diagRun) {
+        const postSender = tabs.value.find(tab => tab.id === senderTabId)
+        const outcome: StepOutcome = !postSender
+          ? 'missing'
+          : textUnchanged
+            ? 'cleared'
+            : 'changed'
+        diagRun.emit('clear_result', {
+          outcome,
+          sender_exists: senderExists,
+          text_unchanged: textUnchanged,
+        })
+      }
+    } else {
+      if (diagRun) {
+        const sender = tabs.value.find(tab => tab.id === senderTabId)
+        diagRun.emit('clear_result', {
+          outcome: 'kept',
+          sender_exists: sender !== undefined,
+          text_unchanged: sender !== undefined && sender.text === currentText,
+        })
+      }
     }
 
     if (decision.applyQuickPolicy) {
       if (mode === 'collapse') {
-        await hideMainWindow()
+        const hidden = await hideMainWindow()
+        diagRun?.emit('handoff_result', { outcome: hidden ? 'ok' : 'error' })
       } else if (mode === 'return_focus') {
         try {
           await invoke('return_to_previous_window')
+          diagRun?.emit('handoff_result', { outcome: 'ok' })
         } catch (e) {
           debugError('[InputPanel] Failed to return focus:', e)
+          diagRun?.emit('handoff_result', { outcome: 'error' })
         }
+      } else if (mode === 'disabled') {
+        // 004c2: the quick policy is applied but disabled mode keeps the
+        // window — record the skipped handoff instead of emitting nothing.
+        diagRun?.emit('handoff_result', { outcome: 'skipped' })
       }
     } else {
+      diagRun?.emit('handoff_result', { outcome: 'skipped' })
       await nextTick()
       focusEditor()
     }
 
     await nextTick()
-    const senderTab = tabs.value.find(t => t.id === senderTabId)
+    if (diagRun) {
+      diagRun.emit('sync_result', syncMetadata(editorRef.value, tabs.value, senderTabId))
+    }
     if (activeId.value === senderTabId) {
+      const senderTab = tabs.value.find(t => t.id === senderTabId)
       if (senderTab?.text === '') {
         lastSubmitOutcome.value = 'accepted'
         scheduleOutcomeReset()
@@ -709,20 +836,55 @@ async function handleSubmit(intent: SubmitKeepIntent) {
       }
     }
   } catch (e) {
+    // submit_result fires once per actual IPC result: a post-accept failure
+    // (clear/handoff/sync) must not overwrite the already-emitted ok.
+    if (!accepted) {
+      diagRun?.emit('submit_result', { outcome: 'rejected' })
+    } else {
+      postAcceptError = true
+    }
     debugError('[InputPanel] Failed to speak:', e)
     showError(presentCommandError(e, t('editor.error.submit')))
     lastSubmitOutcome.value = 'error'
   } finally {
+    if (lockEditor) {
+      editorLocked.value = false
+      // D1: the unlock reconfigure lands in Vue's flush; the editor becomes
+      // focusable again only afterwards, so the restore awaits it.
+      await restoreEditorFocusAfterUnlock({
+        tabId: senderTabId,
+        incomingSurface: senderIncomingSurface,
+        editor: senderEditor,
+      })
+    }
+  }
+
+  try {
+    // History is a learning aid, not a gate (ROADMAP-145): it is recorded
+    // after the clear and the handoff, so a slow disk write delays neither.
+    if (accepted) {
+      const historyOk = await recordHistory(submittedDecoded.text)
+      diagRun?.emit('history_result', { outcome: historyOk ? 'ok' : 'error' })
+    }
+  } finally {
     isSpeakingInFlight.value = false
   }
+  diagRun?.emit('finish', {
+    outcome: accepted ? (postAcceptError ? 'error' : 'ok') : 'rejected',
+    editor_locked: editorLocked.value,
+  })
 }
 
 async function handleEnter() {
   await handleSubmit('quick')
 }
 
+function handleSpeakButton() {
+  void handleSubmit('quick', 'button')
+}
+
 async function handleSubmitContinue() {
-  await handleSubmit('continue')
+  await handleSubmit('continue', 'hotkey')
 }
 
 async function handleEsc() {
@@ -845,6 +1007,64 @@ async function focusEditor() {
   editorRef.value?.focus()
 }
 
+/**
+ * Restore the editor's DOM focus after the temporary submit lock is released
+ * (release review 2026-11-29, D1).
+ *
+ * The lock is `contenteditable=false`, which makes the browser drop DOM focus
+ * to <body>; the browser never returns it on its own. Releasing the lock is a
+ * Vue prop change, so the editor is focusable again only after the next tick.
+ *
+ * Restore only when nothing else owns focus:
+ * - `document.hasFocus()` is false once the window was hidden by a successful
+ *   `collapse`, or after a successful handoff to the previous window. Skipping
+ *   the restore keeps a background/hidden window from receiving input again —
+ *   the native window is never activated here (an element `focus()` inside a
+ *   non-active window does not raise it), and no native focus call is made.
+ * - `document.activeElement` must be the body (no element) or on this editor's
+ *   text surface: the former is the state the lock leaves behind, the latter
+ *   means a click landed on the locked editor's focusable scroller. Embedded
+ *   controls inside the editor DOM (search panel input/buttons) keep their
+ *   focus, and so does any other real control, modal or tab — a deliberate
+ *   focus move is never stolen.
+ *
+ * The submission's source identity is validated first: if the user changed
+ * tabs, opened the incoming surface, or the editor was remounted while the
+ * submit was pending, the focus the lock dropped belongs to the old surface.
+ * Restoring it into whatever mounts now would be a stale async steal, so the
+ * restore is skipped even when `document.activeElement` fell back to body.
+ *
+ * A rejected submit, a failed/no-op handoff and a failed hide all keep the
+ * window focused and the body active, so this is exactly the path that makes
+ * the editor accept the keyboard again.
+ */
+async function restoreEditorFocusAfterUnlock(sender: {
+  tabId: string
+  incomingSurface: boolean
+  editor: InstanceType<typeof TtsEditor> | null
+}): Promise<void> {
+  try {
+    if (panelDisposed) return
+    await nextTick()
+    if (panelDisposed) return
+    if (showIncomingTab.value !== sender.incomingSurface) return
+    if (activeId.value !== sender.tabId) return
+    if (editorRef.value !== sender.editor) return
+    if (!document.hasFocus()) return
+    const active = document.activeElement
+    const focusDropped =
+      active === null ||
+      active === document.body ||
+      active === document.documentElement ||
+      editorRef.value?.ownsDomFocus?.() === true
+    if (!focusDropped) return
+    await focusEditor()
+  } catch (e) {
+    // A focus restore failure must never surface as a submission error.
+    debugError('[InputPanel] Failed to restore editor focus:', e)
+  }
+}
+
 function cycleTabs(direction: TabCycleDirection) {
   if (isMono.value) {
     showIncomingTab.value = false
@@ -914,12 +1134,12 @@ async function handleEditorScopeKeydown(event: KeyboardEvent) {
     case 'submit_keep_focus':
       event.preventDefault()
       event.stopPropagation()
-      await handleSubmit('keep_focus')
+      await handleSubmit('keep_focus', 'hotkey')
       return
     case 'submit_keep_text':
       event.preventDefault()
       event.stopPropagation()
-      await handleSubmit('keep_text')
+      await handleSubmit('keep_text', 'hotkey')
       return
     case 'next_tab':
     case 'previous_tab':
@@ -1029,6 +1249,7 @@ defineExpose({ focusEditor })
             :replacements="replacementsRecord"
             :usernames="usernamesRecord"
             :editor-height-px="editorHeightPx"
+            :locked="editorLocked"
             @user-edit="onUserEdit"
             @enter="handleEnter"
             @submit-continue="handleSubmitContinue"
@@ -1119,7 +1340,7 @@ defineExpose({ focusEditor })
           :aria-busy="submitState === 'submitting'"
           :title="speakTitle"
           :aria-label="speakAriaLabel"
-          @click="handleEnter"
+          @click="handleSpeakButton"
         >
           <Twitch v-if="isTwitchOnly" :size="14" />
           <Volume2 v-else :size="14" />

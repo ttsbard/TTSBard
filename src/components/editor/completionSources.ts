@@ -1,4 +1,11 @@
-import type { Completion, CompletionContext, CompletionSource } from '@codemirror/autocomplete'
+import {
+  insertCompletionText,
+  pickedCompletion,
+  type Completion,
+  type CompletionContext,
+  type CompletionSource,
+} from '@codemirror/autocomplete'
+import { Transaction } from '@codemirror/state'
 import type { EditorView } from '@codemirror/view'
 import type { Suggestion } from '../../composables/useInputHistory'
 import type { PhraseSuggestion } from '../../composables/useTextCompletion'
@@ -52,6 +59,22 @@ export function createCompletionSources(deps: CompletionSourcesDeps): {
         options.push({
           label: w.word,
           type: 'keyword',
+          // ROADMAP-145: without an explicit apply, a pick falls through to
+          // CM's default insert, which ignores readOnly on the mouse path.
+          // ROADMAP-145: replicate applyCompletion's default string-insert
+          // path (multiple selections, pickedCompletion + input.complete)
+          // with a readOnly guard instead of falling through to CM's
+          // insert, which ignores readOnly on the mouse path.
+          apply: (view: EditorView, completion: Completion, from: number, to: number) => {
+            if (view.state.readOnly) return
+            view.dispatch({
+              ...insertCompletionText(view.state, w.word, from, to),
+              annotations: [
+                pickedCompletion.of(completion),
+                Transaction.userEvent.of('input.complete'),
+              ],
+            })
+          },
         })
       }
     } catch {
@@ -80,6 +103,7 @@ export function createCompletionSources(deps: CompletionSourcesDeps): {
               label: p.text,
               type: 'text',
               apply: (view: EditorView) => {
+                if (view.state.readOnly) return
                 const applyPos = view.state.selection.main.head
                 view.dispatch({
                   changes: { from: applyPos, insert: insertText },
@@ -111,6 +135,7 @@ export function createCompletionSources(deps: CompletionSourcesDeps): {
             type: 'class',
             detail: 'AI',
             apply: (view: EditorView) => {
+              if (view.state.readOnly) return
               const applyPos = view.state.selection.main.head
               view.dispatch({
                 changes: { from: applyPos, insert: insertText },
@@ -153,6 +178,7 @@ export function createCompletionSources(deps: CompletionSourcesDeps): {
         label: isUsername ? `%${k}` : `\\${k}`,
         detail: `→ ${v}`,
         apply: (view: EditorView, _completion: Completion, from: number, to: number) => {
+          if (view.state.readOnly) return
           const insert = v + ' '
           view.dispatch({
             changes: { from, to, insert },
