@@ -572,8 +572,10 @@ mod tests {
 
         let state = AppState::new();
 
-        let mut settings = AppSettings::default();
-        settings.ui_language = "en-GB".to_string();
+        let settings = AppSettings {
+            ui_language: "en-GB".to_string(),
+            ..AppSettings::default()
+        };
         *state.settings_cache.write() = settings;
 
         {

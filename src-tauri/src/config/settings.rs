@@ -5633,7 +5633,9 @@ mod tests {
         assert_eq!(persisted, settings);
         let restarted = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
         assert!(!restarted.load().unwrap().editor.number_conversion_enabled);
-        restarted.set_editor_number_conversion_enabled(true).unwrap();
+        restarted
+            .set_editor_number_conversion_enabled(true)
+            .unwrap();
         let restarted = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
         assert!(restarted.load().unwrap().editor.number_conversion_enabled);
         assert!(backup_files_in(&config_dir).is_empty());
