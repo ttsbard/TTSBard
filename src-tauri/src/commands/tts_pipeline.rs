@@ -64,10 +64,11 @@ pub(crate) fn preprocess_text_with_preprocessor(
     text: &str,
     preprocessor: Option<&crate::preprocessor::TextPreprocessor>,
     convert_numbers: bool,
+    ui_language: &str,
 ) -> String {
     let text = apply_replacements_with_preprocessor(text, preprocessor);
     if convert_numbers {
-        crate::preprocessor::process_numbers(&text)
+        crate::preprocessor::process_numbers_for_ui_language(&text, ui_language)
     } else {
         text
     }
@@ -429,12 +430,14 @@ fn resolve_delivery_text(snapshot: &Snapshot, original_text: &str) -> Result<Str
 
 /// Resolve both representations used by one submission: the external delivery
 /// text (replacements only) and the internal TTS text (replacements plus the
-/// optional built-in number conversion). Number conversion is captured on the
-/// snapshot so queued jobs keep the behavior chosen at submit time.
+/// optional built-in number conversion). The conversion toggle and the UI
+/// language selecting the conversion language are captured on the snapshot, so
+/// queued jobs keep the behavior chosen at submit time even if the settings
+/// change afterwards.
 fn resolve_tts_text(snapshot: &Snapshot, original_text: &str) -> Result<(String, String), String> {
     let delivery_text = resolve_delivery_text(snapshot, original_text)?;
     let tts_text = if snapshot.number_conversion_enabled {
-        crate::preprocessor::process_numbers(&delivery_text)
+        crate::preprocessor::process_numbers_for_ui_language(&delivery_text, &snapshot.ui_language)
     } else {
         delivery_text.clone()
     };
@@ -554,11 +557,21 @@ pub async fn prepare_speech(
 
 /// 1. Этап предварительной подготовки текста (препроцессор + замена чисел)
 pub fn preprocess_text(state: &AppState, text: &str) -> String {
-    let convert_numbers = state.settings_cache.read().editor.number_conversion_enabled;
+    // Capture the toggle and the UI language together, then release the
+    // settings guard before the (potentially heavier) replacement and
+    // conversion work; no settings lock is held across preprocessing.
+    let (convert_numbers, ui_language) = {
+        let settings = state.settings_cache.read();
+        (
+            settings.editor.number_conversion_enabled,
+            settings.ui_language.clone(),
+        )
+    };
     preprocess_text_with_preprocessor(
         text,
         state.editor.get_preprocessor().as_ref(),
         convert_numbers,
+        &ui_language,
     )
 }
 
@@ -843,6 +856,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(skip_twitch, skip_webview),
             ai_enabled,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),
@@ -996,7 +1010,7 @@ mod tests {
         );
         assert!(!delivery.contains("пять"));
 
-        let tts = preprocess_text_with_preprocessor(input, Some(&preprocessor), true);
+        let tts = preprocess_text_with_preprocessor(input, Some(&preprocessor), true, "ru");
         assert_eq!(tts, "У меня пять яблок");
         assert!(!tts.contains('5'));
     }
@@ -1011,7 +1025,8 @@ mod tests {
         let delivery = resolve_delivery_text(&snapshot, r"\count яблок").unwrap();
         assert_eq!(delivery, "5 яблок");
 
-        let tts = preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), true);
+        let tts =
+            preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), true, "ru");
         assert_eq!(tts, "пять яблок");
     }
 
@@ -1052,6 +1067,111 @@ mod tests {
         assert_eq!(tts, "пять яблок");
     }
 
+    /// Snapshot-driven TTS text converts numbers to English words for an
+    /// English UI language (including regional tags) while the external
+    /// delivery text keeps digits.
+    #[test]
+    fn tts_text_conversion_follows_english_ui_language() {
+        let preprocessor = make_preprocessor(&[("count", "5")], &[]);
+
+        for tag in ["en", "en-GB", "EN"] {
+            let mut snapshot =
+                snapshot_with_preprocessor(false, false, false, preprocessor.clone());
+            snapshot.ui_language = tag.into();
+
+            let (delivery, tts) = resolve_tts_text(&snapshot, r"\count apples").unwrap();
+            assert_eq!(delivery, "5 apples", "delivery keeps digits for {tag}");
+            assert_eq!(tts, "five apples", "tts text must convert for {tag}");
+        }
+    }
+
+    /// An unsupported UI language keeps digits unchanged even with conversion
+    /// enabled: no silent fallback to Russian or English.
+    #[test]
+    fn tts_text_unsupported_ui_language_keeps_digits() {
+        let preprocessor = make_preprocessor(&[("count", "5")], &[]);
+
+        for tag in ["pt-BR", "de", ""] {
+            let mut snapshot =
+                snapshot_with_preprocessor(false, false, false, preprocessor.clone());
+            snapshot.ui_language = tag.into();
+
+            let (_, tts) = resolve_tts_text(&snapshot, r"\count apples").unwrap();
+            assert_eq!(
+                tts, "5 apples",
+                "unsupported language {tag:?} must keep digits in tts text"
+            );
+        }
+    }
+
+    /// A queued snapshot keeps its captured UI language even if the source
+    /// snapshot's language changes afterwards.
+    #[test]
+    fn tts_text_uses_captured_ui_language() {
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.ui_language = "en".into();
+        let queued = snapshot.clone();
+
+        snapshot.ui_language = "ru".into();
+
+        let (_, tts) = resolve_tts_text(&queued, "5 apples").unwrap();
+        assert_eq!(
+            tts, "five apples",
+            "queued snapshot must retain the language captured at submit time"
+        );
+        let (_, tts) = resolve_tts_text(&snapshot, "5 яблок").unwrap();
+        assert_eq!(tts, "пять яблок");
+    }
+
+    /// Incoming-server and OCR preparation: the snapshot-driven TTS text
+    /// follows the captured UI language (English on/off, unsupported
+    /// languages unchanged) while the external delivery text keeps digits and
+    /// the existing routing behavior — an incoming leading `!` stays literal
+    /// in both representations.
+    #[test]
+    fn incoming_and_ocr_preparation_follow_captured_language() {
+        let preprocessor = make_preprocessor(&[("count", "5")], &[]);
+
+        for source in [SubmissionSource::Server, SubmissionSource::Ocr] {
+            // Conversion enabled: English interface converts, an unsupported
+            // interface language keeps digits. `DeliveryPolicy::incoming` is
+            // the policy `accept_external_text` submits with, so the leading
+            // `!` is literal content and must never be stripped.
+            for (tag, expected_tts) in [("en", "!!five apples"), ("pt-BR", "!!5 apples")] {
+                let mut snapshot =
+                    snapshot_with_preprocessor(false, false, false, preprocessor.clone());
+                snapshot.source = source;
+                snapshot.delivery = DeliveryPolicy::incoming(true, true);
+                snapshot.ui_language = tag.into();
+
+                let (delivery, tts) = resolve_tts_text(&snapshot, r"!!\count apples").unwrap();
+                assert_eq!(
+                    delivery, "!!5 apples",
+                    "delivery keeps digits and the literal prefix for {source:?}/{tag}"
+                );
+                assert_eq!(
+                    tts, expected_tts,
+                    "tts text must follow the captured language for {source:?}/{tag}"
+                );
+            }
+
+            // Conversion disabled: even an English interface keeps digits.
+            let mut snapshot =
+                snapshot_with_preprocessor(false, false, false, preprocessor.clone());
+            snapshot.source = source;
+            snapshot.delivery = DeliveryPolicy::incoming(true, true);
+            snapshot.ui_language = "en".into();
+            snapshot.number_conversion_enabled = false;
+
+            let (delivery, tts) = resolve_tts_text(&snapshot, r"!!\count apples").unwrap();
+            assert_eq!(delivery, "!!5 apples");
+            assert_eq!(
+                tts, "!!5 apples",
+                "disabled conversion must keep digits for {source:?}"
+            );
+        }
+    }
+
     /// The legacy preprocessing helper applies replacements in both modes but
     /// converts digits only when the captured setting allows it.
     #[test]
@@ -1059,12 +1179,33 @@ mod tests {
         let preprocessor = make_preprocessor(&[("count", "5")], &[]);
 
         assert_eq!(
-            preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), true),
+            preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), true, "ru"),
             "пять яблок"
         );
         assert_eq!(
-            preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), false),
+            preprocess_text_with_preprocessor(r"\count яблок", Some(&preprocessor), false, "ru"),
             "5 яблок"
+        );
+    }
+
+    /// The legacy preprocessing helper follows the UI language: English
+    /// interface converts to English words, an unsupported interface language
+    /// keeps digits even with conversion enabled.
+    #[test]
+    fn legacy_preprocess_follows_ui_language() {
+        let preprocessor = make_preprocessor(&[("count", "5")], &[]);
+
+        assert_eq!(
+            preprocess_text_with_preprocessor(r"\count apples", Some(&preprocessor), true, "en"),
+            "five apples"
+        );
+        assert_eq!(
+            preprocess_text_with_preprocessor(r"\count apples", Some(&preprocessor), true, "en-GB"),
+            "five apples"
+        );
+        assert_eq!(
+            preprocess_text_with_preprocessor(r"\count apples", Some(&preprocessor), true, "pt-BR"),
+            "5 apples"
         );
     }
 
@@ -1334,6 +1475,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(false, false),
             ai_enabled: false,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),
@@ -1353,6 +1495,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(false, false),
             ai_enabled: false,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),

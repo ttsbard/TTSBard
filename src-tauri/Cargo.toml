@@ -129,6 +129,8 @@ governor = "0.6"
 
 # Russian number to text conversion
 russian_numbers = "0.2.0"
+# English number to text conversion (cardinal integers only; see preprocessor::numbers)
+num2words = "1.2"
 
 # Timing attack prevention
 rand = "0.10"

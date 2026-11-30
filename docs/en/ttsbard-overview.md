@@ -92,8 +92,10 @@ See [audio output controls](user/audio-outputs.md).
 
 **Quick insert** expands short codes to phrases/names from your lists.
 See [quick insert](user/editor.md#quick-insert).
-**Number preparation** converts numbers to Russian words with agreement.
-It is on by default; turn it off in Editor settings to pass digits to the speech engine;
+**Number preparation** converts numbers to words following the interface
+language (English or Russian); other interface languages keep digits.
+It is off for new profiles and can be toggled in Editor settings to pass
+digits to the speech engine;
 see [number conversion](user/editor.md#number-conversion).
 **RUAccent** locally places Russian stress and distinguishes homographs
 (for example castle/lock: `за́мок`/`замо́к`). It supports Silero/Piper,
@@ -159,10 +161,11 @@ Windows 10/11, light/dark themes, window color/transparency and installed system
 interface fonts are supported. Editor font is independent; extra title-bar
 window buttons can be hidden. English/Russian interface changes apply after
 restart. Add external [language packs](user/language-packs.md) without rebuilding.
-Interface translations do not add text-processing languages. Offline spelling,
-number conversion and RUAccent are Russian-only; default AI correction
-instructions also target Russian. Digits become Russian words before AI/TTS,
-even with an English voice. Speech languages depend on the provider/voice;
+Interface translations do not add text-processing languages. Offline spelling
+and RUAccent are Russian-only; default AI correction
+instructions also target Russian. Number conversion follows the interface
+language (English or Russian words; other languages keep digits) and runs
+before AI/TTS. Speech languages depend on the provider/voice;
 OCR languages depend on the model and OCR does not translate text. See
 [language limitations](user/guide.md#language-support).
 Open configuration/data folders, move models/cache with progress and recover

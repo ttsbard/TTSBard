@@ -207,13 +207,16 @@ TTS languages depend on the provider and voice; OCR languages depend on the
 installed model pack. The OCR pack in [this guide](ocr.md) declares Russian
 and English and does not translate text.
 
-Built-in [spell checking](editor.md#spellchecking), [number conversion](editor.md#number-conversion)
-and [RUAccent](ruaccent.md) currently support Russian only. Number conversion
-runs before AI correction and synthesis, even with an English interface or
-voice: for example, `123` becomes `сто двадцать три`. To preserve English
-pronunciation, type numbers as English words or turn off **Settings → Editor →
-Convert numbers to words** to pass digits to the speech engine. Conversion is
-on by default. AI correction may change numbers independently of this setting.
+Built-in [spell checking](editor.md#spellchecking) and [RUAccent](ruaccent.md)
+currently support Russian only. [Number conversion](editor.md#number-conversion)
+follows the interface language: with an English interface numbers become
+English words, with a Russian interface they become Russian words (`123`
+becomes `сто двадцать три`), and any other interface language leaves digits
+unchanged. Conversion runs before AI correction and synthesis. To pass digits
+to the speech engine instead, turn off **Settings → Editor → Convert numbers
+to words**. Conversion is off for new profiles; existing profiles keep their
+choice (legacy files without the setting keep it on). AI correction may change
+numbers independently of this setting.
 
 The default [AI correction prompt](ai-text.md) also targets Russian; replace it
 with instructions for your language before using correction. The separate

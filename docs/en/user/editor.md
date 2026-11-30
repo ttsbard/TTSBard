@@ -162,7 +162,8 @@ Minimizing does not stop speech or integrations.
 ## Text processing
 
 Basic preparation resolves route prefixes, expands quick inserts and, when
-enabled, converts numbers to Russian words with grammatical agreement. [AI](ai-text.md) and
+enabled, converts numbers to words following the interface language
+(English or Russian). [AI](ai-text.md) and
 [RUAccent](ruaccent.md) are additional steps.
 
 ### Sending prefixes
@@ -214,7 +215,7 @@ Configure replacement/username lists under **Quick insert**.
 
 ### Number conversion
 
-Russian number conversion agrees with the following word:
+With a Russian interface, conversion agrees with the following word:
 
 | Input | Result |
 |---|---|
@@ -225,13 +226,23 @@ Russian number conversion agrees with the following word:
 | `123` | `сто двадцать три` |
 | `-10` | `минус десять` |
 
-Conversion uses Russian words regardless of the interface or voice language
-and runs before AI correction and TTS. For example, `123` in English text
-still becomes `сто двадцать три`. Type numbers as English words when needed.
+With an English interface, including regional tags such as `en-GB`, the same
+digits become English words:
+
+| Input | Result |
+|---|---|
+| `I have 5 apples` | `I have five apples` |
+| `123` | `one hundred twenty-three` |
+| `-10` | `minus ten` |
+
+Conversion follows the selected interface language, not the voice, and runs
+before AI correction and TTS. The language of the text itself is not detected.
+Any other interface language leaves numbers unchanged.
 
 You can turn the built-in conversion off with **Convert numbers to words**
-under **Settings → Editor**, directly below the font card. It is on by
-default, including for existing settings files, and the choice persists
+under **Settings → Editor**, directly below the font card. It is off for new
+profiles. Existing profiles keep their choice; legacy files without this
+setting retain enabled conversion. The choice persists
 between launches. Disabling it skips only this conversion: quick-insert
 replacements, routes, [AI correction](ai-text.md) and [RUAccent](ruaccent.md)
 still apply. Digits produced by replacements also skip this conversion.
@@ -240,7 +251,7 @@ AI may still convert numbers according to its prompt.
 
 Gender adjustment for 1 and 2 uses a heuristic based on the next word's ending;
 it can be wrong. Other words are left unchanged: this is not full grammatical
-inflection. English number-to-word conversion is not provided.
+inflection.
 
 ## Spellchecking
 

@@ -20,9 +20,11 @@ Prompt field. For correction in another language, use **AI: correct** or
 automatic correction with your own Prompt. AI continuation requests the same
 language as its context.
 
-Before automatic AI correction, TTSBard converts digits to Russian words.
-Your Prompt does not disable that earlier step. For English speech, type
-numbers as English words; see [language limitations](guide.md#language-support).
+Before automatic AI correction, TTSBard may convert digits to words following
+the selected interface language: English or Russian only; other interface
+languages keep digits. This optional step is controlled by **Settings →
+Editor → Convert numbers to words**, and your Prompt does not disable it when
+enabled. See [language limitations](guide.md#language-support).
 
 ## Available features
 
@@ -47,7 +49,8 @@ as long as the selected AI provider is configured.
 
 1. Resolve the [phrase route](editor.md#phrase-route) and remove its control
    prefix. Twitch only does not create a synthesis job.
-2. Apply quick replacements and convert numbers to Russian words.
+2. Apply quick replacements and, when enabled, convert numbers to words
+   following the interface language (English or Russian only).
 3. If enabled, send prepared text and Prompt to the selected AI provider.
 4. Apply [RUAccent](ruaccent.md) for supported providers if enabled, then synthesize.
 

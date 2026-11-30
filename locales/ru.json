@@ -256,7 +256,7 @@
     "settings.editor.autocomplete_enabled": "Показывать подсказки автодополнения",
     "settings.editor.autocomplete_enabled.hint": "Всплывающий список слов, фраз и AI-продолжений. При отключении статистика слов и фраз продолжает накапливаться",
     "settings.editor.number_conversion": "Преобразовывать числа в слова",
-    "settings.editor.number_conversion.hint": "Перед озвучкой: «123» → «сто двадцать три».",
+    "settings.editor.number_conversion.hint": "Перед озвучкой числа преобразуются в слова по выбранному языку интерфейса: только русский или английский. Другие языки остаются цифрами. Пример для русского: «123» → «сто двадцать три».",
     "settings.editor.typing.title": "Состояние набора",
     "settings.editor.typing.desc": "Передаётся в VTube Studio и WebView.",
     "settings.editor.typing.label": "Время бездействия, мс",

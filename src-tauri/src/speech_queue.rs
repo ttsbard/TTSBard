@@ -170,6 +170,10 @@ pub struct Snapshot {
     pub delivery: DeliveryPolicy,
     pub ai_enabled: bool,
     pub number_conversion_enabled: bool,
+    /// UI language captured at submit time. Selects the number conversion
+    /// language (`ru`/`en` primaries; anything else keeps digits unchanged)
+    /// and stays stable for a queued job if the setting changes later.
+    pub ui_language: String,
     pub audio_effects: AudioEffectsSettings,
     pub dsp: DspSettings,
     pub audio: AudioSettings,
@@ -1058,6 +1062,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(false, false),
             ai_enabled: false,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),
@@ -2801,6 +2806,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(false, false),
             ai_enabled: true,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),
@@ -3546,6 +3552,7 @@ mod tests {
             delivery: DeliveryPolicy::editor(true, false),
             ai_enabled: true,
             number_conversion_enabled: true,
+            ui_language: "ru".into(),
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             audio: AudioSettings::default(),

@@ -2001,7 +2001,12 @@ impl Default for AppSettings {
             audio_effects: AudioEffectsSettings::default(),
             dsp: DspSettings::default(),
             hotkey_enabled: true,
-            editor: EditorSettings::default(),
+            // Russian-only conversion is opt-in for new profiles. Keep
+            // EditorSettings' deserialization defaults for legacy profiles.
+            editor: EditorSettings {
+                number_conversion_enabled: false,
+                ..EditorSettings::default()
+            },
             theme: Theme::Dark,
             ui_font_family: default_ui_font_family(),
             ui_font_size_px: UI_FONT_SIZE_DEFAULT_PX,
@@ -5609,6 +5614,8 @@ mod tests {
         let settings = SettingsManager::load_from_disk(&config_dir)
             .expect("a missing settings file is the ordinary first-run path");
 
+        assert!(!settings.editor.number_conversion_enabled);
+
         // First-run settings are the defaults plus a fresh access token.
         let mut expected = AppSettings::default();
         let token = settings
@@ -5624,6 +5631,11 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap())
                 .expect("first run must persist parseable defaults");
         assert_eq!(persisted, settings);
+        let restarted = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
+        assert!(!restarted.load().unwrap().editor.number_conversion_enabled);
+        restarted.set_editor_number_conversion_enabled(true).unwrap();
+        let restarted = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
+        assert!(restarted.load().unwrap().editor.number_conversion_enabled);
         assert!(backup_files_in(&config_dir).is_empty());
 
         let _ = std::fs::remove_dir_all(&config_dir);

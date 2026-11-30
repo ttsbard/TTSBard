@@ -2,7 +2,7 @@ mod numbers;
 mod prefix;
 mod replacer;
 
-pub use numbers::process_numbers;
+pub use numbers::process_numbers_for_ui_language;
 pub use prefix::parse_prefix;
 pub use replacer::TextPreprocessor;
 
