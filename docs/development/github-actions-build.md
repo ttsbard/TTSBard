@@ -107,7 +107,9 @@ npm run build
 `./scripts/check-docs.ps1`. До отправки тега проверьте, что команда
 `node scripts/make-update-manifest.cjs --print-notes --version $releaseVersion --changelog CHANGELOG.md`
 выводит текст этой секции. Полную локальную релизную сборку
-запускайте через `./scripts/build.ps1 -Mode release`.
+запускайте через `./scripts/build.ps1 -Mode release`. Краткий PDF-обзор при
+патч-повышении версии не перевыпускается; политика описана в
+[«Сборка краткого PDF на двух языках»](README.md#сборка-краткого-pdf-на-двух-языках).
 
 После одобрения и создания коммита версии сначала отправьте ветку. Тег можно
 отправить сразу: release workflow дождётся результата `CI` для того же commit

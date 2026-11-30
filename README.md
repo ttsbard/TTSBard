@@ -45,7 +45,7 @@ hiding is optional. Starting it again restores the existing instance.
 | **Interface languages** | English and Russian; add your own translation with a language pack. |
 | **Screen OCR** | Extract text from a selected screen area for speech or editing. |
 | **[LunaTranslator](https://github.com/HIllya51/LunaTranslator) integration** | Receive text from games and other apps through LunaTranslator, using the clipboard, screen capture or game engine hooks. |
-| **Russian text** | RUAccent places stress marks and resolves pronunciation ambiguities in Russian words; a separate feature converts numbers to Russian words. |
+| **Russian text** | RUAccent places stress marks and resolves pronunciation ambiguities in Russian words; a separate optional feature converts numbers to words in the interface language (English or Russian). |
 | **Sound panel** | Assign sound sets to a keyboard grid; open with a hotkey and trigger a sound by key. |
 | **OBS** | Display phrases as a stream overlay. |
 | **Incoming text** | Receive text from other apps over HTTP for speech; a web form supports input through a browser, Steam Overlay or another device on the local network. |
@@ -69,13 +69,15 @@ See the [product overview](docs/en/ttsbard-overview.md),
   administrator. See the [FAQ](docs/en/faq.md).
 - Select **Settings → General → Language** and restart for an English interface.
   This does not change the speech language.
-- **Language limitations:** built-in offline spell checking and number-to-word
-  conversion currently support Russian only. RUAccent handles Russian stress
+- **Language limitations:** built-in offline spell checking currently supports
+  Russian only. Number-to-word conversion follows the selected interface
+  language: English or Russian only; other interface languages leave digits
+  unchanged, and it is off for new profiles. RUAccent handles Russian stress
   and pronunciation with Silero and Piper; it does not check spelling.
   The default AI correction prompt also targets Russian; replace it for another
-  language. **AI: grammar** uses its own fixed Russian instruction. Digits become
-  Russian words before AI/TTS, even with an English voice, when number conversion
-  is enabled. Turn it off under **Settings → Editor → Convert numbers to words**
+  language. **AI: grammar** uses its own fixed Russian instruction. When number
+  conversion is enabled, digits become words in the interface language before
+  AI/TTS. Turn it off under **Settings → Editor → Convert numbers to words**
   to pass digits to the speech engine. AI correction may still convert numbers.
   See [language limitations](docs/en/user/guide.md#language-support).
   Available speech languages
@@ -168,7 +170,7 @@ TTSBard — Windows-приложение для общения с помощью
 | **Язык интерфейса** | Русский и английский интерфейс; возможность создать и подключить собственный перевод. |
 | **OCR экрана** | Распознавание текста из выделенной области экрана для озвучивания или редактирования. |
 | **Интеграция с [LunaTranslator](https://github.com/HIllya51/LunaTranslator)** | Получение текста из игр и других программ через LunaTranslator для озвучивания в TTSBard: буфер обмена, захват экрана и подключение к игровым движкам. |
-| **Русский текст** | RUAccent для расстановки ударений и выбора произношения слов вроде «за́мок» и «замо́к»; преобразование чисел в слова. |
+| **Русский текст** | RUAccent для расстановки ударений и выбора произношения слов вроде «за́мок» и «замо́к»; необязательное преобразование чисел в слова по языку интерфейса (русский или английский). |
 | **Звуковая панель (саундпад)** | Свои наборы звуков на сетке клавиш. Панель вызывается горячей клавишей, затем нужный звук запускается нажатием назначенной клавиши. |
 | **OBS** | Текстовый оверлей с репликами для трансляции. |
 | **Входящий текст** | Приём текста из других приложений по HTTP для озвучивания; веб-форма для ввода через браузер, Steam Overlay или другое устройство в локальной сети. |
@@ -197,15 +199,18 @@ TTSBard — Windows-приложение для общения с помощью
 - Если горячие клавиши или вызов окна не работают в игре, попробуйте запустить
   TTSBard от имени администратора — особенно если сама игра запущена с такими правами.
 - Приложение работает на Windows 10 и 11.
-- **Языковые ограничения:** встроенная локальная проверка орфографии и
-  преобразование чисел в слова сейчас поддерживают только русский язык.
-  RUAccent обрабатывает ударения и произношение русского текста для Silero
-  и Piper; орфографию он не проверяет. Стандартный промт AI-коррекции также
-  рассчитан на русский; для другого языка замените его. **AI: грамматика**
-  использует свою фиксированную русскую инструкцию. Цифры преобразуются в
-  русские слова до AI/TTS даже при английском голосе, если включено преобразование
-  чисел. Отключите **Настройки → Редактор → Преобразовывать числа в слова**, чтобы
-  передавать цифры движку речи. AI-коррекция всё ещё может преобразовывать числа.
+- **Языковые ограничения:** встроенная локальная проверка орфографии
+  сейчас поддерживает только русский язык. Преобразование чисел в слова
+  следует выбранному языку интерфейса: русский или английский; другие языки
+  интерфейса оставляют цифры без изменений, а в новых профилях преобразование
+  выключено. RUAccent обрабатывает ударения и произношение русского текста
+  для Silero и Piper; орфографию он не проверяет. Стандартный промт
+  AI-коррекции также рассчитан на русский; для другого языка замените его.
+  **AI: грамматика** использует свою фиксированную русскую инструкцию.
+  При включённом преобразовании числа становятся словами по языку интерфейса
+  до AI/TTS. Отключите **Настройки → Редактор → Преобразовывать числа в слова**,
+  чтобы передавать цифры движку речи. AI-коррекция всё ещё может
+  преобразовывать числа.
   См. [языковые ограничения](docs/ru/user/guide.md#поддержка-языков).
   Языки озвучивания зависят от выбранного TTS-провайдера
   и голоса; смена языка интерфейса не добавляет поддержку других языков
