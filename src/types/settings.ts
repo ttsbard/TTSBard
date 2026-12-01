@@ -196,6 +196,12 @@ export interface TtsProviderInfoDto {
   runtime_status?: string
 }
 
+/** Per-model Piper synthesis settings (ROADMAP-146), keyed by provider ID. */
+export interface PiperModelSettingsDto {
+  sentence_split: boolean
+  pause_ms: number
+}
+
 export interface TtsSettingsDto {
   provider: TtsProviderType
   provider_id: string | null
@@ -207,6 +213,7 @@ export interface TtsSettingsDto {
   elevenlabs: ElevenLabsSettingsDto
   telegram: TelegramTtsSettingsDto
   network: NetworkSettingsDto
+  piper_models?: Record<string, PiperModelSettingsDto>
 }
 
 // ============================================================================

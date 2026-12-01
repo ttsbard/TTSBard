@@ -1,4 +1,5 @@
 use crate::ai::AiProvider;
+use crate::config::PiperModelSettings;
 use crate::events::{AppEvent, TwitchEvent};
 use crate::secret_log;
 use crate::stress::packs::RuAccentPackDescriptor;
@@ -9,7 +10,7 @@ use crate::tts::{
     fish::FishTts,
     local_http_server::LocalHttpServerTts,
     openai::OpenAiTts,
-    piper::runtime::LocalModelTts,
+    piper::runtime::{LocalModelTts, PiperSynthesisSettings},
     piper::scanner::{
         discover_piper_models, merge_piper_roots, scan_piper_models_root, PiperModelDescriptor,
     },
@@ -25,7 +26,7 @@ use crate::tts::{
     TtsProvider, TtsProviderType,
 };
 use parking_lot::{Mutex, RwLock};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -775,14 +776,61 @@ impl AppState {
         let descriptors = merge_piper_roots(per_root);
 
         let saved_id = self.settings_cache.read().tts.provider_id.clone();
-        let count = reconcile_piper_registry(
-            &mut self.tts_registry.lock(),
-            &descriptors,
-            saved_id.as_deref(),
-        );
+        let count = self.reconcile_piper_registry_locked(&descriptors, saved_id.as_deref());
 
         info!(count = count, "Piper provider registration complete");
         count
+    }
+
+    /// Reconcile the Piper registry with the given descriptors under the
+    /// registry lock. The persisted-settings snapshot is read from the shared
+    /// cache INSIDE the lock, so an apply that completed before this scan can
+    /// never be rolled back by a stale snapshot taken earlier (ROADMAP-146
+    /// review): every engine is (re)created with the settings the cache holds
+    /// at reconcile time.
+    fn reconcile_piper_registry_locked(
+        &self,
+        descriptors: &[PiperModelDescriptor],
+        saved_id: Option<&str>,
+    ) -> usize {
+        let mut registry = self.tts_registry.lock();
+        let piper_settings = self.settings_cache.read().tts.piper_models.clone();
+        reconcile_piper_registry(&mut registry, &descriptors, saved_id, &piper_settings)
+    }
+
+    /// Apply the CURRENT persisted synthesis settings (ROADMAP-146) to the
+    /// live Piper engine with the given provider ID. Called by the settings
+    /// command AFTER its durable write: the runtime follows the persisted
+    /// cache state, never the command input. The shared cache is read inside
+    /// the registry lock, so two concurrent commands (persist A, persist B,
+    /// apply B, apply A) cannot roll back the newer write — both applies read
+    /// the latest persisted snapshot. Guards are never held across an await:
+    /// the command awaits the persist before calling this sync method. A
+    /// missing registry entry (model disappeared) is not an error — the
+    /// record stays in settings.json and is applied when the model is
+    /// discovered again. Returns whether a live Piper engine received the
+    /// settings.
+    pub fn apply_piper_model_settings(&self, provider_id: &str) -> bool {
+        let registry = self.tts_registry.lock();
+        let synthesis = PiperSynthesisSettings::from_model_settings(
+            self.settings_cache
+                .read()
+                .tts
+                .piper_models
+                .get(provider_id)
+                .cloned()
+                .unwrap_or_default(),
+        );
+        match registry.get(provider_id) {
+            Some(entry) => match &entry.provider {
+                TtsProvider::Piper(tts) => {
+                    tts.set_synthesis_settings(synthesis);
+                    true
+                }
+                _ => false,
+            },
+            None => false,
+        }
     }
 
     /// Discover and register Pocket TTS packages across the same shared model
@@ -985,10 +1033,15 @@ fn reconcile_pocket_registry(
 /// active model clears the selection, so the saved-or-first fallback runs only
 /// when nothing is active anymore: it never overrides a live built-in or
 /// remaining Piper selection.
+///
+/// Persisted per-model synthesis settings (ROADMAP-146) are applied to every
+/// (re)created engine, so a refresh cannot drop them; models without a stored
+/// record start from the shared defaults.
 fn reconcile_piper_registry(
     registry: &mut TtsProviderRegistry,
     descriptors: &[PiperModelDescriptor],
     saved_id: Option<&str>,
+    piper_settings: &BTreeMap<String, PiperModelSettings>,
 ) -> usize {
     let discovered: std::collections::HashSet<&str> = descriptors
         .iter()
@@ -1007,10 +1060,13 @@ fn reconcile_piper_registry(
     }
 
     for desc in descriptors {
+        let synthesis = piper_settings.get(&desc.id).cloned().unwrap_or_default();
+        let tts = LocalModelTts::from_descriptor(desc);
+        tts.set_synthesis_settings(PiperSynthesisSettings::from_model_settings(synthesis));
         registry.add_or_replace(TtsProviderEntry {
             id: desc.id.clone(),
             display_name: desc.display_name.clone(),
-            provider: TtsProvider::Piper(Arc::new(LocalModelTts::from_descriptor(desc))),
+            provider: TtsProvider::Piper(Arc::new(tts)),
         });
     }
 
@@ -1968,7 +2024,7 @@ mod tests {
             piper_test_descriptor("local-piper:amy", "Amy v2"),
             piper_test_descriptor("local-piper:giga", "Giga"),
         ];
-        let count = reconcile_piper_registry(&mut registry, &descriptors, None);
+        let count = reconcile_piper_registry(&mut registry, &descriptors, None, &BTreeMap::new());
 
         assert_eq!(count, 2);
         assert_eq!(
@@ -1980,6 +2036,133 @@ mod tests {
         assert!(registry.get("openai").is_some());
         // Non-Piper providers are never touched by a Piper rescan.
         assert_eq!(registry.active_id(), Some("openai"));
+    }
+
+    /// A rescan re-applies persisted per-model synthesis settings (ROADMAP-146)
+    /// to the freshly created engines and leaves models without a record on
+    /// the shared defaults.
+    #[test]
+    fn piper_refresh_applies_persisted_synthesis_settings_to_engines() {
+        let mut registry = TtsProviderRegistry::new();
+        let descriptors = vec![
+            piper_test_descriptor("local-piper:amy", "Amy"),
+            piper_test_descriptor("local-piper:giga", "Giga"),
+        ];
+        let mut settings = BTreeMap::new();
+        settings.insert(
+            "local-piper:amy".to_string(),
+            PiperModelSettings {
+                sentence_split: false,
+                pause_ms: 250,
+            },
+        );
+
+        reconcile_piper_registry(&mut registry, &descriptors, None, &settings);
+
+        let engine = match &registry.get("local-piper:amy").unwrap().provider {
+            TtsProvider::Piper(tts) => tts.clone(),
+            _ => panic!("amy must be a Piper engine"),
+        };
+        assert_eq!(
+            engine.synthesis_settings(),
+            PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 250,
+            }
+        );
+
+        let engine = match &registry.get("local-piper:giga").unwrap().provider {
+            TtsProvider::Piper(tts) => tts.clone(),
+            _ => panic!("giga must be a Piper engine"),
+        };
+        assert_eq!(
+            engine.synthesis_settings(),
+            PiperSynthesisSettings::default(),
+            "a model without a stored record starts from defaults"
+        );
+    }
+
+    /// Deterministic regression for the ROADMAP-146 review race: a later
+    /// apply driven by an older command (persist A, persist B, apply B,
+    /// apply A) and a stale scan/reconcile must never roll back the newer
+    /// persisted value, because both read the shared cache inside the
+    /// registry lock.
+    #[test]
+    fn stale_apply_and_stale_scan_cannot_roll_back_newer_persisted_settings() {
+        let state = AppState::new();
+        {
+            let mut reg = state.tts_registry.lock();
+            reg.add_or_replace(piper_entry("local-piper:amy", "Amy"));
+        }
+        let amy_settings = |state: &AppState| match &state
+            .tts_registry
+            .lock()
+            .get("local-piper:amy")
+            .unwrap()
+            .provider
+        {
+            TtsProvider::Piper(tts) => tts.synthesis_settings(),
+            _ => panic!("amy must be a Piper engine"),
+        };
+
+        // Command A: its persist landed in the shared cache...
+        state.settings_cache.write().tts.piper_models.insert(
+            "local-piper:amy".to_string(),
+            PiperModelSettings {
+                sentence_split: false,
+                pause_ms: 100,
+            },
+        );
+        // ...and its apply runs first.
+        assert!(state.apply_piper_model_settings("local-piper:amy"));
+        assert_eq!(
+            amy_settings(&state),
+            PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 100,
+            }
+        );
+
+        // Command B: its persist lands later; command A's apply is still
+        // pending and runs after command B's apply. Both applies take the
+        // current cache value, so the runtime must end on B — never rolled
+        // back to A by the older command's apply.
+        state.settings_cache.write().tts.piper_models.insert(
+            "local-piper:amy".to_string(),
+            PiperModelSettings {
+                sentence_split: true,
+                pause_ms: 400,
+            },
+        );
+        assert!(state.apply_piper_model_settings("local-piper:amy")); // apply B
+        assert!(state.apply_piper_model_settings("local-piper:amy")); // late apply A
+        assert_eq!(
+            amy_settings(&state),
+            PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 400,
+            },
+            "the late apply of command A must read the newer persisted snapshot"
+        );
+
+        // Stale scan: the engine is replaced under the registry lock, and
+        // the snapshot is read from the current cache inside that lock, so
+        // the recreated engine keeps the newest persisted settings.
+        let descriptors = vec![piper_test_descriptor("local-piper:amy", "Amy v2")];
+        let count = state.reconcile_piper_registry_locked(&descriptors, None);
+        assert_eq!(count, 1);
+        assert_eq!(
+            amy_settings(&state),
+            PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 400,
+            },
+            "a rescan must not roll back persisted settings to defaults"
+        );
+
+        // A record for a provider without a live engine still persists
+        // (handled by the settings write); apply simply reports no engine.
+        assert!(!state.apply_piper_model_settings("local-piper:vanished"));
     }
 
     #[test]
@@ -1994,7 +2177,12 @@ mod tests {
             piper_test_descriptor("local-piper:giga", "Giga v2"),
         ];
         // A different saved ID must not steal the live selection.
-        reconcile_piper_registry(&mut registry, &descriptors, Some("local-piper:amy"));
+        reconcile_piper_registry(
+            &mut registry,
+            &descriptors,
+            Some("local-piper:amy"),
+            &BTreeMap::new(),
+        );
 
         assert_eq!(registry.active_id(), Some("local-piper:giga"));
         assert_eq!(
@@ -2010,7 +2198,12 @@ mod tests {
         registry.select("local-piper:gone").unwrap();
 
         let descriptors = vec![piper_test_descriptor("local-piper:giga", "Giga")];
-        let count = reconcile_piper_registry(&mut registry, &descriptors, Some("local-piper:gone"));
+        let count = reconcile_piper_registry(
+            &mut registry,
+            &descriptors,
+            Some("local-piper:gone"),
+            &BTreeMap::new(),
+        );
 
         assert_eq!(count, 1);
         assert!(registry.get("local-piper:gone").is_none());
@@ -2024,7 +2217,7 @@ mod tests {
         registry.add_or_replace(piper_entry("local-piper:amy", "Amy"));
         registry.select("openai").unwrap();
 
-        let count = reconcile_piper_registry(&mut registry, &[], None);
+        let count = reconcile_piper_registry(&mut registry, &[], None, &BTreeMap::new());
 
         assert_eq!(count, 0);
         assert!(registry.get("local-piper:amy").is_none());

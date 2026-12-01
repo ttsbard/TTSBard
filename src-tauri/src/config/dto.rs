@@ -559,6 +559,43 @@ impl From<TelegramTtsSettingsDto> for TelegramTtsSettings {
     }
 }
 
+/// Per-model Piper synthesis settings DTO (ROADMAP-146). Mirrors
+/// [`crate::config::settings::PiperModelSettings`]; field-level serde defaults
+/// keep legacy frontend payloads without the fields deserializable.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PiperModelSettingsDto {
+    #[serde(default = "default_piper_sentence_split_dto")]
+    pub sentence_split: bool,
+    #[serde(default = "default_piper_pause_ms_dto")]
+    pub pause_ms: u32,
+}
+
+fn default_piper_sentence_split_dto() -> bool {
+    crate::config::settings::DEFAULT_PIPER_SENTENCE_SPLIT
+}
+
+fn default_piper_pause_ms_dto() -> u32 {
+    crate::config::settings::DEFAULT_PIPER_PAUSE_MS
+}
+
+impl From<crate::config::settings::PiperModelSettings> for PiperModelSettingsDto {
+    fn from(s: crate::config::settings::PiperModelSettings) -> Self {
+        Self {
+            sentence_split: s.sentence_split,
+            pause_ms: s.pause_ms,
+        }
+    }
+}
+
+impl From<PiperModelSettingsDto> for crate::config::settings::PiperModelSettings {
+    fn from(dto: PiperModelSettingsDto) -> Self {
+        Self {
+            sentence_split: dto.sentence_split,
+            pause_ms: dto.pause_ms,
+        }
+    }
+}
+
 /// TTS settings DTO
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TtsSettingsDto {
@@ -579,6 +616,10 @@ pub struct TtsSettingsDto {
     /// omitted). Derived from `TtsSettings::visible_provider_ids` on output.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visible_provider_ids: Vec<String>,
+    /// Piper per-model synthesis settings keyed by provider ID (ROADMAP-146).
+    /// Empty map serializes as omitted; absent on legacy payloads → defaults.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub piper_models: std::collections::BTreeMap<String, PiperModelSettingsDto>,
 }
 
 impl From<TtsSettings> for TtsSettingsDto {
@@ -594,6 +635,11 @@ impl From<TtsSettings> for TtsSettingsDto {
             provider_id: s.provider_id,
             providers: Vec::new(),
             visible_provider_ids: s.visible_provider_ids,
+            piper_models: s
+                .piper_models
+                .into_iter()
+                .map(|(id, settings)| (id, settings.into()))
+                .collect(),
         }
     }
 }
@@ -610,6 +656,11 @@ impl From<TtsSettingsDto> for TtsSettings {
             network: dto.network.into(),
             provider_id: dto.provider_id,
             visible_provider_ids: dto.visible_provider_ids,
+            piper_models: dto
+                .piper_models
+                .into_iter()
+                .map(|(id, settings)| (id, settings.into()))
+                .collect(),
         }
     }
 }
@@ -1815,6 +1866,15 @@ mod tests {
                 runtime_status: Some("Ready".into()),
             }],
             visible_provider_ids: vec![],
+            piper_models: [(
+                "local-piper:en_US-amy-medium".to_string(),
+                PiperModelSettingsDto {
+                    sentence_split: true,
+                    pause_ms: 150,
+                },
+            )]
+            .into_iter()
+            .collect(),
         };
 
         let webview = WebViewSettingsDto {
@@ -2265,6 +2325,7 @@ mod tests {
                 runtime_status: None,
             }],
             visible_provider_ids: vec![],
+            piper_models: std::collections::BTreeMap::new(),
         };
 
         let webview = WebViewSettingsDto {
@@ -2741,6 +2802,101 @@ mod tests {
         );
         let back: TtsSettings = dto.into();
         assert_eq!(back.visible_provider_ids, settings.visible_provider_ids);
+    }
+
+    /// Backward-compat: a TtsSettingsDto without `piper_models` deserializes
+    /// to an empty map (ROADMAP-146); per-model values round-trip for two
+    /// independent models through TtsSettings -> DTO -> TtsSettings.
+    #[test]
+    fn tts_settings_dto_piper_models_legacy_and_round_trip() {
+        let old_json = r#"{
+            "provider": "openai",
+            "openai": { "api_key": null, "voice": "alloy", "proxy_host": null, "proxy_port": null, "use_proxy": false },
+            "local": { "url": "http://127.0.0.1:8124" },
+            "telegram": { "api_id": null, "proxy_mode": "none", "voices": [], "current_voice_id": "" },
+            "network": { "proxy": { "proxy_url": null }, "mtproxy": { "host": null, "port": 8888, "secret": null, "dc_id": null } }
+        }"#;
+        let dto: TtsSettingsDto =
+            serde_json::from_str(old_json).expect("legacy TtsSettingsDto must deserialize");
+        assert!(dto.piper_models.is_empty());
+        assert!(TtsSettings::from(dto).piper_models.is_empty());
+
+        let settings = TtsSettings {
+            piper_models: [
+                (
+                    "local-piper:amy".to_string(),
+                    crate::config::settings::PiperModelSettings {
+                        sentence_split: false,
+                        pause_ms: 250,
+                    },
+                ),
+                (
+                    "local-piper:giga".to_string(),
+                    crate::config::settings::PiperModelSettings {
+                        sentence_split: true,
+                        pause_ms: 700,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let dto: TtsSettingsDto = settings.clone().into();
+        assert_eq!(dto.piper_models.len(), 2);
+        assert_eq!(
+            dto.piper_models.get("local-piper:amy").unwrap().pause_ms,
+            250
+        );
+        assert!(
+            !dto.piper_models
+                .get("local-piper:amy")
+                .unwrap()
+                .sentence_split
+        );
+        assert_eq!(
+            TtsSettings::from(dto).piper_models,
+            settings.piper_models,
+            "per-model values must survive TtsSettings -> DTO -> TtsSettings"
+        );
+    }
+
+    /// An empty `piper_models` map serializes as omitted (same wire rule as
+    /// `visible_provider_ids`); a non-empty map is present with both fields.
+    #[test]
+    fn tts_settings_dto_piper_models_wire_shape() {
+        let empty = TtsSettingsDto::from(TtsSettings::default());
+        let value = serde_json::to_value(&empty).unwrap();
+        assert!(
+            value.get("piper_models").is_none(),
+            "empty piper_models must be omitted from the wire"
+        );
+
+        let with_entry = TtsSettingsDto {
+            piper_models: [(
+                "local-piper:amy".to_string(),
+                PiperModelSettingsDto {
+                    sentence_split: true,
+                    pause_ms: 150,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..TtsSettingsDto::from(TtsSettings::default())
+        };
+        let value = serde_json::to_value(&with_entry).unwrap();
+        assert_eq!(
+            value["piper_models"]["local-piper:amy"],
+            serde_json::json!({ "sentence_split": true, "pause_ms": 150 })
+        );
+
+        // Partial legacy DTO payload gains the agreed defaults.
+        let partial: PiperModelSettingsDto = serde_json::from_str(r#"{"pause_ms": 40}"#).unwrap();
+        assert!(partial.sentence_split);
+        assert_eq!(partial.pause_ms, 40);
+        let all_default: PiperModelSettingsDto = serde_json::from_str("{}").unwrap();
+        assert!(all_default.sentence_split);
+        assert_eq!(all_default.pause_ms, 0);
     }
 
     /// `ElevenLabsSettingsDto::default()` mirrors `ElevenLabsSettings::default()`

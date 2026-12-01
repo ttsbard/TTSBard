@@ -97,7 +97,13 @@
         "active": false,
         "runtime_status": "Ready"
       }
-    ]
+    ],
+    "piper_models": {
+      "local-piper:en_US-amy-medium": {
+        "sentence_split": true,
+        "pause_ms": 150
+      }
+    }
   },
   "webview": {
     "enabled": true,

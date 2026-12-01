@@ -335,6 +335,92 @@ struct ModelConfig {
     phoneme_id_map: HashMap<String, Vec<i64>>,
 }
 
+/// Synthesis options for one Piper model (ROADMAP-146), applied to the live
+/// engine without reloading ONNX. Defaults follow the agreed roadmap decision
+/// (sentence split ON, extra pause 0 ms) and intentionally change the
+/// synthesis granularity for existing profiles; `sentence_split == false`
+/// restores the pre-146 path exactly: join with single spaces, one inference
+/// call, pause ignored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PiperSynthesisSettings {
+    /// Synthesize each non-empty eSpeak segment separately. `false` restores
+    /// the pre-146 behavior: join with single spaces, one inference call;
+    /// `pause_ms` is ignored but the stored value is kept.
+    pub sentence_split: bool,
+    /// Extra silence in milliseconds between sentences, on top of the
+    /// model's own inter-sentence silence. 0 adds nothing.
+    pub pause_ms: u32,
+}
+
+impl Default for PiperSynthesisSettings {
+    fn default() -> Self {
+        Self {
+            sentence_split: crate::config::DEFAULT_PIPER_SENTENCE_SPLIT,
+            pause_ms: crate::config::DEFAULT_PIPER_PAUSE_MS,
+        }
+    }
+}
+
+impl PiperSynthesisSettings {
+    pub fn from_model_settings(settings: crate::config::PiperModelSettings) -> Self {
+        Self {
+            sentence_split: settings.sentence_split,
+            pause_ms: settings.pause_ms.clamp(
+                crate::config::PIPER_PAUSE_MS_MIN,
+                crate::config::PIPER_PAUSE_MS_MAX,
+            ),
+        }
+    }
+}
+
+/// Frames of extra inter-sentence silence for one synthesis run: rounded
+/// sample count of `pause_ms` at `sample_rate`.
+fn piper_pause_frames(sample_rate: u32, pause_ms: u32) -> usize {
+    (f64::from(sample_rate) * f64::from(pause_ms) / 1000.0).round() as usize
+}
+
+/// Synthesize phonemized eSpeak segments into PCM samples.
+///
+/// Legacy path (`sentence_split == false`): join segments with single spaces
+/// and run exactly one inference call. Sentence path: trim and drop empty
+/// segments, run one inference per remaining segment, and insert
+/// `piper_pause_frames` zeros only between synthesized segments — never
+/// leading or trailing. The fixed final post-roll is appended once, in both
+/// modes. `infer` is the injectable ONNX call so tests can count and record
+/// invocations without a real model.
+fn synthesize_phoneme_segments(
+    segments: &[String],
+    sample_rate: u32,
+    settings: &PiperSynthesisSettings,
+    mut infer: impl FnMut(&str) -> Result<Vec<f32>, PiperRuntimeError>,
+) -> Result<Vec<f32>, PiperRuntimeError> {
+    let mut samples;
+    if settings.sentence_split {
+        let pause_frames = piper_pause_frames(sample_rate, settings.pause_ms);
+        samples = Vec::new();
+        let mut synthesized_any = false;
+        for segment in segments {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            if synthesized_any {
+                samples.extend(std::iter::repeat_n(0.0f32, pause_frames));
+            }
+            synthesized_any = true;
+            samples.extend(infer(segment)?);
+        }
+    } else {
+        let joined = segments.join(" ");
+        samples = infer(&joined)?;
+    }
+
+    const POST_ROLL_MS: u32 = 250;
+    let post_roll_frames = (sample_rate as usize * POST_ROLL_MS as usize) / 1000;
+    samples.extend(std::iter::repeat_n(0.0f32, post_roll_frames));
+    Ok(samples)
+}
+
 struct ModelState {
     session: Session,
     config: ModelConfig,
@@ -347,6 +433,8 @@ pub struct LocalModelTts {
     model: Arc<Mutex<Option<ModelState>>>,
     provider_id: String,
     display_name: String,
+    /// Live synthesis settings; one snapshot is taken per synthesis run.
+    synthesis_settings: Arc<Mutex<PiperSynthesisSettings>>,
 }
 
 impl std::fmt::Debug for LocalModelTts {
@@ -357,6 +445,7 @@ impl std::fmt::Debug for LocalModelTts {
             .field("model", &"<lazy>")
             .field("provider_id", &self.provider_id)
             .field("display_name", &self.display_name)
+            .field("synthesis_settings", &"<live>")
             .finish()
     }
 }
@@ -435,6 +524,7 @@ impl LocalModelTts {
             model: Arc::new(Mutex::new(None)),
             provider_id: String::new(),
             display_name: String::new(),
+            synthesis_settings: Arc::new(Mutex::new(PiperSynthesisSettings::default())),
         }
     }
 
@@ -445,7 +535,21 @@ impl LocalModelTts {
             model: Arc::new(Mutex::new(None)),
             provider_id: descriptor.id.clone(),
             display_name: descriptor.display_name.clone(),
+            synthesis_settings: Arc::new(Mutex::new(PiperSynthesisSettings::default())),
         }
+    }
+
+    /// Replace the live synthesis settings (ROADMAP-146). The next synthesis
+    /// run takes a fresh snapshot, so a change never alters a run already in
+    /// progress and requires no ONNX reload or app restart.
+    pub fn set_synthesis_settings(&self, settings: PiperSynthesisSettings) {
+        *self.synthesis_settings.lock().unwrap() = settings;
+    }
+
+    /// Current live synthesis settings (test/inspection helper).
+    #[cfg(test)]
+    pub fn synthesis_settings(&self) -> PiperSynthesisSettings {
+        *self.synthesis_settings.lock().unwrap()
     }
 
     fn ensure_loaded(&self) -> Result<(), PiperRuntimeError> {
@@ -601,6 +705,10 @@ impl LocalModelTts {
     fn synthesize_blocking(&self, text: &str) -> Result<Vec<u8>, String> {
         self.ensure_loaded().map_err(|e| e.to_string())?;
 
+        // One settings snapshot per synthesis run (ROADMAP-146): a settings
+        // change during synthesis affects only the next run.
+        let synthesis_settings = *self.synthesis_settings.lock().unwrap();
+
         let (voice, noise_scale, length_scale, noise_w, sample_rate) = {
             let guard = self.model.lock().unwrap();
             let state = guard
@@ -615,30 +723,27 @@ impl LocalModelTts {
             )
         };
 
-        let phonemes = espeak_rs::text_to_phonemes(text, &voice, None)
-            .map_err(|e| format!("Phonemization failed: {}", e))?
-            .join(" ");
+        let segments = espeak_rs::text_to_phonemes(text, &voice, None)
+            .map_err(|e| format!("Phonemization failed: {}", e))?;
 
-        let mut samples = {
+        let samples = {
             let mut guard = self.model.lock().unwrap();
             let state = guard
                 .as_mut()
                 .ok_or_else(|| PiperRuntimeError::NotLoaded.to_string())?;
-            Self::run_inference(
-                &mut state.session,
-                &state.config,
-                &phonemes,
-                noise_scale,
-                length_scale,
-                noise_w,
-                None,
-            )
+            synthesize_phoneme_segments(&segments, sample_rate, &synthesis_settings, |phonemes| {
+                Self::run_inference(
+                    &mut state.session,
+                    &state.config,
+                    phonemes,
+                    noise_scale,
+                    length_scale,
+                    noise_w,
+                    None,
+                )
+            })
             .map_err(|e| e.to_string())?
         };
-
-        const POST_ROLL_MS: u32 = 250;
-        let post_roll_frames = (sample_rate as usize * POST_ROLL_MS as usize) / 1000;
-        samples.extend(std::iter::repeat_n(0.0f32, post_roll_frames));
 
         encode_wav(&samples, sample_rate, 1).map_err(|e| format!("Failed to encode WAV: {}", e))
     }
@@ -762,6 +867,299 @@ mod tests {
     fn new_model_is_discovered_but_not_loaded() {
         let tts = LocalModelTts::new("/dummy/model.onnx", "/dummy/model.onnx.json");
         assert!(!tts.is_loaded());
+    }
+
+    // ── ROADMAP-146: sentence synthesis and per-model pause ──
+
+    const TEST_SAMPLE_RATE: u32 = 22050;
+    /// Integer-division post-roll length of the preserved fixed tail.
+    fn test_post_roll_frames() -> usize {
+        (TEST_SAMPLE_RATE as usize * 250) / 1000
+    }
+
+    /// Recording inference double: returns a distinct non-zero marker per
+    /// call so order and silence placement are observable without ONNX.
+    #[derive(Default)]
+    struct FakeInference {
+        calls: Vec<String>,
+        fail_on: Option<String>,
+    }
+
+    impl FakeInference {
+        fn call(&mut self, phonemes: &str) -> Result<Vec<f32>, PiperRuntimeError> {
+            self.calls.push(phonemes.to_string());
+            if self.fail_on.as_deref() == Some(phonemes) {
+                return Err(PiperRuntimeError::Inference("boom".into()));
+            }
+            // Two non-zero frames per call, tagged with the call index.
+            Ok(vec![self.calls.len() as f32, 7.0])
+        }
+    }
+
+    fn split_settings(pause_ms: u32) -> PiperSynthesisSettings {
+        PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms,
+        }
+    }
+
+    fn legacy_settings() -> PiperSynthesisSettings {
+        PiperSynthesisSettings {
+            sentence_split: false,
+            pause_ms: 0,
+        }
+    }
+
+    fn zero_run(samples: &[f32]) -> bool {
+        samples.iter().all(|sample| *sample == 0.0)
+    }
+
+    #[test]
+    fn sentence_mode_runs_one_inference_per_nonempty_segment_in_order() {
+        let segments = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut fake = FakeInference::default();
+
+        let samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(0), |p| {
+                fake.call(p)
+            })
+            .unwrap();
+
+        assert_eq!(
+            fake.calls,
+            vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            "one inference per segment, in order"
+        );
+        // No leading pause, no inter-segment pause at 0 ms, single post-roll.
+        assert_eq!(
+            samples,
+            vec![1.0, 7.0, 2.0, 7.0, 3.0, 7.0]
+                .into_iter()
+                .chain(std::iter::repeat_n(0.0, test_post_roll_frames()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn legacy_mode_joins_with_single_spaces_and_runs_exactly_one_inference() {
+        let segments = ["a b".to_string(), " c ".to_string(), "d".to_string()];
+        let mut fake = FakeInference::default();
+
+        let samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &legacy_settings(), |p| {
+                fake.call(p)
+            })
+            .unwrap();
+
+        assert_eq!(
+            fake.calls,
+            vec!["a b  c  d".to_string()],
+            "legacy path joins every segment with single spaces, no trim"
+        );
+        assert_eq!(
+            samples,
+            vec![1.0, 7.0]
+                .into_iter()
+                .chain(std::iter::repeat_n(0.0, test_post_roll_frames()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn legacy_mode_ignores_pause_setting_but_keeps_stored_value() {
+        let segments = ["a".to_string(), "b".to_string()];
+        let mut fake = FakeInference::default();
+
+        let samples = synthesize_phoneme_segments(
+            &segments,
+            TEST_SAMPLE_RATE,
+            &PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 500,
+            },
+            |p| fake.call(p),
+        )
+        .unwrap();
+
+        assert_eq!(fake.calls, vec!["a b".to_string()]);
+        assert_eq!(
+            samples.len(),
+            2 + test_post_roll_frames(),
+            "no pause gap is inserted in legacy mode"
+        );
+        assert!(!zero_run(&samples[..2]));
+    }
+
+    #[test]
+    fn sentence_mode_filters_empty_segments_without_leading_or_trailing_pause() {
+        let segments = [
+            "".to_string(),
+            "  ".to_string(),
+            "a".to_string(),
+            "b".to_string(),
+            "\t".to_string(),
+        ];
+        let mut fake = FakeInference::default();
+        let pause_frames = piper_pause_frames(TEST_SAMPLE_RATE, 300);
+
+        let samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(300), |p| {
+                fake.call(p)
+            })
+            .unwrap();
+
+        assert_eq!(fake.calls, vec!["a".to_string(), "b".to_string()]);
+        let out_a = [1.0f32, 7.0];
+        let out_b = [2.0f32, 7.0];
+        assert_eq!(
+            samples,
+            out_a
+                .into_iter()
+                .chain(std::iter::repeat_n(0.0, pause_frames))
+                .chain(out_b)
+                .chain(std::iter::repeat_n(0.0, test_post_roll_frames()))
+                .collect::<Vec<_>>(),
+            "silence only between synthesized segments; none leading or trailing"
+        );
+    }
+
+    #[test]
+    fn zero_pause_adds_no_gap_between_segments() {
+        let segments = ["a".to_string(), "b".to_string()];
+        let mut fake = FakeInference::default();
+
+        let samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(0), |p| {
+                fake.call(p)
+            })
+            .unwrap();
+
+        assert_eq!(samples.len(), 4 + test_post_roll_frames());
+    }
+
+    #[test]
+    fn all_empty_segments_run_no_inference_and_keep_only_post_roll() {
+        let segments = [" ".to_string(), "".to_string()];
+        let mut fake = FakeInference::default();
+
+        let samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(200), |p| {
+                fake.call(p)
+            })
+            .unwrap();
+
+        assert!(fake.calls.is_empty(), "nothing to synthesize, no calls");
+        assert_eq!(samples.len(), test_post_roll_frames());
+        assert!(zero_run(&samples));
+
+        // Legacy path keeps its historical behavior: still one joined
+        // inference call, with the join semantics unchanged — no trim, so
+        // [" ", ""] joins into two spaces and still runs the call.
+        let mut legacy = FakeInference::default();
+        let legacy_samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &legacy_settings(), |p| {
+                legacy.call(p)
+            })
+            .unwrap();
+        assert_eq!(legacy.calls, vec!["  ".to_string()]);
+        assert_eq!(legacy_samples.len(), 2 + test_post_roll_frames());
+    }
+
+    #[test]
+    fn inference_error_stops_remaining_segments_and_propagates() {
+        let segments = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut fake = FakeInference {
+            fail_on: Some("b".to_string()),
+            ..Default::default()
+        };
+
+        let result =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(100), |p| {
+                fake.call(p)
+            });
+
+        assert!(matches!(result, Err(PiperRuntimeError::Inference(_))));
+        assert_eq!(
+            fake.calls,
+            vec!["a".to_string(), "b".to_string()],
+            "no inference after the failing segment"
+        );
+    }
+
+    #[test]
+    fn post_roll_is_appended_once_in_both_modes() {
+        let segments = ["a".to_string(), "b".to_string()];
+        let post_roll = test_post_roll_frames();
+
+        let mut split = FakeInference::default();
+        let split_samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &split_settings(50), |p| {
+                split.call(p)
+            })
+            .unwrap();
+        let pause_frames = piper_pause_frames(TEST_SAMPLE_RATE, 50);
+        // Two calls × two marker frames, then the pause gap, then one tail.
+        let tail = &split_samples[2 * 2 + pause_frames..];
+        assert_eq!(tail.len(), post_roll);
+        assert!(zero_run(tail), "single zero post-roll tail");
+        assert!(
+            split_samples[..split_samples.len() - tail.len()]
+                .iter()
+                .any(|sample| *sample != 0.0),
+            "the synthesized part itself is not silent"
+        );
+
+        let mut legacy = FakeInference::default();
+        let legacy_samples =
+            synthesize_phoneme_segments(&segments, TEST_SAMPLE_RATE, &legacy_settings(), |p| {
+                legacy.call(p)
+            })
+            .unwrap();
+        let legacy_tail = &legacy_samples[2..];
+        assert_eq!(legacy_tail.len(), post_roll);
+        assert!(zero_run(legacy_tail));
+    }
+
+    #[test]
+    fn pause_frames_use_rounding_of_sample_rate_times_ms() {
+        assert_eq!(piper_pause_frames(TEST_SAMPLE_RATE, 0), 0);
+        assert_eq!(piper_pause_frames(TEST_SAMPLE_RATE, 1000), 22050);
+        assert_eq!(piper_pause_frames(TEST_SAMPLE_RATE, 1), 22, "22.05 → 22");
+        assert_eq!(piper_pause_frames(TEST_SAMPLE_RATE, 2), 44, "44.1 → 44");
+        assert_eq!(piper_pause_frames(44100, 1), 44, "44.1 → 44");
+        assert_eq!(
+            piper_pause_frames(44100, 5),
+            221,
+            "220.5 rounds away from zero"
+        );
+        assert_eq!(piper_pause_frames(48000, 3), 144, "exact value stays exact");
+    }
+
+    #[test]
+    fn synthesis_settings_snapshot_follows_setter_and_clamps() {
+        let tts = LocalModelTts::new("/dummy/model.onnx", "/dummy/model.onnx.json");
+        assert_eq!(tts.synthesis_settings(), PiperSynthesisSettings::default());
+
+        tts.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: false,
+            pause_ms: 300,
+        });
+        assert!(!tts.synthesis_settings().sentence_split);
+        assert_eq!(tts.synthesis_settings().pause_ms, 300);
+
+        let from_config =
+            PiperSynthesisSettings::from_model_settings(crate::config::PiperModelSettings {
+                sentence_split: true,
+                pause_ms: 99_999,
+            });
+        assert_eq!(
+            from_config,
+            PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: crate::config::PIPER_PAUSE_MS_MAX,
+            },
+            "runtime conversion clamps a damaged pause value"
+        );
     }
 
     #[test]

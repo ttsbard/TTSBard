@@ -1126,6 +1126,7 @@ function dismissStatus() {
         :active-id="activePiperId"
         :loading="piperLoading"
         :errors="piperError"
+        :model-settings="appSettings?.tts.piper_models ?? {}"
         @select="selectPiperProvider"
         @refreshed="applyPiperSnapshot"
       />

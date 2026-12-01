@@ -796,6 +796,44 @@ pub async fn refresh_piper_models(
     Ok(piper_provider_infos(state.inner()))
 }
 
+/// Persist per-model Piper synthesis settings (ROADMAP-146) and apply them to
+/// the live engine. Order matters: the durable write happens first, then the
+/// runtime is updated from the CURRENT persisted snapshot (not this command's
+/// input), so a concurrent newer write can never be rolled back by an older
+/// apply. Values are validated here — the backend never trusts HTML min/max.
+/// A provider ID without a live engine (model disappeared) still persists;
+/// the record is applied when the model is discovered again.
+#[tauri::command]
+pub async fn set_piper_model_synthesis_settings(
+    provider_id: String,
+    sentence_split: bool,
+    pause_ms: u32,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    settings_manager: State<'_, SettingsManager>,
+) -> Result<(), String> {
+    let settings = crate::config::PiperModelSettings {
+        sentence_split,
+        pause_ms,
+    };
+    settings.is_valid()?;
+
+    let persisted = settings;
+    let persisted_id = provider_id.clone();
+    persist_blocking(settings_manager.inner(), move |mgr| {
+        mgr.set_piper_model_settings(&persisted_id, persisted)
+    })
+    .await?;
+
+    let applied = state.apply_piper_model_settings(&provider_id);
+    info!(
+        provider_id = provider_id.as_str(),
+        sentence_split, pause_ms, applied, "Piper model synthesis settings updated"
+    );
+    emit_settings_changed(&app_handle);
+    Ok(())
+}
+
 /// Validate a user-selected WAV reference. Readiness distinguishes missing and
 /// invalid files; the command itself is total for those user-facing outcomes.
 #[tauri::command]

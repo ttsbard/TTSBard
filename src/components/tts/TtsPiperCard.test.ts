@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, h, nextTick } from 'vue'
-import type { TtsProviderInfoDto } from '../../types/settings'
+import { createApp, h, nextTick, reactive } from 'vue'
+import type { PiperModelSettingsDto, TtsProviderInfoDto } from '../../types/settings'
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }))
 
@@ -43,21 +43,27 @@ async function flush() {
   await nextTick()
 }
 
-async function mountCard(props: {
+interface CardProps {
   providers: TtsProviderInfoDto[]
   activeId?: string | null
   loading?: Record<string, boolean>
   errors?: Record<string, string | null>
-}) {
+  modelSettings?: Record<string, PiperModelSettingsDto>
+}
+
+async function mountCard(props: CardProps) {
   const host = document.createElement('div')
   document.body.appendChild(host)
   const select = vi.fn()
   const refreshed = vi.fn()
+  // Reactive holder so tests can emulate parent prop updates (model switch,
+  // settings-changed reload) on a mounted card.
+  const holder = reactive({ ...props })
   const app = createApp({
     render: () => h(TtsPiperCard, {
-      ...props,
       onSelect: select,
       onRefreshed: refreshed,
+      ...holder,
     }),
   })
   app.mount(host)
@@ -68,7 +74,14 @@ async function mountCard(props: {
     },
   })
   await flush()
-  return { host, select, refreshed }
+  return {
+    host,
+    select,
+    refreshed,
+    setProps(next: Partial<CardProps>) {
+      Object.assign(holder, next)
+    },
+  }
 }
 
 function refreshButton(host: HTMLElement) {
@@ -239,5 +252,231 @@ describe('TtsPiperCard', () => {
     await flush()
 
     expect(invokeMock).toHaveBeenCalledTimes(1)
+  })
+
+  // ── ROADMAP-146: per-model synthesis settings block ──
+
+  function settingsBlock(host: HTMLElement) {
+    return host.querySelector<HTMLElement>('.piper-model-settings')
+  }
+
+  function splitCheckbox(host: HTMLElement) {
+    return host.querySelector<HTMLInputElement>('input[name="piper-sentence-split"]')!
+  }
+
+  function pauseInput(host: HTMLElement) {
+    return host.querySelector<HTMLInputElement>('#piper-pause-input')!
+  }
+
+  async function fireChange(input: HTMLInputElement) {
+    input.dispatchEvent(new Event('change'))
+    await flush()
+  }
+
+  it('shows one compact settings block for the selected model with its stored values', async () => {
+    const amy = piper('amy', 'Amy')
+    const giga = piper('giga', 'Giga')
+    const { host, setProps } = await mountCard({
+      providers: [amy, giga],
+      activeId: amy.id,
+      modelSettings: {
+        [amy.id]: { sentence_split: false, pause_ms: 250 },
+        [giga.id]: { sentence_split: true, pause_ms: 700 },
+      },
+    })
+
+    const block = settingsBlock(host)
+    expect(block).not.toBeNull()
+    expect(block?.textContent).toContain('Synthesis settings')
+    expect(block?.textContent).toContain('Amy')
+    expect(splitCheckbox(host).checked).toBe(false)
+    expect(pauseInput(host).value).toBe('250')
+    expect(pauseInput(host).disabled).toBe(true)
+    expect(splitCheckbox(host).disabled).toBe(false)
+
+    // Switching models shows that model's own stored values.
+    setProps({ activeId: giga.id })
+    await flush()
+    expect(settingsBlock(host)?.textContent).toContain('Giga')
+    expect(splitCheckbox(host).checked).toBe(true)
+    expect(pauseInput(host).value).toBe('700')
+    expect(pauseInput(host).disabled).toBe(false)
+  })
+
+  it('hides the block without a selection and when the selected model is missing from the list', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host, setProps } = await mountCard({
+      providers: [amy],
+      activeId: amy.id,
+      modelSettings: { [amy.id]: { sentence_split: true, pause_ms: 10 } },
+    })
+    expect(settingsBlock(host)).not.toBeNull()
+
+    setProps({ activeId: null })
+    await flush()
+    expect(settingsBlock(host)).toBeNull()
+
+    setProps({ activeId: 'local-piper:vanished' })
+    await flush()
+    expect(settingsBlock(host)).toBeNull()
+  })
+
+  it('falls back to the agreed defaults when the model has no stored record', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host } = await mountCard({ providers: [amy], activeId: amy.id })
+    expect(splitCheckbox(host).checked).toBe(true)
+    expect(pauseInput(host).value).toBe('0')
+    expect(pauseInput(host).disabled).toBe(false)
+  })
+
+  it('saves the split toggle with the provider id and keeps the pause value', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host } = await mountCard({
+      providers: [amy],
+      activeId: amy.id,
+      modelSettings: { [amy.id]: { sentence_split: false, pause_ms: 250 } },
+    })
+
+    invokeMock.mockResolvedValueOnce(undefined)
+    splitCheckbox(host).click()
+    await flush()
+
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith('set_piper_model_synthesis_settings', {
+      providerId: amy.id,
+      sentenceSplit: true,
+      pauseMs: 250,
+    })
+    expect(splitCheckbox(host).checked).toBe(true)
+    expect(pauseInput(host).disabled).toBe(false)
+    expect(pauseInput(host).value).toBe('250')
+  })
+
+  it('keeps the pause value editable-only-when-split and clamps manual entry before saving', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host } = await mountCard({ providers: [amy], activeId: amy.id })
+
+    pauseInput(host).value = '1500'
+    await fireChange(pauseInput(host))
+    expect(invokeMock).toHaveBeenCalledWith('set_piper_model_synthesis_settings', {
+      providerId: amy.id,
+      sentenceSplit: true,
+      pauseMs: 1000,
+    })
+    expect(pauseInput(host).value).toBe('1000')
+  })
+
+  it('reports a failed settings save with a retry that re-sends the same values', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host } = await mountCard({ providers: [amy], activeId: amy.id })
+
+    invokeMock.mockRejectedValueOnce(new Error('disk full'))
+    splitCheckbox(host).click()
+    await flush()
+
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    const alert = host.querySelector<HTMLElement>('.piper-settings-error[role="alert"]')
+    expect(alert).not.toBeNull()
+    expect(alert?.textContent).toContain('Could not save Piper model settings')
+    // Attempted values stay visible while the error is shown.
+    expect(splitCheckbox(host).checked).toBe(false)
+
+    invokeMock.mockResolvedValueOnce(undefined)
+    alert!.querySelector<HTMLButtonElement>('button')!.click()
+    await flush()
+
+    expect(invokeMock).toHaveBeenCalledTimes(2)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_piper_model_synthesis_settings', {
+      providerId: amy.id,
+      sentenceSplit: false,
+      pauseMs: 0,
+    })
+    expect(host.querySelector('.piper-settings-error')).toBeNull()
+  })
+
+  it('does not roll back an in-flight edit when an older settings snapshot arrives', async () => {
+    const amy = piper('amy', 'Amy')
+    const saved: PiperModelSettingsDto = { sentence_split: true, pause_ms: 0 }
+    const { host, setProps } = await mountCard({
+      providers: [amy],
+      activeId: amy.id,
+      modelSettings: { [amy.id]: { ...saved } },
+    })
+
+    const pending = deferred<void>()
+    invokeMock.mockReturnValue(pending.promise)
+    splitCheckbox(host).click()
+    await flush()
+    expect(splitCheckbox(host).checked).toBe(false)
+
+    // The parent reload still carries the older snapshot while the save is
+    // in flight; it must not flip the locally edited control back.
+    setProps({ modelSettings: { [amy.id]: { ...saved } } })
+    await flush()
+    expect(splitCheckbox(host).checked).toBe(false)
+
+    pending.resolve()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledWith('set_piper_model_synthesis_settings', {
+      providerId: amy.id,
+      sentenceSplit: false,
+      pauseMs: 0,
+    })
+  })
+
+  it('adopts the canonical snapshot once it catches up, then follows external changes', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host, setProps } = await mountCard({
+      providers: [amy],
+      activeId: amy.id,
+      modelSettings: { [amy.id]: { sentence_split: true, pause_ms: 0 } },
+    })
+
+    invokeMock.mockResolvedValue(undefined)
+    splitCheckbox(host).click()
+    await flush()
+    expect(splitCheckbox(host).checked).toBe(false)
+
+    // The post-save reload arrives with exactly the saved values: adopt and
+    // drop the local command marker.
+    setProps({ modelSettings: { [amy.id]: { sentence_split: false, pause_ms: 0 } } })
+    await flush()
+    expect(splitCheckbox(host).checked).toBe(false)
+
+    // A later external change (e.g. another window) is adopted again.
+    setProps({ modelSettings: { [amy.id]: { sentence_split: true, pause_ms: 500 } } })
+    await flush()
+    expect(splitCheckbox(host).checked).toBe(true)
+    expect(pauseInput(host).value).toBe('500')
+  })
+
+  it('buffers an edit made while a save is in flight and sends only the newest value', async () => {
+    const amy = piper('amy', 'Amy')
+    const { host } = await mountCard({
+      providers: [amy],
+      activeId: amy.id,
+      modelSettings: { [amy.id]: { sentence_split: true, pause_ms: 0 } },
+    })
+
+    const pending = deferred<void>()
+    invokeMock.mockReturnValueOnce(pending.promise)
+    splitCheckbox(host).click()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+
+    // Second edit while the first request is still running: no parallel save.
+    pauseInput(host).value = '300'
+    await fireChange(pauseInput(host))
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(pauseInput(host).value).toBe('300')
+
+    pending.resolve()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledTimes(2)
+    expect(invokeMock).toHaveBeenLastCalledWith('set_piper_model_synthesis_settings', {
+      providerId: amy.id,
+      sentenceSplit: false,
+      pauseMs: 300,
+    })
   })
 })

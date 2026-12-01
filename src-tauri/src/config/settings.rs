@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -543,10 +543,73 @@ pub struct TtsSettings {
     /// frontend (runtime-derived); the backend never validates or mutates it.
     #[serde(default = "default_visible_provider_ids")]
     pub visible_provider_ids: Vec<String>,
+    /// Piper per-model synthesis settings keyed by provider ID (ROADMAP-146).
+    /// `BTreeMap` keeps the persisted file deterministic; entries are additive
+    /// and never removed by load/validate so a missing model keeps its record.
+    #[serde(default)]
+    pub piper_models: BTreeMap<String, PiperModelSettings>,
 }
 
 fn default_visible_provider_ids() -> Vec<String> {
     vec!["silero".to_string()]
+}
+
+/// Per-model Piper synthesis settings (ROADMAP-146), stored by provider ID.
+///
+/// Defaults keep the sentence-split synthesis enabled with no extra pause.
+/// Records for models that are currently missing from `models/piper` are kept
+/// as-is so a temporarily undiscovered model does not lose its values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PiperModelSettings {
+    /// Synthesize each non-empty eSpeak segment separately instead of one
+    /// joined inference call.
+    #[serde(default = "default_piper_sentence_split")]
+    pub sentence_split: bool,
+    /// Extra silence in milliseconds inserted between sentences
+    /// (0..=[PIPER_PAUSE_MS_MAX]); ignored while `sentence_split` is false.
+    #[serde(default = "default_piper_pause_ms")]
+    pub pause_ms: u32,
+}
+
+pub const PIPER_PAUSE_MS_MIN: u32 = 0;
+pub const PIPER_PAUSE_MS_MAX: u32 = 1000;
+pub const DEFAULT_PIPER_SENTENCE_SPLIT: bool = true;
+pub const DEFAULT_PIPER_PAUSE_MS: u32 = 0;
+
+fn default_piper_sentence_split() -> bool {
+    DEFAULT_PIPER_SENTENCE_SPLIT
+}
+
+fn default_piper_pause_ms() -> u32 {
+    DEFAULT_PIPER_PAUSE_MS
+}
+
+impl Default for PiperModelSettings {
+    fn default() -> Self {
+        Self {
+            sentence_split: DEFAULT_PIPER_SENTENCE_SPLIT,
+            pause_ms: DEFAULT_PIPER_PAUSE_MS,
+        }
+    }
+}
+
+impl PiperModelSettings {
+    /// Range check for command input: the backend never trusts HTML min/max.
+    pub fn is_valid(&self) -> Result<(), String> {
+        if !(PIPER_PAUSE_MS_MIN..=PIPER_PAUSE_MS_MAX).contains(&self.pause_ms) {
+            return Err(format!(
+                "Piper pause_ms must be between {} and {}",
+                PIPER_PAUSE_MS_MIN, PIPER_PAUSE_MS_MAX
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalize damaged persisted values (load-time repair, VBAN-style).
+    pub fn clamped(mut self) -> Self {
+        self.pause_ms = self.pause_ms.clamp(PIPER_PAUSE_MS_MIN, PIPER_PAUSE_MS_MAX);
+        self
+    }
 }
 
 impl Default for TtsSettings {
@@ -561,6 +624,7 @@ impl Default for TtsSettings {
             network: NetworkSettings::default(),
             provider_id: None,
             visible_provider_ids: default_visible_provider_ids(),
+            piper_models: BTreeMap::new(),
         }
     }
 }
@@ -2128,6 +2192,23 @@ impl AppSettings {
             }
         }
 
+        // Validate per-model Piper synthesis settings (ROADMAP-146): load-time
+        // repair clamps damaged pause values; records themselves are kept even
+        // for provider IDs without a discovered model.
+        for (provider_id, model) in &mut self.tts.piper_models {
+            let old = model.pause_ms;
+            if old > PIPER_PAUSE_MS_MAX {
+                *model = model.clone().clamped();
+                warn!(
+                    provider_id = provider_id.as_str(),
+                    pause_ms = old,
+                    clamped = model.pause_ms,
+                    max = PIPER_PAUSE_MS_MAX,
+                    "clamped Piper model pause_ms"
+                );
+            }
+        }
+
         // Validate update check interval (ROADMAP-141): загрузочный путь
         // нормализует повреждённое значение вместо отклонения файла.
         {
@@ -2785,6 +2866,28 @@ impl SettingsManager {
     /// Get Telegram API ID
     pub fn get_telegram_api_id(&self) -> Option<i64> {
         self.cache.read().tts.telegram.api_id
+    }
+
+    // ========== Piper Model Settings (ROADMAP-146) ==========
+
+    /// Persist synthesis settings for one Piper model keyed by its provider ID
+    /// inside a full read-modify-write transaction. The value is validated
+    /// here (never trust HTML limits) and records for other models — including
+    /// provider IDs without a discovered model — stay untouched.
+    pub fn set_piper_model_settings(
+        &self,
+        provider_id: &str,
+        settings: PiperModelSettings,
+    ) -> Result<()> {
+        if provider_id.trim().is_empty() {
+            anyhow::bail!("Piper provider ID must not be empty");
+        }
+        settings.is_valid().map_err(anyhow::Error::msg)?;
+        let provider_id = provider_id.to_string();
+        self.update_settings_atomically(move |settings_file| {
+            settings_file.tts.piper_models.insert(provider_id, settings);
+            Ok(())
+        })
     }
 
     // ========== Fish Audio Settings ==========
@@ -6865,6 +6968,206 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    // ==================== PiperModelSettings (ROADMAP-146) ====================
+
+    /// Serde defaults follow the agreed roadmap defaults: sentence split on,
+    /// extra pause 0 ms, and both fields survive a legacy payload that omits
+    /// either one.
+    #[test]
+    fn piper_model_settings_serde_defaults_match_agreed_defaults() {
+        let empty: PiperModelSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, PiperModelSettings::default());
+        assert!(empty.sentence_split);
+        assert_eq!(empty.pause_ms, 0);
+
+        let split_off: PiperModelSettings =
+            serde_json::from_str(r#"{"sentence_split": false}"#).unwrap();
+        assert!(!split_off.sentence_split);
+        assert_eq!(split_off.pause_ms, 0, "missing pause must default to 0");
+
+        let pause_only: PiperModelSettings = serde_json::from_str(r#"{"pause_ms": 300}"#).unwrap();
+        assert!(
+            pause_only.sentence_split,
+            "missing split must default to true"
+        );
+        assert_eq!(pause_only.pause_ms, 300);
+    }
+
+    /// A legacy `tts` section without `piper_models` deserializes to an empty
+    /// map: existing settings files keep loading with defaults for every model.
+    #[test]
+    fn legacy_tts_settings_without_piper_models_load_with_empty_map() {
+        let json = r#"{
+            "provider": "openai",
+            "openai": { "api_key": null, "voice": "alloy", "proxy_host": null, "proxy_port": null, "use_proxy": false },
+            "local": { "url": "http://127.0.0.1:8124" },
+            "telegram": { "api_id": null, "proxy_mode": "none", "voices": [], "current_voice_id": "" },
+            "network": { "proxy": { "proxy_url": null }, "mtproxy": { "host": null, "port": 8888, "secret": null, "dc_id": null } }
+        }"#;
+        let settings: TtsSettings = serde_json::from_str(json).expect("legacy tts JSON must load");
+        assert!(settings.piper_models.is_empty());
+    }
+
+    /// Setter validation never trusts the caller: out-of-range pause values
+    /// and empty provider IDs are rejected without touching the file.
+    #[test]
+    fn set_piper_model_settings_rejects_out_of_range_pause_and_empty_id() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let config_dir = std::env::temp_dir().join(format!(
+            "ttsbard-piper-settings-validation-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let manager = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
+
+        assert!(manager
+            .set_piper_model_settings(
+                "local-piper:a",
+                PiperModelSettings {
+                    sentence_split: true,
+                    pause_ms: PIPER_PAUSE_MS_MAX + 1,
+                },
+            )
+            .is_err());
+        assert!(manager
+            .set_piper_model_settings("  ", PiperModelSettings::default())
+            .is_err());
+        assert!(
+            manager.load().unwrap().tts.piper_models.is_empty(),
+            "rejected writes must not create records"
+        );
+
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// Two models persist independently, records for provider IDs without a
+    /// discovered model survive a reload, and sibling settings are preserved.
+    #[test]
+    fn set_piper_model_settings_persists_models_independently_across_reload() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let config_dir = std::env::temp_dir().join(format!(
+            "ttsbard-piper-settings-roundtrip-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let manager = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
+        let before = manager.load().unwrap();
+
+        manager
+            .set_piper_model_settings(
+                "local-piper:amy",
+                PiperModelSettings {
+                    sentence_split: false,
+                    pause_ms: 250,
+                },
+            )
+            .unwrap();
+        manager
+            .set_piper_model_settings(
+                "local-piper:giga",
+                PiperModelSettings {
+                    sentence_split: true,
+                    pause_ms: 700,
+                },
+            )
+            .unwrap();
+        // A record for a currently undiscovered model must persist too.
+        manager
+            .set_piper_model_settings(
+                "local-piper:vanished",
+                PiperModelSettings {
+                    sentence_split: true,
+                    pause_ms: 90,
+                },
+            )
+            .unwrap();
+
+        let restarted = SettingsManager::with_config_dir(config_dir.clone()).unwrap();
+        let loaded = restarted.load().unwrap();
+        assert_eq!(
+            loaded.tts.piper_models.get("local-piper:amy"),
+            Some(&PiperModelSettings {
+                sentence_split: false,
+                pause_ms: 250,
+            })
+        );
+        assert_eq!(
+            loaded.tts.piper_models.get("local-piper:giga"),
+            Some(&PiperModelSettings {
+                sentence_split: true,
+                pause_ms: 700,
+            })
+        );
+        assert_eq!(
+            loaded.tts.piper_models.get("local-piper:vanished"),
+            Some(&PiperModelSettings {
+                sentence_split: true,
+                pause_ms: 90,
+            }),
+            "a record without a discovered model must survive the reload"
+        );
+        assert_eq!(loaded.tts.provider, before.tts.provider);
+        assert_eq!(loaded.tts.provider_id, before.tts.provider_id);
+        assert_eq!(
+            loaded.tts.visible_provider_ids, before.tts.visible_provider_ids,
+            "sibling TTS settings must survive a per-model write"
+        );
+
+        // Reading a missing model yields no record; the runtime treats that
+        // as the shared defaults.
+        assert!(!loaded.tts.piper_models.contains_key("local-piper:missing"));
+
+        let _ = std::fs::remove_dir_all(&config_dir);
+    }
+
+    /// Load-time repair clamps a damaged pause value and keeps the record;
+    /// valid values pass through unchanged.
+    #[test]
+    fn app_settings_validate_clamps_piper_pause_and_keeps_records() {
+        let mut settings = AppSettings::default();
+        settings.tts.piper_models.insert(
+            "local-piper:damaged".to_string(),
+            PiperModelSettings {
+                sentence_split: true,
+                pause_ms: 5000,
+            },
+        );
+        settings.tts.piper_models.insert(
+            "local-piper:ok".to_string(),
+            PiperModelSettings {
+                sentence_split: false,
+                pause_ms: PIPER_PAUSE_MS_MAX,
+            },
+        );
+
+        settings.validate();
+
+        assert_eq!(
+            settings.tts.piper_models.get("local-piper:damaged"),
+            Some(&PiperModelSettings {
+                sentence_split: true,
+                pause_ms: PIPER_PAUSE_MS_MAX,
+            }),
+            "out-of-range pause is clamped, the record itself is kept"
+        );
+        assert_eq!(
+            settings.tts.piper_models.get("local-piper:ok"),
+            Some(&PiperModelSettings {
+                sentence_split: false,
+                pause_ms: PIPER_PAUSE_MS_MAX,
+            }),
+            "valid values pass through unchanged"
+        );
     }
 
     // ==================== HomographAccentorSettings migration ====================

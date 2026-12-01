@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { Cpu, Loader2, RefreshCw } from 'lucide-vue-next';
 import ProviderCard from '../shared/ProviderCard.vue';
-import type { TtsProviderInfoDto } from '../../types/settings';
+import type { PiperModelSettingsDto, TtsProviderInfoDto } from '../../types/settings';
 import { t } from '../../i18n';
 import { presentCommandError } from '../../ipc/commandError';
 import { getPiperProviderUiStatus } from '../ttsProviderSelection';
@@ -14,12 +14,14 @@ interface Props {
   activeId?: string | null;
   loading?: Record<string, boolean>;
   errors?: Record<string, string | null>;
+  modelSettings?: Record<string, PiperModelSettingsDto>;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   activeId: null,
   loading: () => ({}),
   errors: () => ({}),
+  modelSettings: () => ({}),
 });
 
 interface Emits {
@@ -30,6 +32,14 @@ interface Emits {
 const emit = defineEmits<Emits>();
 
 const REFRESH_PIPER_MODELS_COMMAND = 'refresh_piper_models';
+const SET_PIPER_MODEL_SETTINGS_COMMAND = 'set_piper_model_synthesis_settings';
+
+const PIPER_PAUSE_MS_MIN = 0;
+const PIPER_PAUSE_MS_MAX = 1000;
+const PIPER_SETTINGS_DEFAULTS: PiperModelSettingsDto = {
+  sentence_split: true,
+  pause_ms: 0,
+};
 
 interface PiperStatus {
   kind: 'none' | 'loading' | 'ready' | 'error';
@@ -80,6 +90,129 @@ async function refreshModels(): Promise<void> {
   } finally {
     refreshing.value = false;
   }
+}
+
+// ── Per-model synthesis settings (ROADMAP-146) ──────────────────────────────
+// The block shows the selected model only. Values are edited locally and saved
+// to the backend immediately; the canonical snapshot arrives via the parent
+// settings reload. `lastCommanded` marks values newer than the last received
+// snapshot so a settings-changed reload can never roll back an unsaved or
+// in-flight local edit.
+
+const applied = ref<Record<string, PiperModelSettingsDto>>({});
+const saving = ref<Record<string, boolean>>({});
+const saveError = ref<Record<string, string | null>>({});
+const lastCommanded = ref<Record<string, PiperModelSettingsDto>>({});
+const lastSent = ref<Record<string, PiperModelSettingsDto>>({});
+const commandSeq = ref<Record<string, number>>({});
+
+function sameSettings(
+  a?: PiperModelSettingsDto | null,
+  b?: PiperModelSettingsDto | null,
+): boolean {
+  return (
+    !!a && !!b && a.sentence_split === b.sentence_split && a.pause_ms === b.pause_ms
+  );
+}
+
+function clampPause(value: number): number {
+  if (!Number.isFinite(value)) return PIPER_PAUSE_MS_MIN;
+  return Math.min(PIPER_PAUSE_MS_MAX, Math.max(PIPER_PAUSE_MS_MIN, Math.round(value)));
+}
+
+function displayed(id: string): PiperModelSettingsDto {
+  return applied.value[id] ?? props.modelSettings?.[id] ?? { ...PIPER_SETTINGS_DEFAULTS };
+}
+
+const selectedProvider = computed(() =>
+  props.activeId ? props.providers.find(provider => provider.id === props.activeId) ?? null : null,
+);
+
+const selectedSettings = computed(() =>
+  selectedProvider.value ? displayed(selectedProvider.value.id) : null,
+);
+
+watch(
+  () => props.modelSettings,
+  incoming => {
+    const map = incoming ?? {};
+    for (const id of Object.keys(map)) {
+      const commanded = lastCommanded.value[id];
+      if (commanded && !sameSettings(map[id], commanded)) {
+        // The snapshot predates the local command: keep the local value.
+        continue;
+      }
+      applied.value[id] = { ...map[id] };
+      if (commanded && sameSettings(map[id], commanded)) {
+        // The backend caught up with the local command.
+        delete lastCommanded.value[id];
+        delete lastSent.value[id];
+      }
+    }
+  },
+  { deep: true, immediate: true },
+);
+
+function updateSelectedSettings(patch: Partial<PiperModelSettingsDto>): void {
+  const provider = selectedProvider.value;
+  if (!provider) return;
+  const id = provider.id;
+  const next: PiperModelSettingsDto = {
+    ...displayed(id),
+    ...patch,
+    pause_ms: clampPause({ ...displayed(id), ...patch }.pause_ms),
+  };
+  applied.value[id] = next;
+  lastCommanded.value[id] = next;
+  commandSeq.value[id] = (commandSeq.value[id] ?? 0) + 1;
+  void saveSelected(id);
+}
+
+function onSplitToggle(event: Event): void {
+  updateSelectedSettings({ sentence_split: (event.target as HTMLInputElement).checked });
+}
+
+function onPauseChange(event: Event): void {
+  updateSelectedSettings({ pause_ms: Number((event.target as HTMLInputElement).value) });
+}
+
+async function saveSelected(id: string): Promise<void> {
+  if (saving.value[id]) return; // the trailing loop below sends newer edits
+  saving.value[id] = true;
+  saveError.value[id] = null;
+  try {
+    // Trailing loop: every edit buffered while a request was in flight is
+    // sent afterwards; only the newest value per model reaches the backend.
+    for (;;) {
+      const payload = lastCommanded.value[id];
+      if (!payload || sameSettings(payload, lastSent.value[id])) break;
+      const seq = commandSeq.value[id];
+      lastSent.value[id] = payload;
+      try {
+        await invoke(SET_PIPER_MODEL_SETTINGS_COMMAND, {
+          providerId: id,
+          sentenceSplit: payload.sentence_split,
+          pauseMs: payload.pause_ms,
+        });
+        if (commandSeq.value[id] === seq) saveError.value[id] = null;
+      } catch (error) {
+        if (commandSeq.value[id] === seq) {
+          delete lastSent.value[id];
+          saveError.value[id] = presentCommandError(error, t('tts.piper.error.settings_save'));
+          break; // attempted values stay visible; retry re-runs the loop
+        }
+        // Superseded by a newer edit: fall through to its payload.
+      }
+    }
+  } finally {
+    saving.value[id] = false;
+  }
+}
+
+function retrySave(): void {
+  const provider = selectedProvider.value;
+  if (!provider) return;
+  void saveSelected(provider.id);
 }
 </script>
 
@@ -153,6 +286,68 @@ async function refreshModels(): Promise<void> {
         </div>
 
         <div
+          v-if="selectedProvider && selectedSettings"
+          :key="`settings-${selectedProvider.id}`"
+          class="piper-model-settings"
+        >
+          <div class="ui-label piper-settings-title">
+            {{ t('tts.piper.settings_title') }} — {{ selectedProvider.display_name }}
+          </div>
+
+          <label class="ui-choice-label piper-settings-split">
+            <input
+              type="checkbox"
+              class="ui-choice-input"
+              name="piper-sentence-split"
+              :checked="selectedSettings.sentence_split"
+              :disabled="!!saving[selectedProvider.id]"
+              aria-describedby="piper-split-hint"
+              @change="onSplitToggle"
+            />
+            <span>{{ t('tts.piper.settings_split') }}</span>
+          </label>
+          <p id="piper-split-hint" class="ui-hint ui-hint--choice">
+            {{ t('tts.piper.settings_split_hint') }}
+          </p>
+
+          <div class="ui-row piper-settings-pause-row">
+            <label class="ui-label piper-settings-pause-label" for="piper-pause-input">
+              {{ t('tts.piper.settings_pause') }}
+            </label>
+            <input
+              id="piper-pause-input"
+              type="number"
+              class="ui-input piper-pause-input"
+              name="piper-pause-ms"
+              :min="PIPER_PAUSE_MS_MIN"
+              :max="PIPER_PAUSE_MS_MAX"
+              step="1"
+              :value="selectedSettings.pause_ms"
+              :disabled="!selectedSettings.sentence_split || !!saving[selectedProvider.id]"
+              :aria-label="t('tts.piper.settings_pause')"
+              aria-describedby="piper-pause-hint"
+              @change="onPauseChange"
+            />
+          </div>
+          <p id="piper-pause-hint" class="ui-hint">{{ t('tts.piper.settings_pause_hint') }}</p>
+
+          <div
+            v-if="saveError[selectedProvider.id]"
+            class="local-model-message local-model-message--error piper-settings-error"
+            role="alert"
+          >
+            <span class="local-model-message-text">{{ saveError[selectedProvider.id] }}</span>
+            <button
+              type="button"
+              class="ui-button ui-button--compact"
+              @click="retrySave"
+            >
+              {{ t('tts.piper.retry') }}
+            </button>
+          </div>
+        </div>
+
+        <div
           v-for="row in failedRows"
           :key="`error-${row.provider.id}`"
           class="local-model-message local-model-message--error"
@@ -177,5 +372,42 @@ async function refreshModels(): Promise<void> {
 
 .piper-empty .ui-hint:first-child {
   margin-top: 0;
+}
+
+.piper-model-settings {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-border);
+  min-width: 0;
+}
+
+.piper-settings-title {
+  display: block;
+  margin-bottom: var(--ui-row-label-gap-stack);
+}
+
+.piper-settings-split {
+  margin-top: 2px;
+}
+
+/* The pause hint belongs to its row, so the row yields its default bottom
+   margin and the hint's standard 6 px gap applies. */
+.piper-settings-pause-row {
+  margin-top: 8px;
+  margin-bottom: 0;
+}
+
+.piper-settings-pause-label {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.piper-pause-input {
+  flex: 0 0 auto;
+  width: 88px;
+}
+
+.piper-settings-error {
+  margin-top: 8px;
 }
 </style>
