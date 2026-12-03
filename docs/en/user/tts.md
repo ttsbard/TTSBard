@@ -96,6 +96,29 @@ The voice and configuration must match; a configuration from another voice will
 not work. After installation Piper itself needs no network. RUAccent is separate
 text processing with its own [model package](ruaccent.md).
 
+### Sentence synthesis and pauses
+
+Select a voice in the Piper card. In the settings below the model list,
+**Synthesize by sentences** is on by default for each model without saved
+settings. Set **Extra pause between sentences, ms** to a value from 0 to
+1000. At 0 ms the voice keeps its natural pauses. Turning off sentence
+synthesis processes the whole text in one pass and keeps the pause value
+for when you turn the setting back on.
+
+Piper detects sentence boundaries from punctuation and line breaks.
+TTSBard also recognizes a boundary after a period followed by a lowercase
+letter, as in “Ready. let's start”. Each detected segment is synthesized
+separately, and the extra pause is inserted only between segments, on top
+of the voice's natural pauses. Initials, common abbreviations such as
+“Dr.” and “etc.”, decimals, and ellipses do not create this extra boundary
+on their own. TTSBard may mistake an uncommon abbreviation for the end of
+a sentence.
+
+Settings are saved separately for each model. Changes apply to new
+submissions without restarting. To hear a new pause setting on a familiar
+phrase, submit it again. Playing a history entry uses the saved recording
+while its WAV file is in the cache.
+
 ## Pocket TTS
 
 Pocket TTS synthesizes speech locally on CPU without external servers, API keys,
