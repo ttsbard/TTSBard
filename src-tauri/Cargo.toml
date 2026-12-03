@@ -140,7 +140,7 @@ spellbook = "0.4"
 
 # Piper TTS embedded runtime: static ONNX Runtime + phonemization
 ort = { version = "=2.0.0-rc.13", features = ["half"] }
-espeak-rs = { git = "https://github.com/alksef/piper-rs.git", rev = "346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f", package = "espeak-rs" }
+espeak-rs = { git = "https://github.com/alksef/piper-rs.git", rev = "1294c944bfc2806628d46e01a6f43366ba1d4e9f", package = "espeak-rs" }
 
 # Pocket TTS local runtime (ROADMAP-135): ONNX graphs plus the two tokenizer
 # formats used by the supported model packages.

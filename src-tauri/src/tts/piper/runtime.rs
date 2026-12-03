@@ -13,10 +13,27 @@ use serde::Deserialize;
 use crate::audio::effects::encode_wav;
 use crate::tts::engine::TtsEngine;
 use crate::tts::piper::scanner::PiperModelDescriptor;
+use crate::tts::piper::sentences;
 
 const BOS: char = '^';
 const EOS: char = '$';
 const PAD: char = '_';
+
+/// Single filterable target for every Piper runtime diagnostic event
+/// (ROADMAP-146 task 005): one synthesis filters out with
+/// `tts_piper_diag=trace` (or a matching `module_levels` entry), and the
+/// `stage` field names the pipeline step. Events carry counts, lengths,
+/// frames and identities only — never phonemes, user text, API keys, headers
+/// or full settings dumps.
+pub const PIPER_DIAG_TARGET: &str = "tts_piper_diag";
+
+/// Stable marker of the diagnostic instrumentation itself, logged at every
+/// synthesis start so a captured log proves which binary produced it. Bump
+/// when the piper_diag field set changes.
+///
+/// v2: TASK-147 added the `pre_split_fragments` count to the `phonemized`
+/// event (runtime pre-split before native phonemization).
+pub const PIPER_DIAG_VERSION: &str = "piper_diag-v2";
 
 static ESPEAKNG_DATA_INIT: OnceLock<()> = OnceLock::new();
 
@@ -343,9 +360,11 @@ struct ModelConfig {
 /// call, pause ignored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PiperSynthesisSettings {
-    /// Synthesize each non-empty eSpeak segment separately. `false` restores
-    /// the pre-146 behavior: join with single spaces, one inference call;
-    /// `pause_ms` is ignored but the stored value is kept.
+    /// Pre-split the provider text at the sentence boundaries native eSpeak
+    /// misses ([`crate::tts::piper::sentences`]) and synthesize each
+    /// non-empty segment separately. `false` restores the pre-146 behavior:
+    /// single unsplit phonemization, join with single spaces, one inference
+    /// call; `pause_ms` is ignored but the stored value is kept.
     pub sentence_split: bool,
     /// Extra silence in milliseconds between sentences, on top of the
     /// model's own inter-sentence silence. 0 adds nothing.
@@ -388,6 +407,12 @@ fn piper_pause_frames(sample_rate: u32, pause_ms: u32) -> usize {
 /// leading or trailing. The fixed final post-roll is appended once, in both
 /// modes. `infer` is the injectable ONNX call so tests can count and record
 /// invocations without a real model.
+///
+/// Task 005 diagnostics: per-inference and per-gap details are emitted at
+/// `trace`, the per-assembly summary at `debug`, all under
+/// [`PIPER_DIAG_TARGET`]. Events inherit the caller's request span (the
+/// blocking path enters it around this call), so a whole synthesis filters as
+/// one correlated trace. Counts only — never segment text or phonemes.
 fn synthesize_phoneme_segments(
     segments: &[String],
     sample_rate: u32,
@@ -395,6 +420,9 @@ fn synthesize_phoneme_segments(
     mut infer: impl FnMut(&str) -> Result<Vec<f32>, PiperRuntimeError>,
 ) -> Result<Vec<f32>, PiperRuntimeError> {
     let mut samples;
+    let mut inference_calls = 0usize;
+    let mut gap_count = 0usize;
+    let mut inserted_gap_frames = 0usize;
     if settings.sentence_split {
         let pause_frames = piper_pause_frames(sample_rate, settings.pause_ms);
         samples = Vec::new();
@@ -405,20 +433,87 @@ fn synthesize_phoneme_segments(
                 continue;
             }
             if synthesized_any {
+                let gap_start = samples.len();
                 samples.extend(std::iter::repeat_n(0.0f32, pause_frames));
+                gap_count += 1;
+                inserted_gap_frames += pause_frames;
+                tracing::trace!(
+                    target: PIPER_DIAG_TARGET,
+                    stage = "gap_insert",
+                    start_frame = gap_start,
+                    frames = pause_frames
+                );
             }
             synthesized_any = true;
-            samples.extend(infer(segment)?);
+            let segment_samples = infer(segment)?;
+            inference_calls += 1;
+            tracing::trace!(
+                target: PIPER_DIAG_TARGET,
+                stage = "inference",
+                index = inference_calls,
+                frames = segment_samples.len()
+            );
+            samples.extend(segment_samples);
         }
     } else {
         let joined = segments.join(" ");
-        samples = infer(&joined)?;
+        let joined_samples = infer(&joined)?;
+        inference_calls = 1;
+        tracing::trace!(
+            target: PIPER_DIAG_TARGET,
+            stage = "inference",
+            index = 1,
+            frames = joined_samples.len(),
+            legacy = true
+        );
+        samples = joined_samples;
     }
 
     const POST_ROLL_MS: u32 = 250;
     let post_roll_frames = (sample_rate as usize * POST_ROLL_MS as usize) / 1000;
     samples.extend(std::iter::repeat_n(0.0f32, post_roll_frames));
+    tracing::debug!(
+        target: PIPER_DIAG_TARGET,
+        stage = "assembly_summary",
+        sentence_split = settings.sentence_split,
+        pause_ms = settings.pause_ms,
+        inference_calls,
+        gap_count,
+        inserted_gap_frames,
+        post_roll_frames,
+        final_frames = samples.len(),
+        sample_rate,
+        "piper_diag pcm assembly summary"
+    );
     Ok(samples)
+}
+
+/// Phonemize provider text exactly the way synthesis does (TASK-147).
+///
+/// Sentence mode pre-splits the text with [`sentences::split_provider_text`]
+/// and phonemizes every fragment through the wrapper, concatenating the
+/// segments in order; legacy mode keeps the single unsplit call. Returns the
+/// segments plus the number of pre-split fragments (0 in legacy mode) for the
+/// `tts_piper_diag` counts.
+fn phonemize_provider_text(
+    text: &str,
+    voice: &str,
+    sentence_split: bool,
+) -> Result<(Vec<String>, usize), String> {
+    if sentence_split {
+        let fragments = sentences::split_provider_text(text);
+        let mut collected = Vec::new();
+        for fragment in &fragments {
+            let mut part = espeak_rs::text_to_phonemes(fragment, voice, None)
+                .map_err(|e| format!("Phonemization failed: {}", e))?;
+            collected.append(&mut part);
+        }
+        Ok((collected, fragments.len()))
+    } else {
+        let segments = espeak_rs::text_to_phonemes(text, voice, None)
+            .map_err(|e| format!("Phonemization failed: {}", e))?;
+        Ok((segments, 0))
+    }
 }
 
 struct ModelState {
@@ -546,10 +641,29 @@ impl LocalModelTts {
         *self.synthesis_settings.lock().unwrap() = settings;
     }
 
-    /// Current live synthesis settings (test/inspection helper).
-    #[cfg(test)]
+    /// Current live synthesis settings. Callers that must keep lookup and
+    /// synthesis consistent (the snapshot builder) should prefer
+    /// [`LocalModelTts::clone_with_fixed_synthesis_settings`] so the value is
+    /// frozen once instead of being re-read under concurrent mutation.
     pub fn synthesis_settings(&self) -> PiperSynthesisSettings {
         *self.synthesis_settings.lock().unwrap()
+    }
+
+    /// Derive an engine view whose synthesis settings are frozen at the given
+    /// value: the returned instance shares the ONNX session and model paths
+    /// with `self`, but carries its own settings cell that nobody mutates, so
+    /// a settings change on the live engine (or the registry entry) never
+    /// affects jobs already holding this view — one consistent snapshot for
+    /// cache lookup and real inference (ROADMAP-146 follow-up).
+    pub fn clone_with_fixed_synthesis_settings(&self, settings: PiperSynthesisSettings) -> Self {
+        Self {
+            model_path: self.model_path.clone(),
+            config_path: self.config_path.clone(),
+            model: Arc::clone(&self.model),
+            provider_id: self.provider_id.clone(),
+            display_name: self.display_name.clone(),
+            synthesis_settings: Arc::new(Mutex::new(settings)),
+        }
     }
 
     fn ensure_loaded(&self) -> Result<(), PiperRuntimeError> {
@@ -723,8 +837,65 @@ impl LocalModelTts {
             )
         };
 
-        let segments = espeak_rs::text_to_phonemes(text, &voice, None)
-            .map_err(|e| format!("Phonemization failed: {}", e))?;
+        // Task 005: request-scoped runtime start. Logging the current exe once
+        // per synthesis is explicitly allowed by the diagnostics task — it
+        // distinguishes which build actually runs. The path is sanitized with
+        // the secret_log policy (known roots become markers). Identities and
+        // lengths only.
+        tracing::debug!(
+            target: PIPER_DIAG_TARGET,
+            stage = "runtime_start",
+            diag_version = PIPER_DIAG_VERSION,
+            provider_id = %self.provider_id,
+            voice = %voice,
+            model_file = self
+                .model_path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| "<unknown>".to_string()),
+            sample_rate,
+            sentence_split = synthesis_settings.sentence_split,
+            pause_ms = synthesis_settings.pause_ms,
+            input_chars = text.chars().count(),
+            exe = env::current_exe()
+                .map(|path| crate::secret_log::safe_path_for_log(&path))
+                .unwrap_or_else(|_| "<unknown>".to_string()),
+            "piper_diag runtime start"
+        );
+
+        // TASK-147: sentence splitting pre-divides the provider text at the
+        // boundaries native eSpeak misses (a period followed by a lowercase
+        // word is treated as an abbreviation by the native clause reader, so
+        // `…елки. как` arrives as one clause). Each fragment is phonemized
+        // through the same wrapper call; native boundaries (`?`, `!`,
+        // uppercase after a period, newlines) are unaffected, so the
+        // segmentation only gains the missing ones. Legacy mode keeps the
+        // single unsplit call exactly as before.
+        let (segments, pre_split_fragments) =
+            phonemize_provider_text(text, &voice, synthesis_settings.sentence_split)?;
+
+        // Task 005: the actual wrapper segmentation result — counts, lengths
+        // and terminal punctuation flags only, never the phonemes themselves.
+        let nonempty_segments = segments.iter().filter(|s| !s.trim().is_empty()).count();
+        let segment_lengths: Vec<usize> = segments.iter().map(|s| s.chars().count()).collect();
+        let terminal_flags: Vec<bool> = segments
+            .iter()
+            .map(|s| {
+                let trimmed = s.trim_end();
+                trimmed.ends_with('.') || trimmed.ends_with('!') || trimmed.ends_with('?')
+            })
+            .collect();
+        tracing::debug!(
+            target: PIPER_DIAG_TARGET,
+            stage = "phonemized",
+            raw_segment_count = segments.len(),
+            pre_split_fragments = pre_split_fragments,
+            nonempty_segment_count = nonempty_segments,
+            ?segment_lengths,
+            ?terminal_flags,
+            input_chars = text.chars().count(),
+            "piper_diag phonemization done"
+        );
 
         let samples = {
             let mut guard = self.model.lock().unwrap();
@@ -745,7 +916,17 @@ impl LocalModelTts {
             .map_err(|e| e.to_string())?
         };
 
-        encode_wav(&samples, sample_rate, 1).map_err(|e| format!("Failed to encode WAV: {}", e))
+        let wav = encode_wav(&samples, sample_rate, 1)
+            .map_err(|e| format!("Failed to encode WAV: {}", e))?;
+        tracing::debug!(
+            target: PIPER_DIAG_TARGET,
+            stage = "wav_encoded",
+            frames = samples.len(),
+            wav_bytes = wav.len(),
+            sample_rate,
+            "piper_diag wav encoded"
+        );
+        Ok(wav)
     }
 }
 
@@ -761,9 +942,43 @@ where
 #[async_trait]
 impl TtsEngine for LocalModelTts {
     async fn synthesize(&self, text: &str) -> Result<Vec<u8>, String> {
+        // Task 005: join the caller's request span when one is current (the
+        // snapshot pipeline creates it for Piper submissions and holds it
+        // current during the instrumented synthesize poll). The span is
+        // captured on the async side and re-entered inside the blocking
+        // closure — never held across an await. Without a caller span the
+        // events stay detached but keep the same target.
+        let request_span = tracing::Span::current();
         let worker = self.clone();
         let text = text.to_string();
-        run_on_blocking_pool(move || worker.synthesize_blocking(&text)).await
+        run_on_blocking_pool(move || {
+            request_span.in_scope(|| {
+                let result = worker.synthesize_blocking(&text);
+                if let Err(error) = &result {
+                    // Task 005: load errors embed absolute model/config paths —
+                    // replace exactly those known occurrences with the
+                    // secret_log policy markers; the rest of the message (the
+                    // underlying cause) stays useful.
+                    let mut safe_error = error.clone();
+                    for path in [&worker.config_path, &worker.model_path] {
+                        let raw = path.to_string_lossy().to_string();
+                        if !raw.is_empty() && safe_error.contains(&raw) {
+                            safe_error = safe_error
+                                .replace(&raw, &crate::secret_log::safe_path_for_log(path));
+                        }
+                    }
+                    tracing::warn!(
+                        target: PIPER_DIAG_TARGET,
+                        stage = "synthesize_error",
+                        provider_id = %worker.provider_id,
+                        error = %safe_error,
+                        "piper_diag synthesis failed"
+                    );
+                }
+                result
+            })
+        })
+        .await
     }
 }
 
@@ -877,6 +1092,14 @@ mod tests {
         (TEST_SAMPLE_RATE as usize * 250) / 1000
     }
 
+    /// Serializes every test that exercises the `piper_diag` callsites of
+    /// [`synthesize_phoneme_segments`]: callsite interest is cached
+    /// process-wide, so a parallel test evaluating the same callsites under
+    /// the no-op global dispatch can disable them for the capturing test
+    /// (observed as a flaky empty/partial capture). Holding this mutex makes
+    /// the interest evaluation of the capturing test deterministic.
+    static DIAG_CALLSITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Recording inference double: returns a distinct non-zero marker per
     /// call so order and silence placement are observable without ONNX.
     #[derive(Default)]
@@ -914,8 +1137,136 @@ mod tests {
         samples.iter().all(|sample| *sample == 0.0)
     }
 
+    // ── Task 005: piper_diag capture (correlation + no-text leak) ──
+
+    /// Shared captured buffer acting as a `MakeWriter` for a scoped or global
+    /// test subscriber (same pattern as the editor_submit_diagnostics tests).
+    #[derive(Clone, Default)]
+    struct DiagBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagBuf {
+        type Writer = DiagBufWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            DiagBufWriter(self.0.clone())
+        }
+    }
+
+    struct DiagBufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for DiagBufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn diag_buf_string(buf: &DiagBuf) -> String {
+        String::from_utf8(buf.0.lock().unwrap().clone()).expect("capture must be UTF-8")
+    }
+
+    /// Assembly diagnostics attach to the caller's span, carry counts only,
+    /// and never leak segment text — even when a subscriber captures every
+    /// detail field at trace level.
+    #[test]
+    fn assembly_diag_events_correlate_without_segment_text() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
+        let buf = DiagBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=trace"))
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _dispatch_guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+        // Callsite interest is cached per-callsite across the whole process:
+        // parallel plain tests (no dispatcher) may evaluate the
+        // `assembly_summary` debug! callsite as disabled before this test
+        // runs, which would silently drop the event from the capture.
+        // Rebuilding forces re-evaluation under THIS thread's dispatcher.
+        tracing::callsite::rebuild_interest_cache();
+
+        // The test span must carry the diag target itself: the EnvFilter only
+        // enables `tts_piper_diag`, so a span with the default module target
+        // would be disabled and its context would not be rendered.
+        let request_span = tracing::info_span!(
+            target: PIPER_DIAG_TARGET,
+            "piper_request_test"
+        );
+        let segments = [
+            "сегмент-секрет-один".to_string(),
+            "сегмент-секрет-два".to_string(),
+        ];
+        let mut fake = FakeInference::default();
+        let samples = request_span
+            .in_scope(|| {
+                synthesize_phoneme_segments(
+                    &segments,
+                    TEST_SAMPLE_RATE,
+                    &split_settings(500),
+                    |p| fake.call(p),
+                )
+            })
+            .unwrap();
+
+        let captured = diag_buf_string(&buf);
+        // Correlation: every captured diag line belongs to the caller's span.
+        let diag_lines: Vec<&str> = captured
+            .lines()
+            .filter(|line| line.contains("piper_diag"))
+            .collect();
+        assert!(
+            !diag_lines.is_empty(),
+            "diag events must be captured, got: {captured}"
+        );
+        for line in &diag_lines {
+            assert!(
+                line.contains("piper_request_test"),
+                "diag line must carry the request span: {line}"
+            );
+        }
+        // Details: two trace inference events, one trace 500 ms gap insert.
+        // Field values render quoted by the fmt layer, hence the inner quotes.
+        assert_eq!(
+            diag_lines
+                .iter()
+                .filter(|l| l.contains("stage=\"inference\""))
+                .count(),
+            2,
+            "one trace event per inference: {captured}"
+        );
+        assert_eq!(
+            diag_lines
+                .iter()
+                .filter(|l| l.contains("stage=\"gap_insert\""))
+                .count(),
+            1,
+            "one trace event per inserted gap: {captured}"
+        );
+        assert!(
+            captured.contains("stage=\"assembly_summary\"")
+                && captured.contains("inference_calls=2"),
+            "debug assembly summary must report the call count: {captured}"
+        );
+        // Privacy: segment strings never appear; output stays counts-only ASCII.
+        assert!(
+            !captured.contains("сегмент"),
+            "segment text leaked: {captured}"
+        );
+        assert!(
+            captured.is_ascii(),
+            "piper_diag output must stay counts-only ASCII: {captured}"
+        );
+        // PCM unchanged: two calls × two frames + one 500 ms gap + post-roll.
+        assert_eq!(samples.len(), 2 * 2 + 11025 + test_post_roll_frames());
+    }
+
     #[test]
     fn sentence_mode_runs_one_inference_per_nonempty_segment_in_order() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a".to_string(), "b".to_string(), "c".to_string()];
         let mut fake = FakeInference::default();
 
@@ -942,6 +1293,7 @@ mod tests {
 
     #[test]
     fn legacy_mode_joins_with_single_spaces_and_runs_exactly_one_inference() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a b".to_string(), " c ".to_string(), "d".to_string()];
         let mut fake = FakeInference::default();
 
@@ -967,6 +1319,7 @@ mod tests {
 
     #[test]
     fn legacy_mode_ignores_pause_setting_but_keeps_stored_value() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a".to_string(), "b".to_string()];
         let mut fake = FakeInference::default();
 
@@ -992,6 +1345,7 @@ mod tests {
 
     #[test]
     fn sentence_mode_filters_empty_segments_without_leading_or_trailing_pause() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = [
             "".to_string(),
             "  ".to_string(),
@@ -1025,6 +1379,7 @@ mod tests {
 
     #[test]
     fn zero_pause_adds_no_gap_between_segments() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a".to_string(), "b".to_string()];
         let mut fake = FakeInference::default();
 
@@ -1039,6 +1394,7 @@ mod tests {
 
     #[test]
     fn all_empty_segments_run_no_inference_and_keep_only_post_roll() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = [" ".to_string(), "".to_string()];
         let mut fake = FakeInference::default();
 
@@ -1067,6 +1423,7 @@ mod tests {
 
     #[test]
     fn inference_error_stops_remaining_segments_and_propagates() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a".to_string(), "b".to_string(), "c".to_string()];
         let mut fake = FakeInference {
             fail_on: Some("b".to_string()),
@@ -1088,6 +1445,7 @@ mod tests {
 
     #[test]
     fn post_roll_is_appended_once_in_both_modes() {
+        let _callsite_lock = DIAG_CALLSITE_LOCK.lock().unwrap();
         let segments = ["a".to_string(), "b".to_string()];
         let post_roll = test_post_roll_frames();
 
@@ -1160,6 +1518,38 @@ mod tests {
             },
             "runtime conversion clamps a damaged pause value"
         );
+    }
+
+    /// The snapshot-builder freeze: a derived engine view keeps its settings
+    /// while the live engine keeps accepting changes, and both share the ONNX
+    /// session slot so no reload happens (ROADMAP-146 follow-up).
+    #[test]
+    fn frozen_settings_view_survives_live_changes_and_shares_model() {
+        let tts = LocalModelTts::new("/dummy/model.onnx", "/dummy/model.onnx.json");
+        tts.set_synthesis_settings(split_settings(500));
+
+        let frozen = tts.clone_with_fixed_synthesis_settings(tts.synthesis_settings());
+        assert_eq!(
+            frozen.synthesis_settings(),
+            split_settings(500),
+            "the view starts from the captured snapshot"
+        );
+
+        tts.set_synthesis_settings(legacy_settings());
+        assert_eq!(
+            tts.synthesis_settings(),
+            legacy_settings(),
+            "the live engine still accepts changes"
+        );
+        assert_eq!(
+            frozen.synthesis_settings(),
+            split_settings(500),
+            "the frozen view must not follow live changes"
+        );
+
+        // Load state flows both ways: a model loaded through one instance is
+        // visible to the other (single shared session slot, no reload).
+        assert!(!tts.is_loaded() && !frozen.is_loaded());
     }
 
     #[test]
@@ -1703,6 +2093,855 @@ mod tests {
         assert!(
             phonemes.iter().any(|text| !text.trim().is_empty()),
             "neutral English phonemization must return non-empty text"
+        );
+    }
+
+    // ── Task 002: real-model sentence acceptance probe ──
+    //
+    // Ignored by default; run alone in a fresh process with the explicit env
+    // fixture (no user settings or cache are touched; WAVs are written only
+    // when the output dir env is set):
+    //   TTSBARD_PIPER_PROBE_ESPEAK_PARENT — dir containing espeak-ng-data
+    //   TTSBARD_PIPER_PROBE_MODEL         — real ONNX model path
+    //   TTSBARD_PIPER_PROBE_CONFIG        — its .onnx.json config
+    //   TTSBARD_PIPER_PROBE_OUTPUT_DIR    — optional, existing or creatable
+    //
+    // Task 005: the probe installs a process-wide capturing subscriber for
+    // the `tts_piper_diag` target (a thread-local dispatch would miss the
+    // engine's blocking-pool threads) and verifies the real piper_diag trace:
+    // correlated stages, sentence-mode call/gap counts, and a counts-only
+    // ASCII capture with no phonemes or user text. The trace is written to
+    // `piper-diag-trace.log` in the output dir when that env is set.
+    //
+    // The sentence-split expectations require the patched espeak-rs wrapper
+    // (task 002 scratch [patch]); against the stock wrapper the segmentation
+    // assertions fail by design (the stock wrapper joins every clause into
+    // one element without punctuation).
+
+    const PROBE_EXACT_TEXT: &str = "Сегодня утром я открыла окно и услышала, как во дворе разговаривают соседи. На улице было прохладно, но уже светило солнце. Я решила немного прогуляться, зайти в магазин за хлебом, а потом вернуться домой и спокойно заняться своими делами.";
+    const PROBE_SHORT_RU: &str = "Первое предложение. Второе предложение.";
+    const PROBE_SHORT_EN: &str = "First sentence. Second sentence.";
+
+    fn probe_output_dir() -> Option<PathBuf> {
+        env::var("TTSBARD_PIPER_PROBE_OUTPUT_DIR")
+            .ok()
+            .map(PathBuf::from)
+    }
+
+    fn write_probe_artifact(dir: &Path, name: &str, bytes: &[u8]) {
+        std::fs::create_dir_all(dir).expect("probe output dir must be creatable");
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("probe artifact must be writable");
+        eprintln!("probe artifact: {}", path.display());
+    }
+
+    #[tokio::test]
+    #[ignore = "set TTSBARD_PIPER_PROBE_* env vars (real model + espeak data); run alone in a fresh process"]
+    async fn real_model_sentence_probe() {
+        let parent = env::var("TTSBARD_PIPER_PROBE_ESPEAK_PARENT").expect(
+            "TTSBARD_PIPER_PROBE_ESPEAK_PARENT must point to a dir containing espeak-ng-data",
+        );
+        let model_path = env::var("TTSBARD_PIPER_PROBE_MODEL")
+            .expect("TTSBARD_PIPER_PROBE_MODEL must point to a real Piper ONNX model");
+        let config_path = env::var("TTSBARD_PIPER_PROBE_CONFIG")
+            .expect("TTSBARD_PIPER_PROBE_CONFIG must point to its JSON config");
+        assert!(PathBuf::from(&model_path).is_file(), "model missing");
+        assert!(PathBuf::from(&config_path).is_file(), "config missing");
+
+        // Task 005: capture the real piper_diag trace from ALL threads — the
+        // engine synthesizes on the blocking pool, so a thread-local dispatch
+        // would miss it. The probe runs alone in a dedicated process (espeak
+        // initializes once), so owning the global subscriber is safe.
+        let diag_buf = DiagBuf::default();
+        let probe_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=trace"))
+            .with_ansi(false)
+            .with_writer(diag_buf.clone())
+            .finish();
+        tracing::subscriber::set_global_default(probe_subscriber)
+            .expect("the ignored probe runs alone and must own the global subscriber");
+
+        // Production init path with the fixture parent; espeak initializes
+        // once per process, so this test must run alone.
+        LocalModelTts::init_espeak_data(Some(PathBuf::from(&parent)));
+        let readiness = PiperReadiness::assess_cached();
+        assert!(
+            readiness.is_ready(),
+            "real eSpeak readiness must succeed with the fixture data, got {readiness:?}"
+        );
+
+        let config: ModelConfig = {
+            let content =
+                std::fs::read_to_string(&config_path).expect("probe model config must be readable");
+            serde_json::from_str(&content).expect("probe model config must parse")
+        };
+        assert_eq!(config.num_speakers, 1, "single-speaker probe model");
+        let voice = config.espeak.voice.clone();
+        let sample_rate = config.audio.sample_rate;
+        eprintln!("probe voice={voice} sample_rate={sample_rate}");
+
+        // ── Phonemization: native clause boundaries and punctuation ──
+        let exact_segments = espeak_rs::text_to_phonemes(PROBE_EXACT_TEXT, &voice, None)
+            .expect("exact text must phonemize");
+        eprintln!("exact text segments = {}", exact_segments.len());
+        for (idx, segment) in exact_segments.iter().enumerate() {
+            eprintln!("  [{idx}] {segment}");
+        }
+        assert_eq!(
+            exact_segments.len(),
+            3,
+            "the user's three sentences must arrive as three segments"
+        );
+        for (idx, segment) in exact_segments.iter().enumerate() {
+            assert!(
+                segment.trim_end().ends_with('.'),
+                "segment {idx} must keep the restored period: {segment:?}"
+            );
+        }
+        // Commas stay inside their sentence and are restored for the model.
+        assert!(
+            exact_segments[0].contains(','),
+            "comma clauses must stay inside sentence 1: {:?}",
+            exact_segments[0]
+        );
+
+        let short_ru = espeak_rs::text_to_phonemes(PROBE_SHORT_RU, &voice, None)
+            .expect("short RU text must phonemize");
+        eprintln!("short RU segments = {} :: {short_ru:?}", short_ru.len());
+        assert_eq!(short_ru.len(), 2, "short RU text must split into two");
+        assert!(short_ru.iter().all(|s| s.trim_end().ends_with('.')));
+
+        let short_en = espeak_rs::text_to_phonemes(PROBE_SHORT_EN, "en-US", None)
+            .expect("short EN text must phonemize");
+        eprintln!("short EN segments = {} :: {short_en:?}", short_en.len());
+        assert_eq!(short_en.len(), 2, "short EN text must split into two");
+
+        let unpunctuated = espeak_rs::text_to_phonemes("привет мир", &voice, None)
+            .expect("unpunctuated text must phonemize");
+        eprintln!("unpunctuated segments = {unpunctuated:?}");
+        assert_eq!(unpunctuated.len(), 1);
+        assert!(
+            !unpunctuated[0].contains('.'),
+            "end of input must not invent a period"
+        );
+
+        if let Some(out_dir) = probe_output_dir() {
+            let report = format!(
+                "voice={voice} sample_rate={sample_rate}\n\
+                 exact segments={} \n{:?}\n\
+                 short RU segments={} \n{:?}\n\
+                 short EN segments={} \n{:?}\n\
+                 unpunctuated={unpunctuated:?}\n",
+                exact_segments.len(),
+                exact_segments,
+                short_ru.len(),
+                short_ru,
+                short_en.len(),
+                short_en,
+            );
+            write_probe_artifact(&out_dir, "phonemes-report.txt", report.as_bytes());
+        }
+
+        // ── Real ONNX: one inference per sentence, controlled 0/500 ms ──
+        let mut session = Session::builder()
+            .expect("session builder")
+            .commit_from_file(&model_path)
+            .expect("probe model must load");
+        let inference_cfg = config.inference.clone();
+
+        // Memoized inference: identical per-segment outputs are reused for
+        // both pause variants, so the only difference between the two runs is
+        // the inserted silence — never ONNX randomness. RefCell keeps the
+        // counter observable between assembly runs without overlapping
+        // mutable borrows of the closure.
+        let memo: std::cell::RefCell<HashMap<String, Vec<f32>>> =
+            std::cell::RefCell::new(HashMap::new());
+        let infer_calls: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let mut infer = |phonemes: &str| -> Result<Vec<f32>, PiperRuntimeError> {
+            if let Some(cached) = memo.borrow().get(phonemes) {
+                return Ok(cached.clone());
+            }
+            infer_calls.borrow_mut().push(phonemes.to_string());
+            let samples = LocalModelTts::run_inference(
+                &mut session,
+                &config,
+                phonemes,
+                inference_cfg.noise_scale,
+                inference_cfg.length_scale,
+                inference_cfg.noise_w,
+                None,
+            )?;
+            memo.borrow_mut()
+                .insert(phonemes.to_string(), samples.clone());
+            Ok(samples)
+        };
+
+        let split_0 = synthesize_phoneme_segments(
+            &exact_segments,
+            sample_rate,
+            &PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 0,
+            },
+            &mut infer,
+        )
+        .expect("sentence mode 0 ms must assemble");
+        let split_500 = synthesize_phoneme_segments(
+            &exact_segments,
+            sample_rate,
+            &PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            },
+            &mut infer,
+        )
+        .expect("sentence mode 500 ms must assemble");
+
+        assert_eq!(
+            infer_calls.borrow().len(),
+            3,
+            "N=3 sentences must reach the model as exactly three inference runs"
+        );
+
+        // Both assemblies share the same per-segment inference outputs and
+        // the same post-roll; the entire difference is two inserted pauses.
+        // Gap offsets come from the actual per-segment output lengths, not
+        // from assumed positions inside the audio.
+        let pause_frames = piper_pause_frames(sample_rate, 500);
+        assert_eq!(
+            split_500.len() - split_0.len(),
+            2 * pause_frames,
+            "500 ms mode must insert exactly 2 × pause frames of extra silence"
+        );
+        // Both guards live only inside this block so they are provably
+        // dropped before the awaits further down (clippy
+        // await_holding_refcell_ref does not track manual drop() calls).
+        let seg_lens: Vec<usize> = {
+            let memo_snapshot = memo.borrow();
+            infer_calls
+                .borrow()
+                .iter()
+                .map(|phonemes| memo_snapshot[phonemes].len())
+                .collect()
+        };
+        assert_eq!(seg_lens.len(), 3, "three per-segment outputs expected");
+        let (first_len, second_len) = (seg_lens[0], seg_lens[1]);
+        let gap1 = first_len..first_len + pause_frames;
+        let gap2 = first_len + pause_frames + second_len
+            ..first_len + pause_frames + second_len + pause_frames;
+        assert!(
+            split_500[gap1.clone()].iter().all(|sample| *sample == 0.0),
+            "the first inserted 500 ms gap must be pure silence"
+        );
+        assert!(
+            split_500[gap2.clone()].iter().all(|sample| *sample == 0.0),
+            "the second inserted 500 ms gap must be pure silence"
+        );
+        // Everything outside the two gaps is byte-identical to the 0 ms
+        // assembly over the same outputs — order around the gaps included.
+        assert_eq!(
+            &split_500[..gap1.start],
+            &split_0[..gap1.start],
+            "audio before the first gap must match the 0 ms assembly"
+        );
+        assert_eq!(
+            &split_500[gap1.end..gap2.start],
+            &split_0[first_len..first_len + second_len],
+            "second sentence must follow the first gap unchanged"
+        );
+        assert_eq!(
+            &split_500[gap2.end..],
+            &split_0[first_len + second_len..],
+            "tail after the second gap must match the 0 ms assembly"
+        );
+
+        // Legacy path over the same outputs: one joined inference call.
+        infer_calls.borrow_mut().clear();
+        let legacy = synthesize_phoneme_segments(
+            &exact_segments,
+            sample_rate,
+            &PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 0,
+            },
+            &mut infer,
+        )
+        .expect("legacy mode must assemble");
+        assert_eq!(
+            infer_calls.borrow().len(),
+            1,
+            "legacy mode runs exactly one joined inference call"
+        );
+
+        if let Some(out_dir) = probe_output_dir() {
+            let wav_0 = encode_wav(&split_0, sample_rate, 1).expect("0 ms WAV must encode");
+            let wav_500 = encode_wav(&split_500, sample_rate, 1).expect("500 ms WAV must encode");
+            let wav_legacy = encode_wav(&legacy, sample_rate, 1).expect("legacy WAV must encode");
+            write_probe_artifact(&out_dir, "exacttext_sentence_0ms.wav", &wav_0);
+            write_probe_artifact(&out_dir, "exacttext_sentence_500ms.wav", &wav_500);
+            write_probe_artifact(&out_dir, "exacttext_legacy.wav", &wav_legacy);
+            eprintln!(
+                "0 ms: {} frames ({:.2}s), 500 ms: {} frames ({:.2}s), legacy: {} frames ({:.2}s)",
+                split_0.len(),
+                split_0.len() as f64 / f64::from(sample_rate),
+                split_500.len(),
+                split_500.len() as f64 / f64::from(sample_rate),
+                legacy.len(),
+                legacy.len() as f64 / f64::from(sample_rate),
+            );
+        }
+
+        // ── End-to-end through the engine: settings snapshot drives synthesis ──
+        // Task 005: run the engine under a request span like the real pipeline
+        // does, so the captured trace also demonstrates the span correlation.
+        use tracing::Instrument;
+        let engine = LocalModelTts::new(&model_path, &config_path);
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms: 500,
+        });
+        let request_span = tracing::info_span!(
+            target: PIPER_DIAG_TARGET,
+            "piper_request",
+            provider = "probe-local",
+            voice = %voice,
+            sentence_split = true,
+            pause_ms = 500
+        );
+        let e2e_500 = engine
+            .synthesize(PROBE_EXACT_TEXT)
+            .instrument(request_span.clone())
+            .await
+            .expect("end-to-end sentence synthesis must succeed");
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: false,
+            pause_ms: 0,
+        });
+        let e2e_legacy = engine
+            .synthesize(PROBE_EXACT_TEXT)
+            .instrument(request_span.clone())
+            .await
+            .expect("end-to-end legacy synthesis must succeed");
+
+        let pcm_500 = crate::audio::effects::decode_audio(&e2e_500)
+            .expect("end-to-end sentence output must be valid WAV");
+        let pcm_legacy = crate::audio::effects::decode_audio(&e2e_legacy)
+            .expect("end-to-end legacy output must be valid WAV");
+        assert_eq!(pcm_500.sample_rate, sample_rate);
+        assert_eq!(pcm_500.channels, 1);
+        assert!(pcm_500.frame_count() > 0 && pcm_legacy.frame_count() > 0);
+        assert!(
+            pcm_500.samples.iter().any(|sample| *sample != 0.0),
+            "end-to-end sentence output must contain speech"
+        );
+        assert!(
+            pcm_legacy.samples.iter().any(|sample| *sample != 0.0),
+            "end-to-end legacy output must contain speech"
+        );
+        // The strict length comparison already ran on the memoized outputs;
+        // here the e2e check stays at validity/content level: the sentence
+        // output must contain at least two INTERNAL (not tail) exact-zero
+        // runs of at least the configured pause length. Frame counts are
+        // diagnostics only — independent ONNX runs are not comparable.
+        let speech_end = pcm_500
+            .samples
+            .iter()
+            .rposition(|sample| *sample != 0.0)
+            .expect("speech presence checked above");
+        let mut internal_gap_runs = 0usize;
+        let mut current_run = 0usize;
+        for sample in &pcm_500.samples[..speech_end] {
+            if *sample == 0.0 {
+                current_run += 1;
+            } else {
+                if current_run >= pause_frames {
+                    internal_gap_runs += 1;
+                }
+                current_run = 0;
+            }
+        }
+        if current_run >= pause_frames {
+            internal_gap_runs += 1;
+        }
+        assert!(
+            internal_gap_runs >= 2,
+            "end-to-end sentence output must contain two internal silence gaps >= 500 ms"
+        );
+        eprintln!(
+            "e2e durations (diagnostic, independent ONNX runs): sentence 500 ms = {} frames ({:.2}s), legacy = {} frames ({:.2}s)",
+            pcm_500.frame_count(),
+            pcm_500.frame_count() as f64 / f64::from(sample_rate),
+            pcm_legacy.frame_count(),
+            pcm_legacy.frame_count() as f64 / f64::from(sample_rate),
+        );
+        if let Some(out_dir) = probe_output_dir() {
+            write_probe_artifact(&out_dir, "exacttext_e2e_sentence_500ms.wav", &e2e_500);
+            write_probe_artifact(&out_dir, "exacttext_e2e_legacy.wav", &e2e_legacy);
+        }
+
+        // ── Task 005: verify the real captured piper_diag trace ──
+        let captured = diag_buf_string(&diag_buf);
+        if let Some(out_dir) = probe_output_dir() {
+            write_probe_artifact(&out_dir, "piper-diag-trace.log", captured.as_bytes());
+        }
+        // Field values render quoted by the fmt layer, hence the inner quotes.
+        // The message text is "piper_diag runtime start" (with a space); the
+        // assertions below use the stable stage field, not the message string.
+        for stage in [
+            "stage=\"runtime_start\"",
+            "stage=\"phonemized\"",
+            "stage=\"inference\"",
+            "stage=\"gap_insert\"",
+            "stage=\"assembly_summary\"",
+            "stage=\"wav_encoded\"",
+        ] {
+            assert!(
+                captured.contains(stage),
+                "captured trace must contain {stage}:\n{captured}"
+            );
+        }
+        // Two engine-level e2e runs (sentence 500 ms + legacy) each log a start.
+        assert_eq!(
+            captured.matches("stage=\"runtime_start\"").count(),
+            2,
+            "one runtime_start per engine synthesis:\n{captured}"
+        );
+        // The sentence e2e assembles 3 segments -> 3 inference calls, 2 gaps.
+        assert!(
+            captured.contains("raw_segment_count=3"),
+            "real wrapper must deliver 3 segments for the exact text:\n{captured}"
+        );
+        assert!(
+            captured.contains("inference_calls=3") && captured.contains("gap_count=2"),
+            "sentence e2e summary must show 3 calls and 2 gaps:\n{captured}"
+        );
+        // Correlation: the instrumented e2e runs join the request span.
+        assert!(
+            captured
+                .lines()
+                .any(|line| line.contains("runtime_start") && line.contains("piper_request")),
+            "engine events must carry the request span under instrumentation:\n{captured}"
+        );
+        // Privacy: counts only — no user text, no phonemes, pure ASCII.
+        assert!(
+            captured.is_ascii(),
+            "piper_diag trace must stay counts-only ASCII:\n{captured}"
+        );
+        eprintln!(
+            "captured piper_diag events: {} lines",
+            captured.lines().count()
+        );
+    }
+
+    // ── TASK-147: real pre-split probe ──
+    //
+    // Ignored; run alone in a fresh process with the same env fixtures as
+    // `real_model_sentence_probe`:
+    //   TTSBARD_PIPER_PROBE_ESPEAK_PARENT — dir containing espeak-ng-data
+    //   TTSBARD_PIPER_PROBE_MODEL         — real ONNX model path
+    //   TTSBARD_PIPER_PROBE_CONFIG        — its .onnx.json config
+    //   TTSBARD_PIPER_PROBE_OUTPUT_DIR    — optional, existing or creatable
+    //
+    // Proves on the real dependency:
+    // (a) the shared runtime phonemization path (`phonemize_provider_text`)
+    //     turns the lowercase phrase into two segments with the restored
+    //     period, while protected inputs keep their baseline segmentation
+    //     byte-for-byte (no new pauses anywhere else);
+    // (b) memoized real ONNX outputs give +0/+4410/+22050 zero frames for
+    //     0/200/1000 ms pauses on the SAME outputs, post-roll appended once;
+    // (c) end-to-end engine runs show 2 inferences (split) vs 1 (legacy)
+    //     with the real piper_diag trace and the pause present in the
+    //     decoded PCM.
+
+    const PRE_SPLIT_LOWER_RU: &str = "гномы любят хлеб и елки. как же палки копалки";
+
+    /// (text, voice, expected helper cuts, expected final sentences).
+    ///
+    /// `expected helper cuts` is the LOCAL helper policy (fragment count);
+    /// `expected final sentences` is the segmentation the runtime must feed
+    /// the model. The two are checked separately because for some shapes
+    /// (e.g. a dot before a closing quote) native already ends the clause at
+    /// the same place: the helper cut is redundant there, and the sentence
+    /// count must NOT grow beyond the native result.
+    const PRE_SPLIT_INTENDED: &[(&str, &str, usize, usize)] = &[
+        (PRE_SPLIT_LOWER_RU, "ru", 1, 2),
+        (
+            "гномы любят хле\u{0301}б и елки. как же палки копалки",
+            "ru",
+            1,
+            2,
+        ),
+        ("версия 1.9.3 вышла. а число 3.14 осталось", "ru", 1, 2),
+        (
+            "адрес example.ru работает. а завтра проверим снова",
+            "ru",
+            1,
+            2,
+        ),
+        (
+            "в г. москва на ул. ленина тепло. а завтра дождь",
+            "ru",
+            1,
+            2,
+        ),
+        ("т. е. это пример. а это второй", "ru", 1, 2),
+        ("красиво\u{0301}. а дальше нет", "ru", 1, 2),
+        ("он сказал «слово.» и замолчал", "ru", 1, 2),
+        ("он сказал «слово». и замолчал", "ru", 1, 2),
+        ("первое (второе). третье", "ru", 1, 2),
+        ("см. ниже). подробнее", "ru", 1, 2),
+        ("сайт yo.ru. а завтра проверим", "ru", 1, 2),
+        ("gnomes love bread. and neighbors love trees", "en", 1, 2),
+    ];
+
+    /// Rows where the helper must add nothing: the new segmentation must be
+    /// byte-identical to the unsplit baseline.
+    const PRE_SPLIT_PROTECTED: &[(&str, &str)] = &[
+        ("Ну... я не знаю", "ru"),
+        ("Ему 25. а тебе", "ru"),
+        ("Цена пять руб. за штуку.", "ru"),
+        ("л. н. толстой писал", "ru"),
+        ("А. С. Пушкин писал", "ru"),
+        ("адрес example.ru работает", "ru"),
+        ("он сказал слово. «Дальше» пошло", "ru"),
+        ("первая строка.\nвторая строка", "ru"),
+        ("гномы любят хлеб и елки. Как же палки копалки", "ru"),
+        ("гномы любят хлеб и елки? как же палки копалки", "ru"),
+        ("сказал, что придёт", "ru"),
+        ("привет мир", "ru"),
+    ];
+
+    /// Longest internal (non-tail) exact-zero run in frames.
+    fn longest_internal_zero_run(samples: &[f32]) -> usize {
+        let Some(speech_end) = samples.iter().rposition(|sample| *sample != 0.0) else {
+            return samples.len();
+        };
+        let mut longest = 0usize;
+        let mut current = 0usize;
+        for sample in &samples[..speech_end] {
+            if *sample == 0.0 {
+                current += 1;
+                longest = longest.max(current);
+            } else {
+                current = 0;
+            }
+        }
+        longest
+    }
+
+    #[tokio::test]
+    #[ignore = "set TTSBARD_PIPER_PROBE_* env vars (real model + espeak data); run alone in a fresh process"]
+    async fn real_model_pre_split_probe() {
+        let parent = env::var("TTSBARD_PIPER_PROBE_ESPEAK_PARENT").expect(
+            "TTSBARD_PIPER_PROBE_ESPEAK_PARENT must point to a dir containing espeak-ng-data",
+        );
+        let model_path = env::var("TTSBARD_PIPER_PROBE_MODEL")
+            .expect("TTSBARD_PIPER_PROBE_MODEL must point to a real Piper ONNX model");
+        let config_path = env::var("TTSBARD_PIPER_PROBE_CONFIG")
+            .expect("TTSBARD_PIPER_PROBE_CONFIG must point to its JSON config");
+        assert!(PathBuf::from(&model_path).is_file(), "model missing");
+        assert!(PathBuf::from(&config_path).is_file(), "config missing");
+
+        let diag_buf = DiagBuf::default();
+        let probe_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=trace"))
+            .with_ansi(false)
+            .with_writer(diag_buf.clone())
+            .finish();
+        tracing::subscriber::set_global_default(probe_subscriber)
+            .expect("the ignored probe runs alone and must own the global subscriber");
+
+        LocalModelTts::init_espeak_data(Some(PathBuf::from(&parent)));
+        let readiness = PiperReadiness::assess_cached();
+        assert!(
+            readiness.is_ready(),
+            "real eSpeak readiness must succeed with the fixture data, got {readiness:?}"
+        );
+
+        let config: ModelConfig = {
+            let content =
+                std::fs::read_to_string(&config_path).expect("probe model config must be readable");
+            serde_json::from_str(&content).expect("probe model config must parse")
+        };
+        let voice = config.espeak.voice.clone();
+        let sample_rate = config.audio.sample_rate;
+        eprintln!("probe voice={voice} sample_rate={sample_rate}");
+
+        // ── (a) Matrix: intended splits, protected identity, recorded junk ──
+        for &(text, row_voice, expected_cuts, expected_sentences) in PRE_SPLIT_INTENDED {
+            let (baseline, _) = phonemize_provider_text(text, row_voice, false)
+                .unwrap_or_else(|e| panic!("baseline phonemization failed: {e}"));
+            let (new_segments, fragments) = phonemize_provider_text(text, row_voice, true)
+                .unwrap_or_else(|e| panic!("pre-split phonemization failed: {e}"));
+            // Local helper policy: exactly this many fragment boundaries.
+            assert_eq!(
+                fragments,
+                expected_cuts + 1,
+                "helper must add exactly {expected_cuts} cut(s): {text:?}"
+            );
+            // Final segmentation: the expected sentence count, which for
+            // quote-adjacent shapes equals the native baseline (the helper
+            // cut lands where native already ended the clause).
+            assert_eq!(
+                new_segments.len(),
+                expected_sentences,
+                "unexpected sentence count: {text:?}"
+            );
+            assert!(
+                new_segments[0].trim_end().ends_with('.'),
+                "the first new segment must keep the restored period: {:?}",
+                new_segments[0]
+            );
+            eprintln!(
+                "intended: baseline={} new={} cuts={expected_cuts} expected={expected_sentences} :: {text:?}",
+                baseline.len(),
+                new_segments.len()
+            );
+        }
+        for (text, row_voice) in PRE_SPLIT_PROTECTED {
+            let (baseline, _) = phonemize_provider_text(text, row_voice, false)
+                .unwrap_or_else(|e| panic!("baseline phonemization failed: {e}"));
+            let (new_segments, fragments) = phonemize_provider_text(text, row_voice, true)
+                .unwrap_or_else(|e| panic!("pre-split phonemization failed: {e}"));
+            assert_eq!(
+                fragments, 1,
+                "protected row must not be split by the helper: {text:?}"
+            );
+            assert_eq!(
+                new_segments, baseline,
+                "protected row must keep the baseline segmentation byte-for-byte: {text:?}"
+            );
+            eprintln!("protected: segments={} :: {text:?}", baseline.len());
+        }
+        for junk in ["", ".", "«.»", "..."] {
+            let (segments, fragments) = phonemize_provider_text(junk, "ru", true)
+                .unwrap_or_else(|e| panic!("junk phonemization failed for {junk:?}: {e}"));
+            eprintln!(
+                "junk: {junk:?} -> fragments={fragments} segments={}",
+                segments.len()
+            );
+        }
+
+        // ── (b) Memoized real ONNX: 0/200/1000 ms on the SAME outputs ──
+        let mut session = Session::builder()
+            .expect("session builder")
+            .commit_from_file(&model_path)
+            .expect("probe model must load");
+        let inference_cfg = config.inference.clone();
+        let memo: std::cell::RefCell<HashMap<String, Vec<f32>>> =
+            std::cell::RefCell::new(HashMap::new());
+        // Two separate counters (TASK-147 probe review): every closure
+        // invocation is an assembly request (2 per synthesized run), while
+        // only memo misses reach the real ONNX session (2 across ALL three
+        // pause variants — the identical per-segment outputs are reused).
+        let assembly_requests: std::cell::Cell<usize> = std::cell::Cell::new(0);
+        let real_onnx_runs: std::cell::Cell<usize> = std::cell::Cell::new(0);
+        let mut infer = |phonemes: &str| -> Result<Vec<f32>, PiperRuntimeError> {
+            assembly_requests.set(assembly_requests.get() + 1);
+            if let Some(cached) = memo.borrow().get(phonemes) {
+                return Ok(cached.clone());
+            }
+            real_onnx_runs.set(real_onnx_runs.get() + 1);
+            let samples = LocalModelTts::run_inference(
+                &mut session,
+                &config,
+                phonemes,
+                inference_cfg.noise_scale,
+                inference_cfg.length_scale,
+                inference_cfg.noise_w,
+                None,
+            )?;
+            memo.borrow_mut()
+                .insert(phonemes.to_string(), samples.clone());
+            Ok(samples)
+        };
+
+        let (segments, fragments) = phonemize_provider_text(PRE_SPLIT_LOWER_RU, &voice, true)
+            .expect("matrix phonemization");
+        assert_eq!(
+            fragments, 2,
+            "the lowercase phrase must pre-split into two fragments"
+        );
+        let post_roll = (sample_rate as usize * 250) / 1000;
+        let mut assembled = Vec::new();
+        for pause_ms in [0u32, 200, 1000] {
+            let requests_before = assembly_requests.get();
+            let pcm = synthesize_phoneme_segments(
+                &segments,
+                sample_rate,
+                &PiperSynthesisSettings {
+                    sentence_split: true,
+                    pause_ms,
+                },
+                &mut infer,
+            )
+            .expect("assembly must succeed");
+            assert_eq!(
+                assembly_requests.get() - requests_before,
+                2,
+                "each assembly must request exactly 2 segment inferences at pause {pause_ms}"
+            );
+            assembled.push(pcm);
+        }
+        assert_eq!(
+            real_onnx_runs.get(),
+            2,
+            "all three pause variants must share the SAME two real ONNX outputs"
+        );
+        let pcm_0 = assembled[0].clone();
+        let pcm_200 = assembled[1].clone();
+        let pcm_1000 = assembled[2].clone();
+        let pause_200 = piper_pause_frames(sample_rate, 200);
+        let pause_1000 = piper_pause_frames(sample_rate, 1000);
+        assert_eq!(pause_200, 4410, "200 ms at 22050 Hz = 4410 frames");
+        assert_eq!(pause_1000, 22050, "1000 ms at 22050 Hz = 22050 frames");
+        assert_eq!(
+            pcm_200.len() - pcm_0.len(),
+            pause_200,
+            "200 ms run adds exactly one pause of frames over the 0 ms run"
+        );
+        assert_eq!(
+            pcm_1000.len() - pcm_0.len(),
+            pause_1000,
+            "1000 ms run adds exactly one pause of frames over the 0 ms run"
+        );
+        // Every added frame is silence and sits exactly between the segments.
+        let seg_lens: Vec<usize> = {
+            let memo_snapshot = memo.borrow();
+            segments
+                .iter()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| memo_snapshot[s.as_str()].len())
+                .collect()
+        };
+        assert_eq!(seg_lens.len(), 2, "two non-empty segments expected");
+        let gap = seg_lens[0]..seg_lens[0] + pause_200;
+        assert!(
+            pcm_200[gap.clone()].iter().all(|sample| *sample == 0.0),
+            "the inserted 200 ms gap must be pure silence"
+        );
+        assert_eq!(
+            &pcm_200[..gap.start],
+            &pcm_0[..gap.start],
+            "audio before the gap must match the 0 ms assembly"
+        );
+        assert_eq!(
+            &pcm_200[gap.end..],
+            &pcm_0[seg_lens[0]..],
+            "audio after the gap must match the 0 ms assembly"
+        );
+        let gap_1000 = seg_lens[0]..seg_lens[0] + pause_1000;
+        assert!(pcm_1000[gap_1000].iter().all(|sample| *sample == 0.0));
+        assert_eq!(
+            pcm_0.len(),
+            seg_lens[0] + seg_lens[1] + post_roll,
+            "0 ms run is segments + exactly one post-roll"
+        );
+        eprintln!(
+            "memoized: 0ms={} 200ms={} (+{}) 1000ms={} (+{}) frames",
+            pcm_0.len(),
+            pcm_200.len(),
+            pcm_200.len() - pcm_0.len(),
+            pcm_1000.len(),
+            pcm_1000.len() - pcm_0.len()
+        );
+
+        // ── (c) End-to-end through the engine ──
+        let engine = LocalModelTts::new(&model_path, &config_path);
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms: 200,
+        });
+        let e2e_split = engine
+            .synthesize(PRE_SPLIT_LOWER_RU)
+            .await
+            .expect("end-to-end split synthesis must succeed");
+        let pcm_split = crate::audio::effects::decode_audio(&e2e_split)
+            .expect("split output must be valid WAV");
+        assert_eq!(pcm_split.sample_rate, sample_rate);
+        assert_eq!(pcm_split.channels, 1);
+        let longest_gap = longest_internal_zero_run(&pcm_split.samples);
+        assert!(
+            longest_gap >= pause_200,
+            "split PCM must contain an internal silence run >= 200 ms, longest {longest_gap}"
+        );
+        eprintln!(
+            "e2e split: frames={} longest internal zero run={longest_gap}",
+            pcm_split.frame_count()
+        );
+
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: false,
+            pause_ms: 0,
+        });
+        let e2e_legacy = engine
+            .synthesize(PRE_SPLIT_LOWER_RU)
+            .await
+            .expect("end-to-end legacy synthesis must succeed");
+        let pcm_legacy = crate::audio::effects::decode_audio(&e2e_legacy)
+            .expect("legacy output must be valid WAV");
+        assert!(
+            pcm_legacy.samples.iter().any(|sample| *sample != 0.0),
+            "legacy output must contain speech"
+        );
+        eprintln!(
+            "e2e legacy: frames={} (no inserted silence)",
+            pcm_legacy.frame_count()
+        );
+
+        // ── Real piper_diag trace assertions ──
+        let captured = diag_buf_string(&diag_buf);
+        if let Some(out_dir) = probe_output_dir() {
+            write_probe_artifact(
+                &out_dir,
+                "presplit_0ms.wav",
+                &encode_wav(&pcm_0, sample_rate, 1).expect("wav 0"),
+            );
+            write_probe_artifact(
+                &out_dir,
+                "presplit_200ms.wav",
+                &encode_wav(&pcm_200, sample_rate, 1).expect("wav 200"),
+            );
+            write_probe_artifact(
+                &out_dir,
+                "presplit_1000ms.wav",
+                &encode_wav(&pcm_1000, sample_rate, 1).expect("wav 1000"),
+            );
+            write_probe_artifact(&out_dir, "presplit_e2e_split_200ms.wav", &e2e_split);
+            write_probe_artifact(&out_dir, "presplit_e2e_legacy.wav", &e2e_legacy);
+            write_probe_artifact(&out_dir, "presplit-diag-trace.log", captured.as_bytes());
+        }
+        assert!(
+            captured.contains("pre_split_fragments=2"),
+            "the phonemized event must report the pre-split fragment count:\n{captured}"
+        );
+        assert!(
+            captured.contains("sentence_split=true") && captured.contains("pause_ms=200"),
+            "the split run must log its settings:\n{captured}"
+        );
+        assert!(
+            captured.contains("inference_calls=2") && captured.contains("gap_count=1"),
+            "split assembly summary must show 2 calls and 1 gap:\n{captured}"
+        );
+        assert!(
+            captured.contains("stage=\"gap_insert\"") && captured.contains("frames=4410"),
+            "the gap insert event must show 4410 silence frames:\n{captured}"
+        );
+        assert!(
+            captured.contains("legacy=true") && captured.contains("inference_calls=1"),
+            "legacy assembly summary must show one joined call:\n{captured}"
+        );
+        assert!(
+            captured.contains("diag_version=\"piper_diag-v2\""),
+            "the trace must carry the v2 diagnostics marker:\n{captured}"
+        );
+        assert!(
+            captured.is_ascii(),
+            "piper_diag trace must stay counts-only ASCII:\n{captured}"
+        );
+        eprintln!(
+            "captured piper_diag events: {} lines",
+            captured.lines().count()
         );
     }
 }

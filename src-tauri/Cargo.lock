@@ -2002,7 +2002,7 @@ checksum = "d817e038c30374a4bcb22f94d0a8a0e216958d4c3dcde369b1439fec4bdda6e6"
 [[package]]
 name = "espeak-rs"
 version = "0.2.0"
-source = "git+https://github.com/alksef/piper-rs.git?rev=346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f#346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f"
+source = "git+https://github.com/alksef/piper-rs.git?rev=1294c944bfc2806628d46e01a6f43366ba1d4e9f#1294c944bfc2806628d46e01a6f43366ba1d4e9f"
 dependencies = [
  "espeak-rs-sys",
 ]
@@ -2010,7 +2010,7 @@ dependencies = [
 [[package]]
 name = "espeak-rs-sys"
 version = "0.2.0"
-source = "git+https://github.com/alksef/piper-rs.git?rev=346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f#346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f"
+source = "git+https://github.com/alksef/piper-rs.git?rev=1294c944bfc2806628d46e01a6f43366ba1d4e9f#1294c944bfc2806628d46e01a6f43366ba1d4e9f"
 dependencies = [
  "bindgen 0.69.5",
  "cmake",

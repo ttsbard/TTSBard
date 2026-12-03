@@ -795,7 +795,7 @@ impl AppState {
     ) -> usize {
         let mut registry = self.tts_registry.lock();
         let piper_settings = self.settings_cache.read().tts.piper_models.clone();
-        reconcile_piper_registry(&mut registry, &descriptors, saved_id, &piper_settings)
+        reconcile_piper_registry(&mut registry, descriptors, saved_id, &piper_settings)
     }
 
     /// Apply the CURRENT persisted synthesis settings (ROADMAP-146) to the

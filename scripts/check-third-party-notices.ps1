@@ -15,7 +15,7 @@ $expectedRuAff = '38CE7D4AF78E211E9BAFE4BF7E3D6A2C420591136CB738EC6648F8FDF6524C
 $expectedRuDic = 'F6047416A0204ADBECF3A451B874EC8A97EE37E2CBC714466EF04D8DBCC0D6FC'
 
 $dictionaryRevision = '32b006a2c22a4ac7e8ed3f03346f7b3d85a970a4'
-$piperRsRevision = '346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f'
+$piperRsRevision = '1294c944bfc2806628d46e01a6f43366ba1d4e9f'
 $espeakNgRevision = '724808c5a83f9ef95fdd0db886ba7ba537ff224a'
 
 $dictDir = Join-Path $repoRoot 'src-tauri/resources/dict'

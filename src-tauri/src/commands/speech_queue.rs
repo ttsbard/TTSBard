@@ -98,6 +98,12 @@ pub(crate) fn build_snapshot(
         }
         other => other.clone(),
     };
+    // ROADMAP-146 follow-up: freeze the live Piper synthesis settings at
+    // submit time into a snapshot-local engine view (shared ONNX session, own
+    // settings cell). The cached settings then stay consistent with the ones
+    // used by the actual inference, even if the user changes them while the
+    // job is queued or running.
+    let tts_provider = tts_provider.piper_with_frozen_synthesis_settings();
     let provider = tts_provider.provider_kind_str().to_string();
     let voice = tts_provider
         .voice_identity_or_registry(&entry.id)
@@ -603,6 +609,89 @@ mod tests {
         assert_eq!(
             snapshot.ui_language, "en-GB",
             "queued snapshot must retain the language captured at submit time"
+        );
+    }
+
+    /// ROADMAP-146 follow-up: the Piper synthesis settings captured by the
+    /// snapshot must stay identical for the cache key and the actual
+    /// inference, even when the live engine settings change afterwards.
+    #[test]
+    fn build_snapshot_freezes_piper_synthesis_settings_for_lookup_and_inference() {
+        use crate::config::AppSettings;
+        use crate::state::AppState;
+        use crate::tts::piper::runtime::{LocalModelTts, PiperSynthesisSettings};
+        use crate::tts::registry::TtsProviderEntry;
+        use crate::tts::TtsProvider;
+
+        let state = AppState::new();
+        *state.settings_cache.write() = AppSettings::default();
+
+        let engine = LocalModelTts::new("/dummy/model.onnx", "/dummy/model.onnx.json");
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms: 500,
+        });
+
+        {
+            let mut registry = state.tts_registry.lock();
+            let entry = TtsProviderEntry {
+                id: "local-piper:amy".to_string(),
+                display_name: "Amy".to_string(),
+                provider: TtsProvider::Piper(Arc::new(engine)),
+            };
+            registry.add_or_replace(entry);
+            registry.select("local-piper:amy").unwrap();
+        }
+
+        let snapshot = build_snapshot(
+            &state,
+            SubmissionSource::Editor,
+            DeliveryPolicy::editor(false, false),
+        )
+        .expect("build_snapshot must succeed");
+        assert_eq!(snapshot.voice, "local-piper:amy");
+
+        let captured = snapshot
+            .tts_provider
+            .piper_synthesis_settings()
+            .expect("Piper snapshot must expose synthesis settings");
+        assert_eq!(
+            captured,
+            PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            }
+        );
+
+        // The user changes live settings after the job was submitted.
+        if let TtsProvider::Piper(live) = &state
+            .tts_registry
+            .lock()
+            .get("local-piper:amy")
+            .unwrap()
+            .provider
+        {
+            live.set_synthesis_settings(PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 0,
+            });
+        }
+
+        assert_eq!(
+            snapshot.tts_provider.piper_synthesis_settings(),
+            Some(PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            }),
+            "queued snapshot must synthesize with the settings captured at submit time"
+        );
+
+        // The snapshot must keep the provider kind (the frozen view derives
+        // from the live Piper engine; session sharing itself is covered by
+        // the runtime-level freeze tests).
+        assert!(
+            matches!(snapshot.tts_provider, TtsProvider::Piper(_)),
+            "snapshot provider must stay Piper after freezing"
         );
     }
 }

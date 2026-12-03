@@ -643,6 +643,21 @@ const CACHE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
     0x63, 0x78, 0xb2, 0xe0, 0x1c, 0x4d, 0x4e, 0x8a, 0x9c, 0x3f, 0x7a, 0x2b, 0x1d, 0x5e, 0x6f, 0x0a,
 ]);
 
+/// Versioned namespace for ALL Piper cache entries (ROADMAP-146 follow-up).
+///
+/// Every Piper mode is versioned relative to the pre-fix [`build_cache_key`]
+/// identity: the phonemization fix restores clause punctuation into the
+/// phoneme input, which changes the produced audio for both synthesis modes —
+/// so no Piper entry produced before the fix is byte-compatible and none of
+/// them may be reused. The mode and (in sentence mode) the effective extra
+/// pause are hashed into the key: legacy entries ignore `pause_ms` exactly
+/// like the runtime does, sentence entries with different pauses never
+/// collide. Providers other than Piper keep the untouched [`build_cache_key`]
+/// identity and continue to hit their existing cache files.
+const PIPER_CACHE_NAMESPACE: uuid::Uuid = uuid::Uuid::from_bytes([
+    0x3f, 0x51, 0xc4, 0x77, 0x8b, 0x2a, 0x4d, 0x96, 0xa7, 0x0e, 0x15, 0xd3, 0x9b, 0x6c, 0xf2, 0x41,
+]);
+
 /// Пользовательский override каталога аудио-кеша (`storage.audio_cache_dir`,
 /// ROADMAP-117). Глобальное состояние — как и остальные владельцы путей:
 /// hot-path чтения кеша не имеет доступа к SettingsManager.
@@ -897,6 +912,52 @@ pub fn build_cache_key(
     uuid::Uuid::new_v5(&CACHE_NAMESPACE, combined.as_bytes()).to_string()
 }
 
+/// Cache key for Piper synthesis that versions the synthesis pipeline and
+/// distinguishes the settings which change the produced audio (ROADMAP-146
+/// follow-up, TASK-147 v3).
+///
+/// Both modes hash into the versioned [`PIPER_CACHE_NAMESPACE`], so any Piper
+/// key differs from its pre-fix [`build_cache_key`] counterpart:
+///
+/// - `piper-v3` (TASK-147): keeps the letter case of `provider_text`. Case
+///   changes the audio — native eSpeak splits clauses at an uppercase letter
+///   after a period and the runtime pre-split follows the same shape — so
+///   `как` and `Как` must never share an entry. The version bump also covers
+///   the espeak-rs pin move (published wrapper restores consumed clause
+///   punctuation) and the runtime sentence pre-split; all three change the
+///   produced audio of either mode.
+/// - Sentence mode (`sentence_split == true`): the effective extra pause is
+///   part of the audio identity and is hashed in.
+/// - Legacy mode (`sentence_split == false`): `pause_ms` is ignored by the
+///   runtime, so it is NOT hashed — legacy entries with different stored
+///   pauses share one entry.
+///
+/// `provider` and `voice` stay case-insensitive: they are identifiers, not
+/// synthesis input. Providers other than Piper never call this function and
+/// keep the plain [`build_cache_key`] identity.
+pub fn build_piper_cache_key(
+    provider_text: &str,
+    provider: &str,
+    voice: &str,
+    effects_fingerprint: u64,
+    sentence_split: bool,
+    pause_ms: u32,
+) -> String {
+    let mode = if sentence_split {
+        format!("sentence|{pause_ms}")
+    } else {
+        "legacy".to_string()
+    };
+    let combined = format!(
+        "piper-v3|{mode}|{}|{}|{}|{:x}",
+        provider_text.trim(),
+        provider.to_lowercase(),
+        voice.to_lowercase(),
+        effects_fingerprint
+    );
+    uuid::Uuid::new_v5(&PIPER_CACHE_NAMESPACE, combined.as_bytes()).to_string()
+}
+
 pub fn get_cache_file_path(cache_key: &str) -> Result<PathBuf> {
     if uuid::Uuid::parse_str(cache_key).is_err() {
         anyhow::bail!("CacheMiss");
@@ -1122,6 +1183,197 @@ mod tests {
         let key_a = build_cache_key("test text", "openai", "alloy", 42);
         let key_b = build_cache_key("test text", "openai", "alloy", 42);
         assert_eq!(key_a, key_b);
+    }
+
+    /// ROADMAP-146 follow-up: every Piper mode is versioned away from the
+    /// pre-fix identity (the phonemization fix changes even legacy audio),
+    /// sentence mode separates pause values, and legacy mode ignores the
+    /// stored pause exactly like the runtime does.
+    #[test]
+    fn piper_cache_key_distinguishes_modes_and_settings() {
+        let (text, provider, voice, fp) = ("привет мир", "piper", "local-piper:amy", 7u64);
+
+        let pre_fix_key = build_cache_key(text, provider, voice, fp);
+        let legacy_pause_0 = build_piper_cache_key(text, provider, voice, fp, false, 0);
+        let legacy_pause_500 = build_piper_cache_key(text, provider, voice, fp, false, 500);
+        assert_eq!(
+            legacy_pause_0, legacy_pause_500,
+            "pause is ignored in legacy mode, so stored value must not split entries"
+        );
+        assert_ne!(
+            legacy_pause_0, pre_fix_key,
+            "post-fix legacy audio differs (punctuation restored), so it must not \
+             reuse a pre-fix cache entry"
+        );
+
+        let sentence_0 = build_piper_cache_key(text, provider, voice, fp, true, 0);
+        let sentence_500 = build_piper_cache_key(text, provider, voice, fp, true, 500);
+        assert_ne!(
+            sentence_0, sentence_500,
+            "sentence mode audio differs between pause values"
+        );
+        assert_ne!(
+            sentence_0, legacy_pause_0,
+            "sentence mode must never reuse a legacy entry"
+        );
+        assert_ne!(
+            sentence_500, legacy_pause_500,
+            "sentence mode must never reuse a legacy entry"
+        );
+        assert_ne!(
+            sentence_0, pre_fix_key,
+            "sentence mode must never reuse a pre-fix entry"
+        );
+        assert_eq!(
+            build_piper_cache_key(text, provider, voice, fp, true, 0),
+            sentence_0,
+            "identical settings produce a deterministic key"
+        );
+
+        // Same text/model under OpenAI keeps the untouched legacy identity.
+        let openai_key = build_cache_key(text, "openai", "alloy", fp);
+        assert_ne!(openai_key, sentence_0);
+        assert_eq!(openai_key, build_cache_key(text, "openai", "alloy", fp));
+    }
+
+    /// TASK-147 (v3): the letter case of `provider_text` is part of the
+    /// audio identity — case changes clause boundaries (uppercase after a
+    /// period) and the runtime pre-split — so `как`/`Как` must never share
+    /// an entry. Identifiers (provider/voice) stay case-insensitive.
+    #[test]
+    fn piper_cache_key_preserves_provider_text_case() {
+        let provider = "piper";
+        let voice = "local-piper:amy";
+        let fp = 3u64;
+
+        let lower = build_piper_cache_key(
+            "гномы любят хлеб и елки. как же палки копалки",
+            provider,
+            voice,
+            fp,
+            true,
+            200,
+        );
+        let upper = build_piper_cache_key(
+            "гномы любят хлеб и елки. Как же палки копалки",
+            provider,
+            voice,
+            fp,
+            true,
+            200,
+        );
+        assert_ne!(
+            lower, upper,
+            "the only difference is `как`/`Как`, and case changes the audio"
+        );
+
+        // Trim still applies: surrounding whitespace is not audio identity.
+        assert_eq!(
+            build_piper_cache_key("  один два  ", provider, voice, fp, false, 0),
+            build_piper_cache_key("один два", provider, voice, fp, false, 0),
+        );
+
+        // Provider/voice identifiers stay case-insensitive.
+        assert_eq!(
+            build_piper_cache_key("текст", "Piper", "LOCAL-PIPER:Amy", fp, true, 0),
+            build_piper_cache_key("текст", "piper", "local-piper:amy", fp, true, 0),
+        );
+    }
+
+    /// TASK-147 (v3): every v3 key differs from the old v2 algorithm on the
+    /// SAME text (including the same lowercased string the v2 builder would
+    /// have produced) and the same settings, so no v2 cache entry can ever
+    /// satisfy a v3 lookup.
+    #[test]
+    fn piper_cache_key_v3_differs_from_old_v2_algorithm() {
+        let (text, provider, voice, fp) = ("Тестовый текст", "piper", "local-piper:amy", 9u64);
+
+        // The retired v2 algorithm (baseline-files/src-tauri/src/history.rs:932):
+        // sentence mode built `mode = "sentence|{pause_ms}"` first, so the
+        // pause field sits between `sentence` and the text; legacy mode had
+        // no pause field. Lowercased provider_text, "piper-v2".
+        let v2_sentence = uuid::Uuid::new_v5(
+            &PIPER_CACHE_NAMESPACE,
+            format!(
+                "piper-v2|sentence|{}|{}|{}|{}|{:x}",
+                200,
+                text.trim().to_lowercase(),
+                provider.to_lowercase(),
+                voice.to_lowercase(),
+                fp
+            )
+            .as_bytes(),
+        )
+        .to_string();
+        let v2_legacy = uuid::Uuid::new_v5(
+            &PIPER_CACHE_NAMESPACE,
+            format!(
+                "piper-v2|legacy|{}|{}|{}|{:x}",
+                text.trim().to_lowercase(),
+                provider.to_lowercase(),
+                voice.to_lowercase(),
+                fp
+            )
+            .as_bytes(),
+        )
+        .to_string();
+
+        let v3_sentence = build_piper_cache_key(text, provider, voice, fp, true, 200);
+        let v3_legacy = build_piper_cache_key(text, provider, voice, fp, false, 0);
+        assert_ne!(
+            v3_sentence, v2_sentence,
+            "sentence v3 must miss every v2 entry"
+        );
+        assert_ne!(v3_legacy, v2_legacy, "legacy v3 must miss every v2 entry");
+        assert_ne!(v3_sentence, v2_legacy);
+        assert_ne!(v3_legacy, v2_sentence);
+        // Case alone no longer collapses entries in either mode: the v2
+        // builder produced ONE key for `текст`/`Текст`, v3 produces two.
+        assert_eq!(
+            v2_sentence,
+            uuid::Uuid::new_v5(
+                &PIPER_CACHE_NAMESPACE,
+                format!(
+                    "piper-v2|sentence|{}|{}|{}|{}|{:x}",
+                    200, "тестовый текст", provider, voice, fp
+                )
+                .as_bytes()
+            )
+            .to_string(),
+            "v2 collapsed the case difference by construction"
+        );
+        assert_ne!(
+            v3_sentence,
+            build_piper_cache_key("тестовый текст", provider, voice, fp, true, 200),
+        );
+        assert_ne!(
+            build_piper_cache_key("текст", provider, voice, fp, false, 0),
+            build_piper_cache_key("Текст", provider, voice, fp, false, 0),
+            "case distinction holds in legacy mode too"
+        );
+        // Same text, sentence mode: the effective pause is part of the v3
+        // audio identity, so 0 ms and 200 ms must not share an entry.
+        assert_ne!(
+            build_piper_cache_key(text, provider, voice, fp, true, 0),
+            build_piper_cache_key(text, provider, voice, fp, true, 200),
+            "same-text sentence keys must distinguish the effective pause"
+        );
+    }
+
+    /// Non-Piper providers keep byte-identical keys: the Piper-only builder
+    /// must not leak into the generic identity.
+    #[test]
+    fn piper_keys_are_valid_uuids_and_distinguish_text() {
+        let text = "Первое предложение. Второе предложение.";
+        let sentence = build_piper_cache_key(text, "piper", "local-piper:amy", 0, true, 0);
+        let sentence_other_text =
+            build_piper_cache_key("другой текст", "piper", "local-piper:amy", 0, true, 0);
+        assert_ne!(sentence, sentence_other_text);
+
+        // Every key stays a valid UUID so cache file lookup keeps working.
+        for key in [sentence, sentence_other_text] {
+            uuid::Uuid::parse_str(&key).expect("piper cache key must be a UUID");
+        }
     }
 
     #[test]

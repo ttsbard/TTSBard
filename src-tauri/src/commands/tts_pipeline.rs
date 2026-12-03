@@ -11,7 +11,7 @@ use crate::stress::annotations::StructuredStress;
 use crate::stress::runtime::RuAccentRuntimeSlot;
 use crate::tts::TtsProvider;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 #[derive(Debug, Clone)]
 pub struct PreparedSpeech {
@@ -30,6 +30,46 @@ pub struct PreparedSpeech {
     pub cache_key: String,
     pub cache_hit: bool,
     pub cache_saved: bool,
+}
+
+// ── Piper diagnostics (ROADMAP-146 task 005) ──
+//
+// Correlated runtime tracing for one Piper submission: every event uses the
+// single [`crate::tts::piper::runtime::PIPER_DIAG_TARGET`] target, a `stage`
+// field, and the per-submit `piper_request` span as parent, so one submit
+// filters as one trace (`tts_piper_diag=debug` / `trace`, or a matching
+// `module_levels` entry). Events carry counts, lengths, frames, identities
+// and cache keys only — never user text, phonemes, API keys, headers or full
+// settings dumps. Non-Piper providers never create the span and therefore
+// emit no piper_diag events at all.
+
+/// Emit a piper_diag stage event when (and only when) a Piper request span
+/// exists. `$span` is an `Option<&Span>`; the event attaches to that span as
+/// its explicit parent, keeping every stage of one submission correlated.
+macro_rules! piper_diag_event {
+    ($span:expr, $level:expr, $stage:expr, $($field:tt)*) => {
+        if let Some(span) = $span {
+            tracing::event!(
+                target: crate::tts::piper::runtime::PIPER_DIAG_TARGET,
+                parent: span,
+                $level,
+                message = concat!("piper_diag ", $stage),
+                stage = $stage,
+                $($field)*
+            );
+        }
+    };
+}
+
+/// Count sentence-terminal punctuation marks (`.`, `!`, `?`) in a text.
+///
+/// Diagnostic observation only (task 005): the per-stage counts show whether
+/// terminal punctuation survives preparation. They are never used to alter
+/// segmentation or to auto-correct anything.
+fn count_terminal_punctuation(text: &str) -> usize {
+    text.chars()
+        .filter(|c| matches!(c, '.' | '!' | '?'))
+        .count()
 }
 
 // ── Snapshot-friendly inner helpers ──
@@ -471,8 +511,51 @@ pub async fn prepare_speech(
 ) -> Result<PreparedSpeech, String> {
     ensure_not_cancelled(cancel)?;
 
-    let (delivery_text, text) = resolve_tts_text(snapshot, original_text)?;
+    // Task 005: one diagnostic span per Piper submission. Every piper_diag
+    // stage event below attaches to it explicitly, and the engine joins it
+    // through Span::current() while the instrumented synthesize call polls,
+    // so a whole submit filters as one correlated trace. Non-Piper providers
+    // never create the span and emit nothing.
+    //
+    // The speech worker opens this span itself (with the job id) and
+    // instruments the preparation future; when such a span is already current
+    // it is reused as the explicit parent instead of creating a nested one.
+    // Direct callers (unit tests) get a local fallback span without job_id.
+    let current_span = tracing::Span::current();
+    let reuses_worker_span = current_span
+        .metadata()
+        .map(|meta| meta.name() == "piper_request")
+        .unwrap_or(false);
+    let diag_span = match snapshot.tts_provider.piper_synthesis_settings() {
+        Some(_settings) if reuses_worker_span => Some(current_span),
+        Some(settings) => Some(tracing::debug_span!(
+            target: crate::tts::piper::runtime::PIPER_DIAG_TARGET,
+            "piper_request",
+            provider = %snapshot.provider,
+            voice = %snapshot.voice,
+            sentence_split = settings.sentence_split,
+            pause_ms = settings.pause_ms,
+        )),
+        None => None,
+    };
 
+    let (delivery_text, text) = resolve_tts_text(snapshot, original_text)?;
+    // original_* show what the user actually submitted, so punctuation lost
+    // by replacements/number conversion is visible against delivery/tts.
+    piper_diag_event!(
+        diag_span.as_ref(),
+        tracing::Level::DEBUG,
+        "text_resolved",
+        original_chars = original_text.chars().count(),
+        original_terminals = count_terminal_punctuation(original_text),
+        delivery_chars = delivery_text.chars().count(),
+        delivery_terminals = count_terminal_punctuation(&delivery_text),
+        tts_chars = text.chars().count(),
+        tts_terminals = count_terminal_punctuation(&text)
+    );
+
+    let pre_ai_chars = text.chars().count();
+    let pre_ai_terminals = count_terminal_punctuation(&text);
     let text = match ai_correct_text_with_settings(
         &text,
         snapshot.ai_enabled,
@@ -490,24 +573,70 @@ pub async fn prepare_speech(
             text
         }
     };
+    piper_diag_event!(
+        diag_span.as_ref(),
+        tracing::Level::DEBUG,
+        "ai_corrected",
+        before_chars = pre_ai_chars,
+        before_terminals = pre_ai_terminals,
+        after_chars = text.chars().count(),
+        after_terminals = count_terminal_punctuation(&text)
+    );
     ensure_not_cancelled(cancel)?;
 
     let stress = native_stress_blocking(snapshot.accentor_runtime.clone(), text.clone()).await?;
     ensure_not_cancelled(cancel)?;
     let (provider_text, insert_text) = provider_and_insert_text(&snapshot.tts_provider, &stress);
+    piper_diag_event!(
+        diag_span.as_ref(),
+        tracing::Level::DEBUG,
+        "provider_text",
+        provider_chars = provider_text.chars().count(),
+        provider_terminals = count_terminal_punctuation(&provider_text),
+        insert_chars = insert_text.chars().count()
+    );
 
     let effects_fp =
         crate::history::compute_effects_fingerprint(&snapshot.audio_effects, &snapshot.dsp);
-    let cache_key = crate::history::build_cache_key(
-        &provider_text,
-        &snapshot.provider,
-        &snapshot.voice,
-        effects_fp,
-    );
+    // ROADMAP-146 follow-up: the Piper synthesis settings change the produced
+    // audio, so they must be part of the cache identity. The snapshot-local
+    // engine holds frozen settings (frozen at submit time by the snapshot
+    // builder), hence the key used here and the settings applied by the
+    // inference below can never diverge.
+    let cache_key = match snapshot.tts_provider.piper_synthesis_settings() {
+        Some(settings) => {
+            let key = crate::history::build_piper_cache_key(
+                &provider_text,
+                &snapshot.provider,
+                &snapshot.voice,
+                effects_fp,
+                settings.sentence_split,
+                settings.pause_ms,
+            );
+            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_key",
+                cache_key = %key,
+                effects_fingerprint = format!("{effects_fp:x}"));
+            key
+        }
+        None => crate::history::build_cache_key(
+            &provider_text,
+            &snapshot.provider,
+            &snapshot.voice,
+            effects_fp,
+        ),
+    };
 
     match read_cache_blocking(cache_key.clone()).await {
         Ok(pcm) => {
             ensure_not_cancelled(cancel)?;
+            // On a hit the event itself shows that no inference ran.
+            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_lookup",
+                outcome = "hit",
+                cache_key = %cache_key,
+                sample_rate = pcm.sample_rate,
+                channels = pcm.channels,
+                frames = pcm.frame_count(),
+                inference_skipped = true);
             return Ok(PreparedSpeech {
                 provider_text,
                 insert_text,
@@ -522,14 +651,35 @@ pub async fn prepare_speech(
         }
         Err(e) => {
             if !e.contains("CacheMiss") {
+                piper_diag_event!(diag_span.as_ref(), tracing::Level::WARN, "cache_lookup",
+                    outcome = "error",
+                    cache_key = %cache_key,
+                    error = %e);
                 return Err(format!("Cache read error (corrupted/unreadable): {}", e));
             }
+            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_lookup",
+                outcome = "miss",
+                cache_key = %cache_key);
         }
     }
     ensure_not_cancelled(cancel)?;
 
-    let audio_data = synthesize_with_provider(&snapshot.tts_provider, &provider_text).await?;
+    // Task 005: hold the request span current while the engine runs, so the
+    // blocking pipeline joins this submission's trace.
+    let synth_future = synthesize_with_provider(&snapshot.tts_provider, &provider_text);
+    let audio_data = if let Some(span) = diag_span.as_ref() {
+        synth_future.instrument(span.clone()).await?
+    } else {
+        synth_future.await?
+    };
+    piper_diag_event!(
+        diag_span.as_ref(),
+        tracing::Level::DEBUG,
+        "synthesize_done",
+        wav_bytes = audio_data.len()
+    );
     ensure_not_cancelled(cancel)?;
+
     let audio = apply_effects_blocking(
         audio_data,
         snapshot.audio_effects.clone(),
@@ -537,8 +687,22 @@ pub async fn prepare_speech(
     )
     .await?;
     ensure_not_cancelled(cancel)?;
+    piper_diag_event!(
+        diag_span.as_ref(),
+        tracing::Level::DEBUG,
+        "effects_done",
+        sample_rate = audio.sample_rate,
+        channels = audio.channels,
+        frames = audio.frame_count()
+    );
 
     let cache_saved = save_cache_blocking(cache_key.clone(), audio.clone()).await;
+    piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_save",
+        cache_saved,
+        cache_key = %cache_key,
+        sample_rate = audio.sample_rate,
+        channels = audio.channels,
+        frames = audio.frame_count());
 
     Ok(PreparedSpeech {
         provider_text,
@@ -898,6 +1062,473 @@ mod tests {
             err.contains("cancelled"),
             "expected cancellation error, got: {err}"
         );
+    }
+
+    // ── Task 005: piper_diag capture (correlation + no-text leak) ──
+
+    /// Shared captured buffer acting as a `MakeWriter` for the scoped test
+    /// subscriber (same pattern as the editor_submit_diagnostics tests).
+    #[derive(Clone, Default)]
+    struct DiagBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for DiagBuf {
+        type Writer = DiagBufWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            DiagBufWriter(self.0.clone())
+        }
+    }
+
+    struct DiagBufWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for DiagBufWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn diag_buf_string(buf: &DiagBuf) -> String {
+        String::from_utf8(buf.0.lock().unwrap().clone()).expect("capture must be UTF-8")
+    }
+
+    /// Every pre-synthesis stage of one Piper submission emits piper_diag
+    /// events that carry the same request span and never contain the user
+    /// text — the capture stays counts-only ASCII.
+    ///
+    /// No cache redirection happens here (the process-wide override would
+    /// race parallel tests); the cache stages are covered by the isolated
+    /// ignored probe below.
+    #[tokio::test(flavor = "current_thread")]
+    async fn piper_diag_events_correlate_without_user_text() {
+        let buf = DiagBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=debug"))
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _dispatch_guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.tts_provider = crate::tts::TtsProvider::Piper(std::sync::Arc::new(
+            crate::tts::piper::runtime::LocalModelTts::new(
+                "/dummy/piper-diag.onnx",
+                "/dummy/piper-diag.onnx.json",
+            ),
+        ));
+
+        let secret_text = "Первое секретное предложение. Второе секретное предложение.";
+        // The outcome of the run itself is environment-dependent (the default
+        // cache dir may or may not serve this submission); the assertions are
+        // about the captured diagnostics, not the result.
+        let _ = prepare_speech(&snapshot, secret_text, &CancellationToken::new()).await;
+
+        let captured = diag_buf_string(&buf);
+        for stage in [
+            "piper_diag text_resolved",
+            "piper_diag ai_corrected",
+            "piper_diag provider_text",
+            "piper_diag cache_key",
+        ] {
+            assert!(captured.contains(stage), "missing {stage} in:\n{captured}");
+        }
+        // Correlation: every diag line carries the same piper_request span.
+        for line in captured.lines().filter(|line| line.contains("piper_diag")) {
+            assert!(
+                line.contains("piper_request"),
+                "diag line must carry the request span: {line}"
+            );
+        }
+        // Privacy: the submitted text never appears; output stays counts-only.
+        assert!(
+            !captured.contains("секретн"),
+            "user text leaked: {captured}"
+        );
+        assert!(
+            captured.is_ascii(),
+            "piper_diag output must stay counts-only ASCII:\n{captured}"
+        );
+    }
+
+    /// Ignored integration probe for the piper_diag cache stages. Run alone
+    /// in a fresh process (it redirects the process-wide audio cache to an
+    /// isolated temp dir, which would race parallel tests):
+    ///
+    /// `cargo test --lib piper_diag_cache -- --ignored --test-threads=1`
+    ///
+    /// Proves both outcomes for one Piper submission without touching the
+    /// real user cache: an unseeded text misses and reaches the (failing
+    /// dummy) engine, a seeded text hits and returns PCM with no inference —
+    /// the dummy model paths would fail if the engine were called.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "run alone: redirects the process-wide audio cache to an isolated temp dir"]
+    async fn piper_diag_cache_hit_miss_isolated_probe() {
+        let buf = DiagBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=debug"))
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let _dispatch_guard = tracing::dispatcher::set_default(&tracing::Dispatch::new(subscriber));
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "ttsbard-piper-diag-cache-probe-{}",
+            std::process::id()
+        ));
+        crate::history::init_audio_cache_dir(Some(cache_dir.to_string_lossy().as_ref()));
+
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.tts_provider = crate::tts::TtsProvider::Piper(std::sync::Arc::new(
+            crate::tts::piper::runtime::LocalModelTts::new(
+                "/dummy/piper-diag.onnx",
+                "/dummy/piper-diag.onnx.json",
+            ),
+        ));
+
+        // 1) Miss: nothing is cached for this text, so preparation falls
+        //    through to the dummy engine and fails there.
+        let miss_text = "Первое секретное предложение. Второе секретное предложение.";
+        let miss_result = prepare_speech(&snapshot, miss_text, &CancellationToken::new()).await;
+        assert!(miss_result.is_err(), "unseeded text must miss the cache");
+
+        // 2) Seed another text under the exact key the pipeline computes.
+        let hit_text = "Совершенно другой секретный текст для попадания в кеш.";
+        let stress = StructuredStress::new(hit_text.to_string(), vec![]).unwrap();
+        let (hit_provider_text, _) = provider_and_insert_text(&snapshot.tts_provider, &stress);
+        let settings = snapshot
+            .tts_provider
+            .piper_synthesis_settings()
+            .expect("Piper provider must expose synthesis settings");
+        let effects_fp =
+            crate::history::compute_effects_fingerprint(&snapshot.audio_effects, &snapshot.dsp);
+        let cache_key = crate::history::build_piper_cache_key(
+            &hit_provider_text,
+            &snapshot.provider,
+            &snapshot.voice,
+            effects_fp,
+            settings.sentence_split,
+            settings.pause_ms,
+        );
+        let seeded = AudioPcm::new(vec![0.25, -0.5, 0.75], 22050, 1).expect("seed PCM is valid");
+        crate::history::save_audio_cache(&cache_key, &seeded).expect("seed write must succeed");
+
+        // 3) Hit: the same submission now returns PCM without any inference.
+        let prepared = prepare_speech(&snapshot, hit_text, &CancellationToken::new())
+            .await
+            .expect("seeded cache entry must hit");
+        assert!(prepared.cache_hit, "seeded submission must be a cache hit");
+        assert_eq!(prepared.audio.sample_rate, 22050);
+        assert_eq!(prepared.audio.channels, 1);
+        assert_eq!(prepared.audio.frame_count(), 3);
+
+        // Restore the default cache dir before asserting so a panic still
+        // leaves the process defaults untouched (the test runs alone anyway).
+        crate::history::init_audio_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        let captured = diag_buf_string(&buf);
+        // Field values render quoted by the fmt layer, hence the inner quotes.
+        assert!(
+            captured.contains("outcome=\"miss\"") && captured.contains("outcome=\"hit\""),
+            "both cache outcomes must be captured:\n{captured}"
+        );
+        // The hit must visibly skip inference and carry the seeded PCM shape.
+        let hit_line = captured
+            .lines()
+            .find(|line| line.contains("outcome=\"hit\""))
+            .expect("hit line captured above");
+        assert!(
+            hit_line.contains("inference_skipped=true")
+                && hit_line.contains("frames=3")
+                && hit_line.contains("sample_rate=22050"),
+            "hit line must show PCM identity and skipped inference: {hit_line}"
+        );
+        // No engine start: the miss fell into a failing dummy engine (before
+        // its start event) and the hit never reached it.
+        assert!(
+            !captured.contains("stage=\"runtime_start\""),
+            "the engine must not start in either run:\n{captured}"
+        );
+        // Correlation + privacy, same contract as the parallel test.
+        for line in captured.lines().filter(|line| line.contains("piper_diag")) {
+            assert!(
+                line.contains("piper_request"),
+                "diag line must carry the request span: {line}"
+            );
+        }
+        assert!(
+            !captured.contains("секретн"),
+            "user text leaked: {captured}"
+        );
+        assert!(
+            captured.is_ascii(),
+            "piper_diag output must stay counts-only ASCII:\n{captured}"
+        );
+    }
+
+    /// TASK-147: real-model cache miss→hit probe.
+    ///
+    /// Ignored; run alone in a fresh process with the env fixtures:
+    ///   TTSBARD_PIPER_PROBE_ESPEAK_PARENT — dir containing espeak-ng-data
+    ///   TTSBARD_PIPER_PROBE_MODEL         — real ONNX model path
+    ///   TTSBARD_PIPER_PROBE_CONFIG        — its .onnx.json config
+    ///
+    /// Unlike [`piper_diag_cache_hit_miss_isolated_probe`] (dummy engine +
+    /// seeded entry), this proves the FULL pipeline on the real dependency:
+    /// a fresh isolated cache dir (never the user's APPDATA), one
+    /// `prepare_speech` miss that really synthesizes the pre-split phrase
+    /// with 2 inferences and saves the PCM, the pause visible in both the
+    /// delivered and the cached WAV, and a repeat hit that returns the same
+    /// PCM with zero inference.
+    #[tokio::test]
+    #[ignore = "set TTSBARD_PIPER_PROBE_* env vars (real model + espeak data); run alone: redirects the process-wide audio cache to an isolated temp dir"]
+    async fn real_model_cache_miss_hit_probe() {
+        use std::path::PathBuf;
+
+        let parent = std::env::var("TTSBARD_PIPER_PROBE_ESPEAK_PARENT").expect(
+            "TTSBARD_PIPER_PROBE_ESPEAK_PARENT must point to a dir containing espeak-ng-data",
+        );
+        let model_path = std::env::var("TTSBARD_PIPER_PROBE_MODEL")
+            .expect("TTSBARD_PIPER_PROBE_MODEL must point to a real Piper ONNX model");
+        let config_path = std::env::var("TTSBARD_PIPER_PROBE_CONFIG")
+            .expect("TTSBARD_PIPER_PROBE_CONFIG must point to its JSON config");
+        assert!(PathBuf::from(&model_path).is_file(), "model missing");
+        assert!(PathBuf::from(&config_path).is_file(), "config missing");
+        #[derive(serde::Deserialize)]
+        struct ProbeAudioConfig {
+            sample_rate: u32,
+        }
+        #[derive(serde::Deserialize)]
+        struct ProbeConfig {
+            audio: ProbeAudioConfig,
+        }
+        let config: ProbeConfig =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).expect("config readable"))
+                .expect("config parses");
+
+        let buf = DiagBuf::default();
+        // A GLOBAL subscriber is required here (TASK-147 probe review): the
+        // engine synthesizes on the blocking pool, and a thread-local
+        // `dispatcher::set_default` does not capture events from
+        // `spawn_blocking` threads. The probe runs alone in a fresh process,
+        // so owning the global subscriber is safe.
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new("tts_piper_diag=debug"))
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        tracing::subscriber::set_global_default(subscriber)
+            .expect("the ignored probe runs alone and must own the global subscriber");
+
+        // Fresh isolated cache dir; the process-wide redirect is restored
+        // before the final assertions below.
+        let cache_dir = std::env::temp_dir().join(format!(
+            "ttsbard-task147-cache-probe-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        crate::history::init_audio_cache_dir(Some(cache_dir.to_string_lossy().as_ref()));
+
+        let engine = crate::tts::piper::runtime::LocalModelTts::new(&model_path, &config_path);
+        // Production espeak data lookup with the fixture parent; must run
+        // before the first ensure_loaded (espeak initializes once per run).
+        crate::tts::piper::runtime::LocalModelTts::init_espeak_data(Some(PathBuf::from(&parent)));
+        engine.set_synthesis_settings(crate::tts::piper::runtime::PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms: 200,
+        });
+
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.tts_provider = crate::tts::TtsProvider::Piper(std::sync::Arc::new(engine));
+        let sample_rate = config.audio.sample_rate;
+        assert_eq!(sample_rate, 22050, "WeissStille fixture must be 22050 Hz");
+
+        let text = "гномы любят хлеб и елки. как же палки копалки";
+        let cancel = CancellationToken::new();
+
+        // ── MISS: real synthesis with two pre-split inferences ──
+        let prepared = prepare_speech(&snapshot, text, &cancel)
+            .await
+            .expect("miss run must synthesize");
+        assert!(!prepared.cache_hit, "fresh cache dir must miss");
+        assert!(prepared.cache_saved, "miss run must save the cache entry");
+        assert_eq!(prepared.audio.sample_rate, sample_rate);
+        assert_eq!(prepared.audio.channels, 1);
+
+        let captured_miss = diag_buf_string(&buf);
+        assert!(
+            captured_miss.matches("stage=\"assembly_summary\"").count() == 1,
+            "exactly one assembly on the miss run:\n{captured_miss}"
+        );
+        assert!(
+            captured_miss.contains("inference_calls=2")
+                && captured_miss.contains("gap_count=1")
+                && captured_miss.contains("pre_split_fragments=2"),
+            "miss run must show 2 inferences, 1 gap, 2 fragments:\n{captured_miss}"
+        );
+        assert!(
+            captured_miss.contains("outcome=\"miss\"") && captured_miss.contains("cache_save"),
+            "miss and save events must be captured:\n{captured_miss}"
+        );
+
+        // Delivered PCM carries the inserted 200 ms pause as an internal
+        // exact-zero run (the tail post-roll is excluded by the scan) and
+        // real speech — an all-zero PCM is never a success.
+        let pause_frames = pause_frames_for(sample_rate, 200);
+        let longest_delivered = longest_internal_zero_run(&prepared.audio.samples);
+        assert!(
+            longest_delivered >= pause_frames,
+            "delivered PCM must contain an internal silence run >= 200 ms, longest {longest_delivered}"
+        );
+        assert!(
+            prepared.audio.samples.iter().any(|sample| *sample != 0.0),
+            "delivered PCM must contain speech, not just silence"
+        );
+
+        // The cache file holds the same PCM, pause included.
+        let stress = StructuredStress::new(text.to_string(), vec![]).unwrap();
+        let (provider_text, _) = provider_and_insert_text(&snapshot.tts_provider, &stress);
+        let settings = snapshot
+            .tts_provider
+            .piper_synthesis_settings()
+            .expect("Piper provider exposes synthesis settings");
+        let effects_fp =
+            crate::history::compute_effects_fingerprint(&snapshot.audio_effects, &snapshot.dsp);
+        let key = crate::history::build_piper_cache_key(
+            &provider_text,
+            &snapshot.provider,
+            &snapshot.voice,
+            effects_fp,
+            settings.sentence_split,
+            settings.pause_ms,
+        );
+        assert_eq!(key, prepared.cache_key, "pipeline key must be derivable");
+        let cached = crate::history::read_audio_cache(&key).expect("cached PCM must be readable");
+        assert_eq!(cached.frame_count(), prepared.audio.frame_count());
+        assert_eq!(cached.sample_rate, sample_rate);
+        let longest_cached = longest_internal_zero_run(&cached.samples);
+        assert!(
+            longest_cached >= pause_frames,
+            "cached PCM must contain the same internal pause run, longest {longest_cached}"
+        );
+        assert!(
+            cached.samples.iter().any(|sample| *sample != 0.0),
+            "cached PCM must contain speech, not just silence"
+        );
+        // The saved WAV re-quantizes samples, so the cached copy matches the
+        // delivered PCM within one quantization step rather than exactly.
+        let max_abs_diff = prepared
+            .audio
+            .samples
+            .iter()
+            .zip(&cached.samples)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_abs_diff <= 2.0 / 32768.0,
+            "cached PCM must match the delivered PCM within WAV quantization, max diff {max_abs_diff}"
+        );
+        eprintln!(
+            "cache probe: delivered={} frames, longest delivered gap={longest_delivered}, longest cached gap={longest_cached}, max |delivered-cached| diff={max_abs_diff}",
+            prepared.audio.frame_count()
+        );
+
+        // ── HIT: same PCM, zero inference ──
+        let prepared_hit = prepare_speech(&snapshot, text, &cancel)
+            .await
+            .expect("hit run must return cached audio");
+        assert!(prepared_hit.cache_hit, "second submission must hit");
+        assert!(!prepared_hit.cache_saved);
+        assert_eq!(
+            prepared_hit.audio.frame_count(),
+            prepared.audio.frame_count(),
+            "hit returns the cached PCM unchanged"
+        );
+        // The hit audio is decoded from the very same cache file: identical
+        // to the directly read copy, byte for byte.
+        assert_eq!(
+            prepared_hit.audio.samples, cached.samples,
+            "hit PCM must be identical to the cached PCM"
+        );
+        let captured_all = diag_buf_string(&buf);
+        // Restore the process defaults before asserting so a panic still
+        // leaves the cache redirect untouched (the probe runs alone anyway).
+        crate::history::init_audio_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        assert_eq!(
+            captured_all.matches("stage=\"assembly_summary\"").count(),
+            1,
+            "the hit run must not assemble or infer anything:\n{captured_all}"
+        );
+        assert_eq!(
+            captured_all.matches("stage=\"runtime_start\"").count(),
+            1,
+            "exactly one engine start (the miss); the hit must not start the engine:\n{captured_all}"
+        );
+        let hit_line = captured_all
+            .lines()
+            .find(|line| line.contains("outcome=\"hit\""))
+            .expect("hit cache_lookup captured");
+        assert!(
+            hit_line.contains("inference_skipped=true"),
+            "hit line must show skipped inference: {hit_line}"
+        );
+
+        // Save the counts-only trace and brief metrics when an output dir is
+        // provided (same fixture pattern as the runtime probe).
+        if let Ok(out_dir) = std::env::var("TTSBARD_PIPER_PROBE_OUTPUT_DIR") {
+            std::fs::create_dir_all(&out_dir).expect("probe output dir must be creatable");
+            std::fs::write(
+                std::path::Path::new(&out_dir).join("cache-probe-diag-trace.log"),
+                captured_all.as_bytes(),
+            )
+            .expect("trace artifact must be writable");
+            let metrics = format!(
+                "miss: cache_hit={} cache_saved={} frames={} sample_rate={} longest_gap={longest_delivered}\n\
+                 cached: frames={} longest_gap={longest_cached} max_diff_delivered={max_abs_diff}\n\
+                 hit: cache_hit={} frames={}\n",
+                prepared.cache_hit,
+                prepared.cache_saved,
+                prepared.audio.frame_count(),
+                prepared.audio.sample_rate,
+                cached.frame_count(),
+                prepared_hit.cache_hit,
+                prepared_hit.audio.frame_count(),
+            );
+            std::fs::write(
+                std::path::Path::new(&out_dir).join("cache-probe-metrics.txt"),
+                metrics,
+            )
+            .expect("metrics artifact must be writable");
+            eprintln!("cache probe artifacts written to {out_dir}");
+        }
+    }
+
+    /// Longest internal (non-tail) exact-zero run in frames (TASK-147 probe).
+    fn longest_internal_zero_run(samples: &[f32]) -> usize {
+        let Some(speech_end) = samples.iter().rposition(|sample| *sample != 0.0) else {
+            return samples.len();
+        };
+        let mut longest = 0usize;
+        let mut current = 0usize;
+        for sample in &samples[..speech_end] {
+            if *sample == 0.0 {
+                current += 1;
+                longest = longest.max(current);
+            } else {
+                current = 0;
+            }
+        }
+        longest
+    }
+
+    /// Rounded pause frame count (mirrors the runtime's own rounding).
+    fn pause_frames_for(sample_rate: u32, pause_ms: u32) -> usize {
+        (f64::from(sample_rate) * f64::from(pause_ms) / 1000.0).round() as usize
     }
 
     /// Editor delivery preserves prefix parsing and prefix removal.

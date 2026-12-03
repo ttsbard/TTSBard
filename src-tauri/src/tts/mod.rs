@@ -100,6 +100,36 @@ impl TtsProvider {
             }
         }
     }
+
+    /// Piper synthesis settings this provider instance will apply to its next
+    /// synthesis run; `None` for every non-Piper provider.
+    ///
+    /// Snapshot builders call [`TtsProvider::piper_with_frozen_synthesis_settings`]
+    /// instead of reading this value, so the settings stay consistent between
+    /// the cache key and the actual inference.
+    pub fn piper_synthesis_settings(
+        &self,
+    ) -> Option<crate::tts::piper::runtime::PiperSynthesisSettings> {
+        match self {
+            TtsProvider::Piper(tts) => Some(tts.synthesis_settings()),
+            _ => None,
+        }
+    }
+
+    /// Freeze the current Piper synthesis settings into a provider-level view:
+    /// returns a Piper provider sharing the ONNX session but holding fixed
+    /// settings. Non-Piper providers are returned unchanged. Used by the
+    /// snapshot builder so that a live settings change never alters a job
+    /// between its cache lookup and its inference (ROADMAP-146 follow-up).
+    pub fn piper_with_frozen_synthesis_settings(&self) -> TtsProvider {
+        match self {
+            TtsProvider::Piper(tts) => {
+                let settings = tts.synthesis_settings();
+                TtsProvider::Piper(Arc::new(tts.clone_with_fixed_synthesis_settings(settings)))
+            }
+            other => other.clone(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +223,60 @@ mod tests {
         assert_eq!(
             piper.voice_identity_or_registry("piper-en_US-amy-low"),
             "piper-en_US-amy-low"
+        );
+    }
+
+    /// ROADMAP-146 follow-up: only Piper exposes synthesis settings, and the
+    /// frozen provider view keeps the captured value stable while the source
+    /// engine moves on.
+    #[test]
+    fn piper_synthesis_settings_and_frozen_provider_view() {
+        use crate::tts::piper::runtime::PiperSynthesisSettings;
+
+        let local = TtsProvider::Local(local_http_server::LocalHttpServerTts::new());
+        assert!(local.piper_synthesis_settings().is_none());
+        let unchanged = local.piper_with_frozen_synthesis_settings();
+        assert!(matches!(unchanged, TtsProvider::Local(_)));
+        assert!(unchanged.piper_synthesis_settings().is_none());
+
+        let engine = LocalModelTts::new("/dummy/model.onnx", "/dummy/model.onnx.json");
+        engine.set_synthesis_settings(PiperSynthesisSettings {
+            sentence_split: true,
+            pause_ms: 500,
+        });
+        let provider = TtsProvider::Piper(Arc::new(engine));
+        assert_eq!(
+            provider.piper_synthesis_settings(),
+            Some(PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            })
+        );
+
+        let frozen = provider.piper_with_frozen_synthesis_settings();
+        assert_eq!(
+            frozen.piper_synthesis_settings(),
+            Some(PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            }),
+            "the frozen view reports the captured snapshot"
+        );
+
+        // A live change after freezing must not affect the frozen view.
+        if let TtsProvider::Piper(tts) = &provider {
+            tts.set_synthesis_settings(PiperSynthesisSettings {
+                sentence_split: false,
+                pause_ms: 0,
+            });
+        }
+        assert_eq!(
+            frozen.piper_synthesis_settings(),
+            Some(PiperSynthesisSettings {
+                sentence_split: true,
+                pause_ms: 500,
+            }),
+            "live settings change must stay out of the frozen view"
         );
     }
 

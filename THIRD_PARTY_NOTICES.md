@@ -22,7 +22,7 @@ only; it is not a generated inventory of every transitive Rust or npm package.
 - Component: Text-to-phoneme engine data bundled via Piper
 - Source: <https://github.com/espeak-ng/espeak-ng>
 - Revision: `724808c5a83f9ef95fdd0db886ba7ba537ff224a`
-- Bundled via piper-rs revision `346f10f6e8520b2ee21e4d0117c1ca0e38e5cd0f`
+- Bundled via piper-rs revision `1294c944bfc2806628d46e01a6f43366ba1d4e9f`
 - License: GNU GPL version 3
 - License file: root `LICENSE` (bundled through `bundle.licenseFile`)
 

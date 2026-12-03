@@ -12,7 +12,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::{info, warn, Instrument};
 use uuid::Uuid;
 
 pub const MAX_ACTIVE_CAPACITY: usize = 50;
@@ -771,7 +771,31 @@ pub(crate) async fn speech_worker(
         let original_text = work_item.original_text;
         let cancellation = work_item.cancel_token;
 
-        let preparation = tts_pipeline::prepare_speech(&snapshot, &original_text, &cancellation);
+        // Task 005: one job-level diagnostic span per Piper submission. The
+        // pipeline reuses it as the piper_request parent (prepare_speech does
+        // not open a second span when one is already current), so every stage
+        // event — and the playback handoff record below — carries job_id on
+        // one correlated trace. The future is instrumented instead of using
+        // enter(), so no guard is ever held across an await; non-Piper jobs
+        // get a no-op span and emit nothing.
+        let piper_settings = snapshot.tts_provider.piper_synthesis_settings();
+        let job_span = if matches!(snapshot.tts_provider, TtsProvider::Piper(_)) {
+            let settings = piper_settings.unwrap_or_default();
+            tracing::debug_span!(
+                target: crate::tts::piper::runtime::PIPER_DIAG_TARGET,
+                "piper_request",
+                job_id = %job_id,
+                provider = %snapshot.provider,
+                voice = %snapshot.voice,
+                sentence_split = settings.sentence_split,
+                pause_ms = settings.pause_ms,
+            )
+        } else {
+            tracing::Span::none()
+        };
+
+        let preparation = tts_pipeline::prepare_speech(&snapshot, &original_text, &cancellation)
+            .instrument(job_span.clone());
         let prepared = match await_preparation(preparation, &cancellation, &shutdown).await {
             PreparationWait::Completed(result) => result,
             PreparationWait::Cancelled => {
@@ -851,6 +875,16 @@ pub(crate) async fn speech_worker(
                     guard
                 };
 
+                // Task 005: capture the finished PCM identity and the armed
+                // output branches before the audio/configs are moved into the
+                // playback queue, for the correlated handoff record below.
+                let handoff_pcm = (
+                    prepared.audio.sample_rate,
+                    prepared.audio.channels,
+                    prepared.audio.frame_count(),
+                );
+                let handoff_speaker = speaker.is_some();
+                let handoff_mic_candidate = mic.is_some();
                 let handoff_accepted = {
                     let _g = handoff_guard.lock();
 
@@ -879,6 +913,30 @@ pub(crate) async fn speech_worker(
                         }
                     }
                 };
+
+                if handoff_accepted && matches!(snapshot.tts_provider, TtsProvider::Piper(_)) {
+                    // Task 005: minimal piper_diag record of the actual
+                    // playback handoff — which output branches receive the
+                    // finished PCM. Explicit parent joins the job span opened
+                    // above, so job_id correlates with the whole request trace.
+                    use crate::tts::piper::runtime::PIPER_DIAG_TARGET;
+                    tracing::debug!(
+                        target: PIPER_DIAG_TARGET,
+                        parent: job_span.clone(),
+                        stage = "playback_handoff",
+                        provider = %snapshot.provider,
+                        voice = %snapshot.voice,
+                        sample_rate = handoff_pcm.0,
+                        channels = handoff_pcm.1,
+                        frames = handoff_pcm.2,
+                        speaker = handoff_speaker,
+                        mic_candidate = handoff_mic_candidate,
+                        vban = snapshot.audio.vban.enabled,
+                        cache_hit = prepared.cache_hit,
+                        cache_saved = prepared.cache_saved,
+                        "piper_diag playback handoff"
+                    );
+                }
 
                 if !handoff_accepted {
                     let mut q = queue.lock();
