@@ -13,6 +13,7 @@ import {
   type PlaybackActivityDto,
   type PlaybackStatus,
   type SpeechQueueStateDto,
+  isFallbackUsedRow,
   isPlaybackActivityDto,
   isSpeechQueueStateDto,
   activityActions,
@@ -462,6 +463,7 @@ const pauseIcon = () =>
         <div v-if="showSpokenText(row)" class="row-spoken">{{ row.spoken_text }}</div>
         <div class="row-meta-row">
           <span class="row-status-tag" :class="row.status">{{ activityStatusLabel(row.status) }}</span>
+          <span v-if="isFallbackUsedRow(row)" class="row-fallback-tag">{{ t('playback.fallback_tag') }}</span>
           <span v-if="row.attempt > 1" class="row-attempt">#{{ row.attempt }}</span>
         </div>
         <div v-if="row.status === 'failed' && row.error" class="row-error">{{ row.error }}</div>
@@ -882,6 +884,19 @@ body {
   font-size: 0.6rem;
   color: var(--text-muted);
   font-weight: 500;
+}
+
+/* ROADMAP-147: marks rows whose playback started through the fallback. */
+.row-fallback-tag {
+  font-size: 0.6rem;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: rgba(29, 140, 255, 0.15);
+  color: var(--accent);
+  white-space: nowrap;
 }
 
 .row-error {

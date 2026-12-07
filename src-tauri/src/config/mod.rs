@@ -30,10 +30,11 @@ pub use settings::{
     AudioEffectsSettings, AudioOutputFormat, AudioSettings, DspCompressorSettings,
     DspEqBandSettings, DspEqSettings, DspLimiterSettings, DspSettings, EditorRoute,
     HomographAccentorSettings, LoggingSettings, MtProxySettings, NetworkSettings,
-    PiperModelSettings, ProxyMode, ProxyType, QuickEditorMode, SettingsManager, SpellSource, Theme,
-    TwitchMode, TwitchSettings, UpdateRelease, VTubeStudioSettings, VTubeStudioTypingAction,
-    VTubeStudioTypingMode, VbanSettings, VrchatSettings, DEFAULT_PIPER_PAUSE_MS,
-    DEFAULT_PIPER_SENTENCE_SPLIT, PIPER_PAUSE_MS_MAX, PIPER_PAUSE_MS_MIN,
+    PiperModelSettings, ProxyMode, ProxyType, QuickEditorMode, SettingsManager, SpellSource,
+    TelegramTtsSettings, Theme, TtsFallbackSettings, TwitchMode, TwitchSettings, UpdateRelease,
+    VTubeStudioSettings, VTubeStudioTypingAction, VTubeStudioTypingMode, VbanSettings,
+    VrchatSettings, DEFAULT_PIPER_PAUSE_MS, DEFAULT_PIPER_SENTENCE_SPLIT, PIPER_PAUSE_MS_MAX,
+    PIPER_PAUSE_MS_MIN,
 };
 pub use validation::{is_valid_hex_color, validate_port};
 pub use windows::{

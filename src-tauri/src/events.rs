@@ -55,6 +55,11 @@ pub enum AppEvent {
     PlaybackFinished { text_id: String },
     /// Ошибка воспроизведения (не удалось открыть ни одного output sink)
     PlaybackFailed { text_id: String, error: String },
+    /// Локальный «Повтор» перезапустил ту же фразу (seek в начало +
+    /// продолжение). ROADMAP-147: подтверждённый рестарт fallback-аудио
+    /// учитывается счётчиком обхода; в отличие от `PlaybackStarted` внешняя
+    /// доставка текста при повторе не выполняется.
+    PlaybackRepeated { text_id: String },
     /// Воспроизведение приостановлено
     PlaybackPaused,
     /// Воспроизведение возобновлено
@@ -192,6 +197,7 @@ impl AppEvent {
             AppEvent::PlaybackStarted { .. } => "playback-started",
             AppEvent::PlaybackFinished { .. } => "playback-finished",
             AppEvent::PlaybackFailed { .. } => "playback-failed",
+            AppEvent::PlaybackRepeated { .. } => "playback-repeated",
             AppEvent::PlaybackPaused => "playback-paused",
             AppEvent::PlaybackResumed => "playback-resumed",
             AppEvent::PlaybackStopped => "playback-stopped",
@@ -213,6 +219,27 @@ mod tests {
             serde_json::to_string(&event).unwrap(),
             r#"{"TextSentToTts":"hello"}"#
         );
+    }
+
+    /// ROADMAP-147: the local repeat event carries only the text id and maps
+    /// to its own Tauri name — it must never be confused with
+    /// `PlaybackStarted`, whose handler performs external text delivery.
+    #[test]
+    fn playback_repeated_is_a_distinct_delivery_free_event() {
+        let event = AppEvent::PlaybackRepeated {
+            text_id: "00000000-0000-0000-0000-000000000009".to_string(),
+        };
+        assert_eq!(event.to_tauri_event(), "playback-repeated");
+        assert_ne!(
+            event.to_tauri_event(),
+            AppEvent::PlaybackStarted {
+                text_id: String::new(),
+                text: String::new(),
+            }
+            .to_tauri_event()
+        );
+        let payload = serde_json::to_string(&event).unwrap();
+        assert!(payload.contains("PlaybackRepeated"), "{payload}");
     }
 
     #[test]

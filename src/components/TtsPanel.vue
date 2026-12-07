@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { createAsyncCleanupScope } from '../utils/asyncCleanup';
 import { useTtsSettings, useAppSettings } from '../composables/useAppSettings';
+import { createTtsFallbackController } from '../composables/useTtsFallback';
 import type {
   ElevenLabsGenerationSettingsInput,
   ElevenLabsModel,
@@ -29,6 +30,7 @@ import TtsPiperCard from './tts/TtsPiperCard.vue';
 import TtsOpenAICard from './tts/TtsOpenAICard.vue';
 import TtsFishAudioCard from './tts/TtsFishAudioCard.vue';
 import TtsElevenLabsCard from './tts/TtsElevenLabsCard.vue';
+import TtsFallbackForm from './tts/TtsFallbackForm.vue';
 import {
   BUILTIN_PROVIDER_ID_BY_TYPE,
   PIPER_VISIBILITY_ID,
@@ -43,6 +45,12 @@ import {
   selectBuiltinTtsProvider,
   selectConcreteTtsProvider,
 } from './ttsProviderSelection';
+import {
+  fallbackCardIdForProvider,
+  hasValidEnabledReserve,
+  primaryKindForProviderId,
+  type TtsFallbackCardId,
+} from './tts/ttsFallbackView';
 
 interface TtsProviderState {
   type: TtsProviderType;
@@ -113,6 +121,87 @@ const piperProviders = ref<TtsProviderInfoDto[]>([]);
 const piperLoading = ref<Record<string, boolean>>({});
 const piperError = ref<Record<string, string | null>>({});
 const activePiperId = ref<string | null>(null);
+
+// Universal fallback (ROADMAP-147 stage 3). The panel is the only consumer and
+// is mounted for the window lifetime; the controller is stopped on unmount.
+const fallbackController = createTtsFallbackController();
+const fallbackState = fallbackController.state;
+const fallbackLoading = fallbackController.loading;
+const fallbackSaving = fallbackController.saving;
+const fallbackProbing = fallbackController.probing;
+const fallbackError = fallbackController.error;
+
+// The backend reports active_provider_id from the start of fallback synthesis
+// through playback, so the strong highlight follows the field itself.
+const fallbackActiveCardId = computed<TtsFallbackCardId | null>(() => {
+  const state = fallbackState.value;
+  if (!state || !state.active_provider_id) return null;
+  return fallbackCardIdForProvider(state.active_provider_id, state.candidates);
+});
+
+// The configured, valid, enabled reserve (stage 4): its card carries the calm
+// mark and stays visible even when hidden via the `⋯` menu, without touching
+// the persisted visibility settings.
+const fallbackConfiguredCardId = computed<TtsFallbackCardId | null>(() => {
+  const state = fallbackState.value;
+  if (!state || !state.settings.enabled || !hasValidEnabledReserve(state.phase)) return null;
+  const id = state.settings.provider_id;
+  return id ? fallbackCardIdForProvider(id, state.candidates) : null;
+});
+
+const fallbackConfiguredModelId = computed<string | null>(() => {
+  const state = fallbackState.value;
+  if (!state || fallbackConfiguredCardId.value === null) return null;
+  return state.settings.provider_id;
+});
+
+// The model actually serving synthesis (from active_provider_id). It can be
+// another model of the same engine than the assigned one (a job keeps its
+// snapshot pair), so rows compare it directly instead of a boolean.
+const fallbackActiveModelId = computed<string | null>(
+  () => fallbackState.value?.active_provider_id ?? null,
+);
+
+function isFallbackActiveCard(cardId: TtsFallbackCardId): boolean {
+  return fallbackActiveCardId.value === cardId;
+}
+
+function isFallbackConfiguredCard(cardId: TtsFallbackCardId): boolean {
+  return fallbackConfiguredCardId.value === cardId;
+}
+
+function providerSlotClass(cardId: TtsFallbackCardId): Record<string, boolean> {
+  return {
+    'provider-slot--fallback': isFallbackActiveCard(cardId),
+    'provider-slot--fallback-idle': !isFallbackActiveCard(cardId) && isFallbackConfiguredCard(cardId),
+  };
+}
+
+// The state DTO excludes the primary from candidates, so the panel derives
+// the primary kind from its own active-provider view for same-kind marking.
+const fallbackPrimaryKind = computed<string | null>(() =>
+  primaryKindForProviderId(activeProviderId.value),
+);
+
+// The fallback event does not cover primary switches or catalog updates, so
+// refresh the state when the profiled settings snapshot or the Piper list
+// changes; generation guard drops stale reads, and load never writes back.
+const fallbackCatalogSignature = computed(() => {
+  const settings = ttsSettings.value;
+  const providers = (settings?.providers ?? [])
+    .map(entry => `${entry.id}:${entry.active ? 1 : 0}`)
+    .join('|');
+  const piper = piperProviders.value.map(entry => entry.id).join('|');
+  // Fish/ElevenLabs readiness depends on the saved voice identity, so a
+  // saved, changed or cleared voice must refresh the candidates too.
+  const fishVoice = settings?.fish?.reference_id ?? '';
+  const elevenLabsVoice = settings?.elevenlabs?.voice_id ?? '';
+  return JSON.stringify([settings?.provider_id ?? '', providers, piper, fishVoice, elevenLabsVoice]);
+});
+
+watch(fallbackCatalogSignature, () => {
+  void fallbackController.load();
+});
 
 // Pocket TTS active concrete provider. The card discovers its own model list;
 // only the persisted active ID is owned by this panel.
@@ -185,6 +274,52 @@ const elevenLabsVisible = computed(() => visibleIds.value.includes(BUILTIN_PROVI
 const localVisible = computed(() => visibleIds.value.includes(BUILTIN_PROVIDER_ID_BY_TYPE.local));
 
 const piperVisible = computed(() => visibleIds.value.includes(PIPER_VISIBILITY_ID));
+
+// Visibility entry controlled by each fallback card: Piper and Pocket share
+// one checkbox per engine, and the local card's entry is `local-http`.
+const VISIBILITY_ID_BY_FALLBACK_CARD: Record<TtsFallbackCardId, string> = {
+  silero: BUILTIN_PROVIDER_ID_BY_TYPE.silero,
+  openai: BUILTIN_PROVIDER_ID_BY_TYPE.openai,
+  fish: BUILTIN_PROVIDER_ID_BY_TYPE.fish,
+  elevenlabs: BUILTIN_PROVIDER_ID_BY_TYPE.elevenlabs,
+  local: BUILTIN_PROVIDER_ID_BY_TYPE.local,
+  pocket: POCKET_VISIBILITY_ID,
+  piper: PIPER_VISIBILITY_ID,
+};
+
+// The card of the assigned reserve (fallback enabled with a known provider),
+// regardless of phase. It keeps the card visible exactly as long as the ⋯
+// menu pins its entry — also while the reserve is temporarily unavailable or
+// paused as same-kind. The calm mark stays phase-gated
+// (fallbackConfiguredCardId), so ready/active badges keep their semantics.
+const fallbackAssignedCardId = computed<TtsFallbackCardId | null>(() => {
+  const state = fallbackState.value;
+  if (!state || !state.settings.enabled) return null;
+  const id = state.settings.provider_id;
+  if (!id) return null;
+  return fallbackCardIdForProvider(id, state.candidates);
+});
+
+// The assigned reserve pins its visibility entry: the ⋯ menu shows it checked
+// and disabled regardless of the persisted list. The pin is display-only:
+// `visibleIds` keeps the persisted list, so other toggles never write the
+// forced entry back, and disabling the reserve or picking another one
+// restores the original checkbox behavior.
+const fallbackReserveVisibilityId = computed<string | null>(() => {
+  const cardId = fallbackAssignedCardId.value;
+  return cardId ? VISIBILITY_ID_BY_FALLBACK_CARD[cardId] : null;
+});
+
+// Shared conditions of the card v-if guards, the menu `disabled` bindings
+// and the toggle handler guard.
+function isFallbackAssignedCard(cardId: TtsFallbackCardId): boolean {
+  return fallbackAssignedCardId.value === cardId;
+}
+
+function isReserveVisibilityEntry(id: string): boolean {
+  return fallbackReserveVisibilityId.value !== null
+    && fallbackReserveVisibilityId.value === id;
+}
 
 // Telegram auth
 const showTelegramModal = ref(false);
@@ -279,6 +414,9 @@ function handleVisibilityDocumentKeydown(event: KeyboardEvent) {
 
 async function onVisibilityToggle(id: string) {
   if (id === visibilityActiveId.value) return;
+  // Same condition as the menu `disabled` bindings: the pinned reserve entry
+  // is never toggled, so the saved preference cannot be rewritten.
+  if (isReserveVisibilityEntry(id)) return;
   const previous = visibilityOverride.value;
   const next = toggleVisibleId(visibleIds.value, id, visibilityActiveId.value);
   visibilityOverride.value = next;
@@ -910,8 +1048,14 @@ watch(ttsSettings, (newSettings) => {
 onMounted(async () => {
   document.addEventListener('click', handleVisibilityDocumentClick);
   document.addEventListener('keydown', handleVisibilityDocumentKeydown);
+  void fallbackController.load();
   await listenerScope.track(listen('tts-error', (event) => {
     showError(event.payload as string);
+  }));
+  // Pocket catalog changes are outside the settings snapshot; refresh the
+  // fallback candidates when models are installed or removed.
+  await listenerScope.track(listen('pocket-models-changed', () => {
+    void fallbackController.load();
   }));
 });
 
@@ -923,6 +1067,7 @@ onUnmounted(() => {
   document.removeEventListener('click', handleVisibilityDocumentClick);
   document.removeEventListener('keydown', handleVisibilityDocumentKeydown);
   listenerScope.dispose();
+  fallbackController.stop();
 });
 
 function dismissStatus() {
@@ -939,7 +1084,8 @@ function dismissStatus() {
       @dismiss="dismissStatus"
     />
 
-    <!-- Provider visibility control -->
+    <!-- Provider visibility menu (ROADMAP-147 stage 4: the only top control;
+         the fallback row is permanently docked below the provider list) -->
     <div class="visibility-control">
       <button
         ref="visibilityButtonRef"
@@ -966,12 +1112,13 @@ function dismissStatus() {
           >
             <input
               type="checkbox"
-              :checked="visibleIds.includes(entry.id)"
-              :disabled="entry.id === activeProviderId"
+              :checked="visibleIds.includes(entry.id) || isReserveVisibilityEntry(entry.id)"
+              :disabled="entry.id === activeProviderId || isReserveVisibilityEntry(entry.id)"
               @change="onVisibilityToggle(entry.id)"
             />
             <span class="visibility-entry-label ui-choice-label">{{ entry.label }}</span>
             <span v-if="entry.id === activeProviderId" class="visibility-active">{{ t('tts.visibility.active') }}</span>
+            <span v-else-if="isReserveVisibilityEntry(entry.id)" class="visibility-active">{{ t('tts.fallback.badge') }}</span>
           </label>
         </div>
 
@@ -984,151 +1131,265 @@ function dismissStatus() {
           >
             <input
               type="checkbox"
-              :checked="visibleIds.includes(entry.id)"
-              :disabled="entry.id === visibilityActiveId"
+              :checked="visibleIds.includes(entry.id) || isReserveVisibilityEntry(entry.id)"
+              :disabled="entry.id === visibilityActiveId || isReserveVisibilityEntry(entry.id)"
               @change="onVisibilityToggle(entry.id)"
             />
             <span class="visibility-entry-label ui-choice-label">{{ entry.label }}</span>
             <span v-if="entry.id === visibilityActiveId" class="visibility-active">{{ t('tts.visibility.active') }}</span>
+            <span v-else-if="isReserveVisibilityEntry(entry.id)" class="visibility-active">{{ t('tts.fallback.badge') }}</span>
           </label>
         </div>
       </div>
     </div>
 
-    <!-- Provider Cards -->
-    <div class="provider-cards">
-      <!-- Silero Provider -->
-      <TtsSileroCard
-        v-if="sileroVisible || activeProvider === 'silero'"
-        :active="activeProvider === 'silero'"
-        :expanded="providers.silero.expanded"
-        :connected="telegramConnected"
-        :telegram-status="telegramStatus"
-        :current-proxy-status="currentTelegramProxyStatus"
-        :error-message="sileroError"
-        :reconnecting="reconnectingTelegram"
-        :proxy-mode="telegramProxyMode"
-        :proxy-modes="telegramProxyModes"
-        :current-voice="telegramCurrentVoice"
-        :saved-voices="telegramSavedVoices"
-        :voice-loading="telegramVoiceLoading"
-        :voice-error="telegramVoiceError"
-        :limits="telegramLimits"
-        :limits-loading="telegramLimitsLoading"
-        :limits-error="telegramLimitsError"
-        :synthesis-response-timeout-ms="ttsSettings?.telegram.synthesis_response_timeout_ms"
-        @select="setActiveProvider('silero')"
-        @toggle="toggleProvider('silero')"
-        @connect="openTelegramModal"
-        @disconnect="handleSignOut"
-        @reconnect="reconnectTelegram"
-        @proxy-mode-change="setTelegramProxyMode"
-        @refresh-voice="handleRefreshVoice"
-        @add-voice="handleAddVoice"
-        @remove-voice="handleRemoveVoice"
-        @select-voice="handleSelectVoice"
-        @refresh-limits="refreshTelegramLimits"
-        @timeout-change="setSileroTimeout"
-      />
+    <!-- Provider Cards (scrollable; the fallback form docks below) -->
+    <div class="tts-panel-scroll">
+      <div class="provider-cards">
+        <!-- Silero Provider -->
+        <div
+          v-if="sileroVisible || activeProvider === 'silero' || isFallbackActiveCard('silero') || isFallbackAssignedCard('silero')"
+          class="provider-slot"
+          :class="providerSlotClass('silero')"
+        >
+          <TtsSileroCard
+            :active="activeProvider === 'silero'"
+            :expanded="providers.silero.expanded"
+            :connected="telegramConnected"
+            :telegram-status="telegramStatus"
+            :current-proxy-status="currentTelegramProxyStatus"
+            :error-message="sileroError"
+            :reconnecting="reconnectingTelegram"
+            :proxy-mode="telegramProxyMode"
+            :proxy-modes="telegramProxyModes"
+            :current-voice="telegramCurrentVoice"
+            :saved-voices="telegramSavedVoices"
+            :voice-loading="telegramVoiceLoading"
+            :voice-error="telegramVoiceError"
+            :limits="telegramLimits"
+            :limits-loading="telegramLimitsLoading"
+            :limits-error="telegramLimitsError"
+            :synthesis-response-timeout-ms="ttsSettings?.telegram.synthesis_response_timeout_ms"
+            @select="setActiveProvider('silero')"
+            @toggle="toggleProvider('silero')"
+            @connect="openTelegramModal"
+            @disconnect="handleSignOut"
+            @reconnect="reconnectTelegram"
+            @proxy-mode-change="setTelegramProxyMode"
+            @refresh-voice="handleRefreshVoice"
+            @add-voice="handleAddVoice"
+            @remove-voice="handleRemoveVoice"
+            @select-voice="handleSelectVoice"
+            @refresh-limits="refreshTelegramLimits"
+            @timeout-change="setSileroTimeout"
+          />
+          <span
+            v-if="isFallbackActiveCard('silero')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('silero')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- OpenAI Provider -->
-      <TtsOpenAICard
-        v-if="openaiVisible || activeProvider === 'openai'"
-        :active="activeProvider === 'openai'"
-        :expanded="providers.openai.expanded"
-        :api-key="openaiApiKey"
-        :voice="openaiVoice"
-        :voices="openaiVoices"
-        :use-proxy="openaiUseProxy"
-        @select="setActiveProvider('openai')"
-        @toggle="toggleProvider('openai')"
-        @save-api-key="saveOpenAiApiKey"
-        @voice-change="saveOpenAiVoice"
-        @toggle-proxy="toggleOpenAiUseProxy"
-      />
+        <!-- OpenAI Provider -->
+        <div
+          v-if="openaiVisible || activeProvider === 'openai' || isFallbackActiveCard('openai') || isFallbackAssignedCard('openai')"
+          class="provider-slot"
+          :class="providerSlotClass('openai')"
+        >
+          <TtsOpenAICard
+            :active="activeProvider === 'openai'"
+            :expanded="providers.openai.expanded"
+            :api-key="openaiApiKey"
+            :voice="openaiVoice"
+            :voices="openaiVoices"
+            :use-proxy="openaiUseProxy"
+            @select="setActiveProvider('openai')"
+            @toggle="toggleProvider('openai')"
+            @save-api-key="saveOpenAiApiKey"
+            @voice-change="saveOpenAiVoice"
+            @toggle-proxy="toggleOpenAiUseProxy"
+          />
+          <span
+            v-if="isFallbackActiveCard('openai')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('openai')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- Fish Audio Provider -->
-      <TtsFishAudioCard
-        v-if="fishVisible || activeProvider === 'fish'"
-        :active="activeProvider === 'fish'"
-        :expanded="providers.fish.expanded"
-        :api-key="fishAudioApiKey"
-        :reference-id="fishAudioReferenceId"
-        :voices="fishAudioVoices"
-        :format="fishAudioFormat"
-        :temperature="fishAudioTemperature"
-        :sample-rate="fishAudioSampleRate"
-        :use-proxy="fishAudioUseProxy"
-        @select="setActiveProvider('fish')"
-        @toggle="toggleProvider('fish')"
-        :on-save-all="saveFishAudioSettings"
-        @select-voice="selectFishAudioVoice"
-        @add-voice="addFishAudioVoice"
-        @remove-voice="removeFishAudioVoice"
-        @toggle-proxy="toggleFishAudioUseProxy"
-      />
+        <!-- Fish Audio Provider -->
+        <div
+          v-if="fishVisible || activeProvider === 'fish' || isFallbackActiveCard('fish') || isFallbackAssignedCard('fish')"
+          class="provider-slot"
+          :class="providerSlotClass('fish')"
+        >
+          <TtsFishAudioCard
+            :active="activeProvider === 'fish'"
+            :expanded="providers.fish.expanded"
+            :api-key="fishAudioApiKey"
+            :reference-id="fishAudioReferenceId"
+            :voices="fishAudioVoices"
+            :format="fishAudioFormat"
+            :temperature="fishAudioTemperature"
+            :sample-rate="fishAudioSampleRate"
+            :use-proxy="fishAudioUseProxy"
+            @select="setActiveProvider('fish')"
+            @toggle="toggleProvider('fish')"
+            :on-save-all="saveFishAudioSettings"
+            @select-voice="selectFishAudioVoice"
+            @add-voice="addFishAudioVoice"
+            @remove-voice="removeFishAudioVoice"
+            @toggle-proxy="toggleFishAudioUseProxy"
+          />
+          <span
+            v-if="isFallbackActiveCard('fish')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('fish')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- ElevenLabs Provider -->
-      <TtsElevenLabsCard
-        v-if="elevenLabsVisible || activeProvider === 'elevenlabs'"
-        :active="activeProvider === 'elevenlabs'"
-        :expanded="providers.elevenlabs.expanded"
-        :api-key="elevenLabsApiKey"
-        :voice-id="elevenLabsVoiceId"
-        :voices="elevenLabsVoices"
-        :models="elevenLabsModels"
-        :model-id="elevenLabsModelId"
-        :output-format="elevenLabsOutputFormat"
-        :stability="elevenLabsStability"
-        :similarity-boost="elevenLabsSimilarityBoost"
-        :style="elevenLabsStyle"
-        :use-speaker-boost="elevenLabsUseSpeakerBoost"
-        :use-proxy="elevenLabsUseProxy"
-        :models-loading="elevenLabsModelsLoading"
-        :models-error="elevenLabsModelsError"
-        :voices-loading="elevenLabsVoicesLoading"
-        :voices-error="elevenLabsVoicesError"
-        :first-load-loading="elevenLabsFirstLoadLoading"
-        @select="setActiveProvider('elevenlabs')"
-        @toggle="toggleProvider('elevenlabs')"
-        :on-save-key="saveElevenLabsApiKey"
-        :on-apply-generation="saveElevenLabsGenerationSettings"
-        @select-voice="selectElevenLabsVoice"
-        @toggle-proxy="toggleElevenLabsUseProxy"
-        @refresh-models="refreshElevenLabsModels"
-        @refresh-voices="refreshElevenLabsVoices"
-      />
+        <!-- ElevenLabs Provider -->
+        <div
+          v-if="elevenLabsVisible || activeProvider === 'elevenlabs' || isFallbackActiveCard('elevenlabs') || isFallbackAssignedCard('elevenlabs')"
+          class="provider-slot"
+          :class="providerSlotClass('elevenlabs')"
+        >
+          <TtsElevenLabsCard
+            :active="activeProvider === 'elevenlabs'"
+            :expanded="providers.elevenlabs.expanded"
+            :api-key="elevenLabsApiKey"
+            :voice-id="elevenLabsVoiceId"
+            :voices="elevenLabsVoices"
+            :models="elevenLabsModels"
+            :model-id="elevenLabsModelId"
+            :output-format="elevenLabsOutputFormat"
+            :stability="elevenLabsStability"
+            :similarity-boost="elevenLabsSimilarityBoost"
+            :style="elevenLabsStyle"
+            :use-speaker-boost="elevenLabsUseSpeakerBoost"
+            :use-proxy="elevenLabsUseProxy"
+            :models-loading="elevenLabsModelsLoading"
+            :models-error="elevenLabsModelsError"
+            :voices-loading="elevenLabsVoicesLoading"
+            :voices-error="elevenLabsVoicesError"
+            :first-load-loading="elevenLabsFirstLoadLoading"
+            @select="setActiveProvider('elevenlabs')"
+            @toggle="toggleProvider('elevenlabs')"
+            :on-save-key="saveElevenLabsApiKey"
+            :on-apply-generation="saveElevenLabsGenerationSettings"
+            @select-voice="selectElevenLabsVoice"
+            @toggle-proxy="toggleElevenLabsUseProxy"
+            @refresh-models="refreshElevenLabsModels"
+            @refresh-voices="refreshElevenLabsVoices"
+          />
+          <span
+            v-if="isFallbackActiveCard('elevenlabs')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('elevenlabs')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- Local Provider -->
-      <TtsLocalCard
-        v-if="localVisible || activeProvider === 'local'"
-        :active="activeProvider === 'local'"
-        :expanded="providers.local.expanded"
-        :url="localTtsUrl"
-        @select="setActiveProvider('local')"
-        @toggle="toggleProvider('local')"
-        @save="saveLocalTtsUrl"
-      />
+        <!-- Local Provider -->
+        <div
+          v-if="localVisible || activeProvider === 'local' || isFallbackActiveCard('local') || isFallbackAssignedCard('local')"
+          class="provider-slot"
+          :class="providerSlotClass('local')"
+        >
+          <TtsLocalCard
+            :active="activeProvider === 'local'"
+            :expanded="providers.local.expanded"
+            :url="localTtsUrl"
+            @select="setActiveProvider('local')"
+            @toggle="toggleProvider('local')"
+            @save="saveLocalTtsUrl"
+          />
+          <span
+            v-if="isFallbackActiveCard('local')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('local')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- Pocket TTS local provider -->
-      <TtsPocketCard
-        v-show="visibleIds.includes(POCKET_VISIBILITY_ID)"
-        :active-model-id="activePocketId"
-        :speaker-device="speakerDevice"
-        :speaker-volume="speakerVolume"
-        @activate="handlePocketActivated"
-      />
+        <!-- Pocket TTS local provider -->
+        <div
+          v-show="visibleIds.includes(POCKET_VISIBILITY_ID) || isFallbackActiveCard('pocket') || isFallbackAssignedCard('pocket')"
+          class="provider-slot"
+          :class="providerSlotClass('pocket')"
+        >
+          <TtsPocketCard
+            :active-model-id="activePocketId"
+            :fallback-model-id="isFallbackConfiguredCard('pocket') ? fallbackConfiguredModelId : null"
+            :active-fallback-model-id="isFallbackActiveCard('pocket') ? fallbackActiveModelId : null"
+            :speaker-device="speakerDevice"
+            :speaker-volume="speakerVolume"
+            @activate="handlePocketActivated"
+          />
+          <span
+            v-if="isFallbackActiveCard('pocket')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('pocket')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
 
-      <!-- Piper local provider -->
-      <TtsPiperCard
-        v-if="piperVisible"
-        :providers="piperProviders"
-        :active-id="activePiperId"
-        :loading="piperLoading"
-        :errors="piperError"
-        :model-settings="appSettings?.tts.piper_models ?? {}"
-        @select="selectPiperProvider"
-        @refreshed="applyPiperSnapshot"
+        <!-- Piper local provider -->
+        <div
+          v-if="piperVisible || isFallbackActiveCard('piper') || isFallbackAssignedCard('piper')"
+          class="provider-slot"
+          :class="providerSlotClass('piper')"
+        >
+          <TtsPiperCard
+            :providers="piperProviders"
+            :active-id="activePiperId"
+            :fallback-model-id="isFallbackConfiguredCard('piper') ? fallbackConfiguredModelId : null"
+            :active-fallback-model-id="isFallbackActiveCard('piper') ? fallbackActiveModelId : null"
+            :loading="piperLoading"
+            :errors="piperError"
+            :model-settings="appSettings?.tts.piper_models ?? {}"
+            @select="selectPiperProvider"
+            @refreshed="applyPiperSnapshot"
+          />
+          <span
+            v-if="isFallbackActiveCard('piper')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('piper')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Pinned compact fallback row (ROADMAP-147): always below the scrolling
+         list, in every state of the mode switch -->
+    <div class="tts-fallback-form-slot">
+      <TtsFallbackForm
+        :state="fallbackState"
+        :primary-kind="fallbackPrimaryKind"
+        :loading="fallbackLoading"
+        :saving="fallbackSaving"
+        :probing="fallbackProbing"
+        :error="fallbackError"
+        @save="fallbackController.save"
+        @probe="fallbackController.probe"
+        @retry="fallbackController.retry"
       />
     </div>
 
@@ -1141,6 +1402,11 @@ function dismissStatus() {
 .tts-panel {
   max-width: 900px;
   margin: 0 auto;
+  /* Pinned-form layout (ROADMAP-147): the provider list scrolls, the
+     fallback form docks below it and stays visible. */
+  height: 100%;
+  display: flex;
+  flex-direction: column;
 }
 
 .visibility-control {
@@ -1148,7 +1414,23 @@ function dismissStatus() {
   top: -12px;
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
   margin-bottom: -4px;
+  flex-shrink: 0;
+}
+
+.tts-panel-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.tts-fallback-form-slot {
+  flex: 0 0 auto;
+  margin-top: var(--ui-row-label-gap-stack);
+  max-height: 60%;
+  overflow-y: auto;
 }
 
 .visibility-popover {
@@ -1208,6 +1490,47 @@ function dismissStatus() {
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+/* Wrapper that carries the active-fallback highlight (ROADMAP-147). The ring
+   and label distinguish "actually serving synthesis through the reserve" from
+   the radio's selected-primary state. */
+.provider-slot {
+  position: relative;
+  min-width: 0;
+}
+
+.provider-slot--fallback {
+  margin-top: 14px;
+  border-radius: 12px;
+}
+
+/* Calm mark of the configured, valid reserve (stage 4): makes room for the
+   idle badge same room as the active slot, no ring: the global chip carries the state. */
+.provider-slot--fallback-idle {
+  margin-top: 14px;
+}
+
+.fallback-badge {
+  position: absolute;
+  top: -12px;
+  inset-inline-start: 12px;
+  padding: 1px 8px;
+  border-radius: 8px;
+  background: var(--color-accent-strong);
+  color: #ffffff;
+  font-size: var(--ui-text-size-hint);
+  font-weight: var(--ui-text-weight-label);
+  line-height: var(--ui-line-height-control);
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+/* Calm variant for the configured reserve while it is not serving synthesis. */
+.fallback-badge--idle {
+  border: 1px solid var(--color-border-strong);
+  background: var(--color-bg-elevated);
+  color: var(--color-text-secondary);
 }
 
 @media (max-width: 480px) {

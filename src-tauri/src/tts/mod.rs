@@ -16,6 +16,7 @@ pub use elevenlabs::ElevenLabsVoice;
 
 use crate::tts::engine::TtsEngine;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::tts::piper::runtime::LocalModelTts;
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,44 @@ impl TtsProvider {
             TtsProvider::Piper(tts) => {
                 let settings = tts.synthesis_settings();
                 TtsProvider::Piper(Arc::new(tts.clone_with_fixed_synthesis_settings(settings)))
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Cloned attempt copy whose internal network timeout is at least
+    /// `min_secs` (ROADMAP-147): the fallback mode bounds one primary attempt
+    /// with its own limit, so a shorter provider limit must not pre-empt it —
+    /// an explicit provider timeout still aborts the attempt immediately,
+    /// which is the "explicit failure starts the fallback right away" rule.
+    /// Local Piper/Pocket providers have no network timeout and are returned
+    /// unchanged (the mode limit governs through the async wrapper).
+    pub fn with_raised_synthesis_timeout(&self, min_secs: u64) -> TtsProvider {
+        match self {
+            TtsProvider::OpenAi(tts) => {
+                TtsProvider::OpenAi(tts.clone().with_synthesis_timeout_secs(min_secs))
+            }
+            TtsProvider::Fish(tts) => {
+                TtsProvider::Fish(tts.clone().with_synthesis_timeout_secs(min_secs))
+            }
+            TtsProvider::ElevenLabs(tts) => {
+                TtsProvider::ElevenLabs(tts.clone().with_synthesis_timeout_secs(min_secs))
+            }
+            TtsProvider::Local(tts) => {
+                TtsProvider::Local(tts.clone().with_synthesis_timeout_secs(min_secs))
+            }
+            TtsProvider::Silero(tts) => {
+                let rt = tts.runtime_settings().clone();
+                let min_ms = (min_secs.saturating_mul(1000)).min(u32::MAX as u64) as u32;
+                let raised = if rt.synthesis_response_timeout < Duration::from_secs(min_secs) {
+                    crate::telegram::SileroRuntimeSettings::new(
+                        min_ms,
+                        rt.download_retry_delay.as_millis().min(u32::MAX as u128) as u32,
+                    )
+                } else {
+                    rt
+                };
+                TtsProvider::Silero(tts.clone().with_runtime_settings(raised))
             }
             other => other.clone(),
         }
@@ -307,5 +346,64 @@ mod tests {
 
         let provider = TtsProvider::Silero(empty_speaker);
         assert_eq!(provider.voice_identity(), "");
+    }
+
+    /// ROADMAP-147: the attempt copy raises provider network limits to the
+    /// mode limit but never lowers them.
+    #[test]
+    fn raised_synthesis_timeout_only_grows_and_keeps_kind() {
+        use crate::telegram::SileroRuntimeSettings;
+
+        let openai = TtsProvider::OpenAi(openai::OpenAiTts::new("sk-key".into()));
+        let raised = openai.with_raised_synthesis_timeout(20);
+        assert!(matches!(raised, TtsProvider::OpenAi(_)));
+
+        // Silero: a smaller runtime limit grows to the mode limit; an already
+        // larger limit never shrinks.
+        let small = TtsProvider::Silero(
+            silero::SileroTts::new()
+                .with_runtime_settings(SileroRuntimeSettings::new(5_000, 1_000)),
+        );
+        if let TtsProvider::Silero(tts) = small.with_raised_synthesis_timeout(20) {
+            assert_eq!(
+                tts.runtime_settings()
+                    .synthesis_response_timeout
+                    .as_millis(),
+                20_000
+            );
+            assert_eq!(
+                tts.runtime_settings().download_retry_delay.as_millis(),
+                1_000
+            );
+        } else {
+            panic!("expected Silero provider");
+        }
+        let large = TtsProvider::Silero(
+            silero::SileroTts::new()
+                .with_runtime_settings(SileroRuntimeSettings::new(60_000, 1_000)),
+        );
+        if let TtsProvider::Silero(tts) = large.with_raised_synthesis_timeout(10) {
+            assert_eq!(
+                tts.runtime_settings()
+                    .synthesis_response_timeout
+                    .as_millis(),
+                60_000,
+                "an already larger limit must not shrink"
+            );
+            assert_eq!(
+                tts.runtime_settings().download_retry_delay.as_millis(),
+                1_000
+            );
+        } else {
+            panic!("expected Silero provider");
+        }
+
+        // Local engines have no network timeout: unchanged clone.
+        let piper = TtsProvider::Piper(Arc::new(LocalModelTts::new(
+            "/dummy/model.onnx",
+            "/dummy/model.onnx.json",
+        )));
+        let same = piper.with_raised_synthesis_timeout(20);
+        assert!(matches!(same, TtsProvider::Piper(_)));
     }
 }

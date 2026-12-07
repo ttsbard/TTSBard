@@ -40,6 +40,7 @@ mod tabs;
 mod telegram;
 mod thread_manager;
 mod tts;
+mod tts_fallback;
 mod twitch;
 mod updates;
 pub mod vrchat;
@@ -432,6 +433,13 @@ pub fn run() {
 
     let speech_queue =
         commands::speech_queue::SpeechQueueState::new(speech_queue::SpeechQueue::new());
+    // ROADMAP-147: one fallback coordinator binds the runtime countdown state
+    // to the live settings cache and provider registry; the same Arc is
+    // handed to the speech worker in setup.rs.
+    let tts_fallback_state = commands::tts_fallback::TtsFallbackServiceState::new(
+        app_state.settings_cache.clone(),
+        app_state.tts_registry.clone(),
+    );
     // DirectWrite enumeration runs before the Tauri backend is available, so
     // opening editor settings never waits for the Windows font catalog.
     let system_font_catalog = system_fonts::SystemFontCatalog::load();
@@ -448,6 +456,7 @@ pub fn run() {
         .manage(history_state)
         .manage(tabs_state)
         .manage(speech_queue)
+        .manage(tts_fallback_state)
         .manage(system_font_catalog)
         .manage(model_downloads::ModelDownloadsState::default())
         .manage(commands::editor_submit_diagnostics::EditorSubmitDiagnosticsState {
@@ -462,6 +471,9 @@ pub fn run() {
             set_tts_provider,
             select_tts_provider_by_id,
             prepare_tts_provider_by_id,
+            commands::tts_fallback::get_tts_fallback_state,
+            commands::tts_fallback::set_tts_fallback_settings,
+            commands::tts_fallback::request_tts_fallback_probe,
             list_pocket_models,
             refresh_pocket_models,
             refresh_piper_models,

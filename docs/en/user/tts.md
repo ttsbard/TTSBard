@@ -224,6 +224,54 @@ compensation:
 - Output PCM is gently boosted toward **`RMS = 0.12`** (with peak limit `0.95` and a
   maximum boost factor of 4.0×).
 
+## Reserve synthesis
+
+Below the provider list in the **TTS** panel there is a pinned **Reserve
+synthesis** row; the list scrolls separately while the row stays in place.
+The `⋯` visibility menu is the only control at the top of the panel. The row
+is collapsed by default: it shows the mode switch and the settings disclosure
+(keyboard accessible), plus the name of the ready reserve. Piper and Pocket
+TTS models carry the engine name, e.g. "Piper — ru RU leonid medium".
+Collapsing the settings does not disable the mode.
+
+1. Turn on **Reserve for primary failures**. If no reserve is chosen yet, the
+   settings expand automatically.
+2. Choose the reserve provider. The list contains every configured provider,
+   including ones hidden via the `⋯` menu. The reserve uses its saved voice.
+3. If needed, adjust the **primary wait time** (5–600 s, default 20) and the
+   **number of phrases via reserve** (1–10, default 3).
+
+The primary provider is still marked by its radio button in the card list.
+The primary and the reserve must be of different kinds. If no reserve is
+chosen, it disappeared from the catalog or it matches the primary kind, the
+suspension cause and the **Configure** button are shown right in the collapsed
+row. The choice is kept and marked in the list, and the fields can still be
+collapsed.
+
+When the primary fails, the current phrase and several following ones are
+spoken through the reserve. The row shows the switch reason and the remaining
+phrases, and at zero it says that the primary will be checked on the next
+synthesis. The **Check primary** button is shown only while phrases remain
+before the automatic probe. It moves the probe to the next phrase that needs
+synthesis. While the check is running, "Checking the
+primary" is displayed. If the provider rejected a specific text, the reason is
+shown without a counter — the countdown is not spent. After a successful
+phrase the primary is used again. Job cancellation and audio-output failures
+do not engage the reserve. Voice check, previews and history replays do not
+affect the countdown.
+
+The configured and enabled reserve permanently carries a calm "Reserve" mark on its
+card and on the concrete Piper or Pocket TTS model row. The card stays visible
+even when hidden via the `⋯` menu, while the visibility setting itself remains
+untouched. During actual reserve synthesis and playback the mark is
+strengthened by a ring and an accent label, and after the reserve is disabled
+or reassigned the saved visibility setting applies again.
+
+After a double failure the job stays in the queue with both causes and the
+**Retry** and **Skip** actions in the **Playback** window, while the queue
+keeps processing the following jobs. The countdown resets after an application
+restart. Accepted jobs keep their saved provider pair.
+
 ## Check your setup
 
 New jobs use the selected provider. Accepted jobs retain their provider and voice.

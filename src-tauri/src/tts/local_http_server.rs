@@ -30,6 +30,26 @@ impl LocalHttpServerTts {
         self
     }
 
+    /// Cloned attempt copy with the network timeout raised to `secs`
+    /// (ROADMAP-147): the fallback mode raises the provider limit so its own
+    /// attempt limit stays the binding constraint.
+    pub fn with_synthesis_timeout_secs(mut self, secs: u64) -> Self {
+        if self.timeout_secs < secs {
+            self.timeout_secs = secs;
+        }
+        self
+    }
+
+    /// Test-only: set the exact network timeout. The production attempt-copy
+    /// path only raises it (see `with_synthesis_timeout_secs`); tests need a
+    /// lowered ordinary limit to prove that an explicit provider timeout
+    /// fires before the fallback-mode limit.
+    #[cfg(test)]
+    pub(crate) fn with_exact_timeout_secs(mut self, secs: u64) -> Self {
+        self.timeout_secs = secs;
+        self
+    }
+
     /// Set the server URL for TTS requests
     /// Example: "http://127.0.0.1:8124" or "http://localhost:8124"
     pub fn set_url(&mut self, url: String) {

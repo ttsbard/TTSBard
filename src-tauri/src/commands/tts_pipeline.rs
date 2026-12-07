@@ -10,6 +10,7 @@ use crate::stress::adapters::ProviderStressAdapter;
 use crate::stress::annotations::StructuredStress;
 use crate::stress::runtime::RuAccentRuntimeSlot;
 use crate::tts::TtsProvider;
+use crate::tts_fallback::SpeechPreparationFailure;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn, Instrument};
 
@@ -153,6 +154,34 @@ pub(crate) async fn synthesize_with_provider(
     })?;
     debug!(bytes = audio_data.len(), "Audio synthesized");
     Ok(audio_data)
+}
+
+/// Typed synthesis seam of the fallback pipeline (ROADMAP-147): the legacy
+/// provider API returns plain strings, so the raw error is classified at the
+/// provider boundary into timeout / text-specific / provider-down before it
+/// reaches the queue logic.
+async fn synthesize_classified(
+    provider: &TtsProvider,
+    text: &str,
+) -> Result<Vec<u8>, SpeechPreparationFailure> {
+    let result = match provider {
+        // ElevenLabs carries the classification at the provider boundary
+        // (ROADMAP-147 review): text-specific rejections must not lose their
+        // marker behind the safe display string.
+        TtsProvider::ElevenLabs(tts) => tts.synthesize_typed(text).await.map_err(|failure| {
+            error!(error = %failure.message(), "synthesize() error");
+            SpeechPreparationFailure::Synthesis(failure)
+        }),
+        provider => provider.synthesize(text).await.map_err(|raw| {
+            let failure =
+                crate::tts_fallback::classify_synthesis_error(provider.provider_kind_str(), &raw);
+            error!(error = %raw, "synthesize() error");
+            SpeechPreparationFailure::Synthesis(failure)
+        }),
+    };
+    result.inspect(|audio_data| {
+        debug!(bytes = audio_data.len(), "Audio synthesized");
+    })
 }
 
 /// Map a TTS provider to its stress-marker adapter.
@@ -504,12 +533,89 @@ fn ensure_not_cancelled(cancel: &CancellationToken) -> Result<(), String> {
     }
 }
 
+/// The shared, provider-independent text stage of one phrase: route/prefix
+/// resolution, replacements, number conversion, AI correction and stress
+/// annotation run EXACTLY ONCE per phrase (ROADMAP-147 review), and every
+/// provider attempt renders its own provider-specific representation from
+/// this single result.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedTextStage {
+    pub delivery_text: String,
+    pub stress: StructuredStress,
+}
+
+impl PreparedTextStage {
+    /// Marker-free representation for external delivery of the phrase.
+    fn insert_text(&self) -> String {
+        self.stress.original.clone()
+    }
+}
+
+/// Outcome of the primary attempt (ROADMAP-147).
+#[derive(Debug)]
+pub(crate) enum PrimaryAttempt {
+    /// The primary produced audio (cache hit or a successful synthesis).
+    Ready(PreparedSpeech),
+    /// Countdown bypass with a primary cache miss: the shared text stage is
+    /// handed to the caller for the fallback attempt; the primary synthesis
+    /// was intentionally skipped.
+    Bypassed(PreparedTextStage),
+    /// The primary synthesis lost (typed provider failure); the text stage
+    /// is carried so the fallback attempt reuses it without re-running the
+    /// AI/stress stages or fetching a different AI revision.
+    SynthesisFailed(PreparedTextStage, crate::tts_fallback::SynthesisFailure),
+    /// A local stage failed (or the job was cancelled) — no fallback.
+    Aborted(SpeechPreparationFailure),
+}
+
+/// Legacy String-error wrapper around the typed pipeline, kept for the
+/// preparation tests (the worker uses [`prepare_speech_with_mode`]).
+#[cfg(test)]
 pub async fn prepare_speech(
     snapshot: &Snapshot,
     original_text: &str,
     cancel: &CancellationToken,
 ) -> Result<PreparedSpeech, String> {
-    ensure_not_cancelled(cancel)?;
+    match prepare_speech_with_mode(
+        snapshot,
+        original_text,
+        cancel,
+        crate::tts_fallback::SynthesisAttempt::default(),
+        None,
+        None,
+    )
+    .await
+    {
+        PrimaryAttempt::Ready(prepared) => Ok(prepared),
+        PrimaryAttempt::Bypassed(_) => Err(
+            "Internal error: bypass cache-only attempt requested outside the fallback mode"
+                .to_string(),
+        ),
+        PrimaryAttempt::SynthesisFailed(_, failure) => Err(failure.message().to_string()),
+        PrimaryAttempt::Aborted(failure) => Err(failure.message()),
+    }
+}
+
+/// Worker-side typed entry: the primary attempt with the mode knobs derived
+/// from the job's attempt plan (timeout / cache-only bypass).
+///
+/// Stage error separation (ROADMAP-147): only the provider synthesis stage
+/// produces a typed [`crate::tts_fallback::SynthesisFailure`]; text
+/// resolution, stress and the local effects/DSP pipeline map to
+/// [`SpeechPreparationFailure::PrePost`] — switching providers cannot fix a
+/// local failure. Unusable provider audio (empty/undecodable payload) is
+/// validated before the effects pipeline and attributed to the provider.
+pub(crate) async fn prepare_speech_with_mode(
+    snapshot: &Snapshot,
+    original_text: &str,
+    cancel: &CancellationToken,
+    attempt: crate::tts_fallback::SynthesisAttempt,
+    probe_signal: Option<(&crate::tts_fallback::TtsFallbackService, u64)>,
+    on_probe_start: Option<&(dyn Fn() + Send + Sync)>,
+) -> PrimaryAttempt {
+    if ensure_not_cancelled(cancel).is_err() {
+        return PrimaryAttempt::Aborted(SpeechPreparationFailure::Cancelled);
+    }
 
     // Task 005: one diagnostic span per Piper submission. Every piper_diag
     // stage event below attaches to it explicitly, and the engine joins it
@@ -521,6 +627,7 @@ pub async fn prepare_speech(
     // instruments the preparation future; when such a span is already current
     // it is reused as the explicit parent instead of creating a nested one.
     // Direct callers (unit tests) get a local fallback span without job_id.
+    let provider_kind = snapshot.tts_provider.provider_kind_str();
     let current_span = tracing::Span::current();
     let reuses_worker_span = current_span
         .metadata()
@@ -531,7 +638,7 @@ pub async fn prepare_speech(
         Some(settings) => Some(tracing::debug_span!(
             target: crate::tts::piper::runtime::PIPER_DIAG_TARGET,
             "piper_request",
-            provider = %snapshot.provider,
+            provider = %provider_kind,
             voice = %snapshot.voice,
             sentence_split = settings.sentence_split,
             pause_ms = settings.pause_ms,
@@ -539,7 +646,11 @@ pub async fn prepare_speech(
         None => None,
     };
 
-    let (delivery_text, text) = resolve_tts_text(snapshot, original_text)?;
+    // ── Text stage: runs exactly once per phrase ──
+    let (delivery_text, text) = match resolve_tts_text(snapshot, original_text) {
+        Ok(resolved) => resolved,
+        Err(e) => return PrimaryAttempt::Aborted(SpeechPreparationFailure::PrePost(e)),
+    };
     // original_* show what the user actually submitted, so punctuation lost
     // by replacements/number conversion is visible against delivery/tts.
     piper_diag_event!(
@@ -582,13 +693,142 @@ pub async fn prepare_speech(
         after_chars = text.chars().count(),
         after_terminals = count_terminal_punctuation(&text)
     );
-    ensure_not_cancelled(cancel)?;
+    if let Err(cancelled) = ensure_not_cancelled(cancel) {
+        let _ = cancelled;
+        return PrimaryAttempt::Aborted(SpeechPreparationFailure::Cancelled);
+    }
 
-    let stress = native_stress_blocking(snapshot.accentor_runtime.clone(), text.clone()).await?;
-    ensure_not_cancelled(cancel)?;
-    let (provider_text, insert_text) = provider_and_insert_text(&snapshot.tts_provider, &stress);
-    piper_diag_event!(
+    let stress = match native_stress_blocking(snapshot.accentor_runtime.clone(), text.clone()).await
+    {
+        Ok(stress) => stress,
+        Err(e) => return PrimaryAttempt::Aborted(SpeechPreparationFailure::PrePost(e)),
+    };
+    if ensure_not_cancelled(cancel).is_err() {
+        return PrimaryAttempt::Aborted(SpeechPreparationFailure::Cancelled);
+    }
+    let stage = PreparedTextStage {
+        delivery_text,
+        stress,
+    };
+
+    // ── Primary synthesis stage ──
+    match synth_stage_with_provider(
+        snapshot,
+        &snapshot.tts_provider,
+        &snapshot.voice,
+        stage,
+        attempt,
         diag_span.as_ref(),
+        probe_signal,
+        on_probe_start,
+        cancel,
+    )
+    .await
+    {
+        Ok(prepared) => PrimaryAttempt::Ready(prepared),
+        Err(StageFailure::Bypassed(stage)) => PrimaryAttempt::Bypassed(*stage),
+        Err(StageFailure::Failed(stage, failure)) => match failure {
+            // A typed provider failure carries the stage to the fallback
+            // attempt; local/cancel failures abort the phrase.
+            SpeechPreparationFailure::Synthesis(f) => PrimaryAttempt::SynthesisFailed(*stage, f),
+            other => PrimaryAttempt::Aborted(other),
+        },
+    }
+}
+
+/// ROADMAP-147: finish one phrase with the FALLBACK provider from the job's
+/// snapshot plan, reusing the shared text stage of the primary attempt (no
+/// second AI call, no second stress run). Ordinary provider network limits —
+/// the mode timeout governs only primary attempts. `provider_name`/
+/// `voice_name` and the cache key record the actual fallback provider and
+/// voice, so history and cache keep the real provenance even when
+/// `cache_save` fails.
+pub(crate) async fn finish_fallback_from_stage(
+    snapshot: &Snapshot,
+    plan: &crate::tts_fallback::FallbackPlan,
+    stage: PreparedTextStage,
+    cancel: &CancellationToken,
+) -> Result<PreparedSpeech, SpeechPreparationFailure> {
+    ensure_not_cancelled(cancel).map_err(|_| SpeechPreparationFailure::Cancelled)?;
+
+    // The fallback provider can be Piper only when the primary is not (kinds
+    // must differ), so there is no worker span to reuse: create a local one.
+    let fb_kind = plan.fallback_provider.provider_kind_str();
+    let diag_span = plan
+        .fallback_provider
+        .piper_synthesis_settings()
+        .map(|settings| {
+            tracing::debug_span!(
+                target: crate::tts::piper::runtime::PIPER_DIAG_TARGET,
+                "piper_request",
+                provider = %fb_kind,
+                voice = %plan.fallback_voice,
+                sentence_split = settings.sentence_split,
+                pause_ms = settings.pause_ms,
+            )
+        });
+
+    match synth_stage_with_provider(
+        snapshot,
+        &plan.fallback_provider,
+        &plan.fallback_voice,
+        stage,
+        crate::tts_fallback::SynthesisAttempt::default(),
+        diag_span.as_ref(),
+        None,
+        None,
+        cancel,
+    )
+    .await
+    {
+        Ok(prepared) => Ok(prepared),
+        Err(StageFailure::Bypassed(_stage)) => Err(SpeechPreparationFailure::PrePost(
+            "Internal error: bypass cache-only attempt requested for the fallback provider"
+                .to_string(),
+        )),
+        Err(StageFailure::Failed(_stage, failure)) => Err(failure),
+    }
+}
+
+/// Outcome of one provider synthesis stage (render → cache → synth →
+/// effects → save). The failure/bypass variants hand the text stage back so
+/// the fallback attempt can reuse it without re-running AI/stress. The stage
+/// is boxed to keep this error type under the `clippy::result_large_err`
+/// size limit.
+enum StageFailure {
+    /// Cache-only bypass: the caller must switch to the fallback provider.
+    Bypassed(Box<PreparedTextStage>),
+    Failed(Box<PreparedTextStage>, SpeechPreparationFailure),
+}
+
+/// The shared provider synthesis stage, parameterized by the provider/voice
+/// pair: provider-specific stress render, cache key + lookup (the primary
+/// cache stays available during the bypass), synthesis under the attempt
+/// timeout, provider payload validation, effects and cache save.
+#[allow(clippy::too_many_arguments)]
+async fn synth_stage_with_provider(
+    snapshot: &Snapshot,
+    provider: &TtsProvider,
+    voice: &str,
+    stage: PreparedTextStage,
+    attempt: crate::tts_fallback::SynthesisAttempt,
+    diag_span: Option<&tracing::Span>,
+    probe_signal: Option<(&crate::tts_fallback::TtsFallbackService, u64)>,
+    on_probe_start: Option<&(dyn Fn() + Send + Sync)>,
+    cancel: &CancellationToken,
+) -> Result<PreparedSpeech, StageFailure> {
+    if ensure_not_cancelled(cancel).is_err() {
+        return Err(StageFailure::Failed(
+            Box::new(stage),
+            SpeechPreparationFailure::Cancelled,
+        ));
+    }
+
+    let provider_kind = provider.provider_kind_str();
+    let insert_text = stage.insert_text();
+    let (provider_text, _insert_from_render) = provider_and_insert_text(provider, &stage.stress);
+    piper_diag_event!(
+        diag_span,
         tracing::Level::DEBUG,
         "provider_text",
         provider_chars = provider_text.chars().count(),
@@ -603,34 +843,34 @@ pub async fn prepare_speech(
     // engine holds frozen settings (frozen at submit time by the snapshot
     // builder), hence the key used here and the settings applied by the
     // inference below can never diverge.
-    let cache_key = match snapshot.tts_provider.piper_synthesis_settings() {
+    let cache_key = match provider.piper_synthesis_settings() {
         Some(settings) => {
             let key = crate::history::build_piper_cache_key(
                 &provider_text,
-                &snapshot.provider,
-                &snapshot.voice,
+                provider_kind,
+                voice,
                 effects_fp,
                 settings.sentence_split,
                 settings.pause_ms,
             );
-            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_key",
+            piper_diag_event!(diag_span, tracing::Level::DEBUG, "cache_key",
                 cache_key = %key,
                 effects_fingerprint = format!("{effects_fp:x}"));
             key
         }
-        None => crate::history::build_cache_key(
-            &provider_text,
-            &snapshot.provider,
-            &snapshot.voice,
-            effects_fp,
-        ),
+        None => crate::history::build_cache_key(&provider_text, provider_kind, voice, effects_fp),
     };
 
     match read_cache_blocking(cache_key.clone()).await {
         Ok(pcm) => {
-            ensure_not_cancelled(cancel)?;
+            if ensure_not_cancelled(cancel).is_err() {
+                return Err(StageFailure::Failed(
+                    Box::new(stage),
+                    SpeechPreparationFailure::Cancelled,
+                ));
+            }
             // On a hit the event itself shows that no inference ran.
-            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_lookup",
+            piper_diag_event!(diag_span, tracing::Level::DEBUG, "cache_lookup",
                 outcome = "hit",
                 cache_key = %cache_key,
                 sample_rate = pcm.sample_rate,
@@ -640,10 +880,10 @@ pub async fn prepare_speech(
             return Ok(PreparedSpeech {
                 provider_text,
                 insert_text,
-                delivery_text,
+                delivery_text: stage.delivery_text,
                 audio: pcm,
-                provider_name: snapshot.provider.clone(),
-                voice_name: snapshot.voice.clone(),
+                provider_name: provider_kind.to_string(),
+                voice_name: voice.to_string(),
                 cache_key,
                 cache_hit: true,
                 cache_saved: false,
@@ -651,44 +891,180 @@ pub async fn prepare_speech(
         }
         Err(e) => {
             if !e.contains("CacheMiss") {
-                piper_diag_event!(diag_span.as_ref(), tracing::Level::WARN, "cache_lookup",
+                piper_diag_event!(diag_span, tracing::Level::WARN, "cache_lookup",
                     outcome = "error",
                     cache_key = %cache_key,
                     error = %e);
-                return Err(format!("Cache read error (corrupted/unreadable): {}", e));
+                return Err(StageFailure::Failed(
+                    Box::new(stage),
+                    SpeechPreparationFailure::PrePost(format!(
+                        "Cache read error (corrupted/unreadable): {}",
+                        e
+                    )),
+                ));
             }
-            piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_lookup",
+            piper_diag_event!(diag_span, tracing::Level::DEBUG, "cache_lookup",
                 outcome = "miss",
                 cache_key = %cache_key);
         }
     }
-    ensure_not_cancelled(cancel)?;
+    if ensure_not_cancelled(cancel).is_err() {
+        return Err(StageFailure::Failed(
+            Box::new(stage),
+            SpeechPreparationFailure::Cancelled,
+        ));
+    }
+
+    if attempt.skip_synthesis {
+        // Fallback bypass with countdown units left and no manual probe: the
+        // primary cache is available (checked above) but the primary
+        // synthesis is not attempted — the caller switches this phrase to the
+        // snapshot's fallback provider.
+        return Err(StageFailure::Bypassed(Box::new(stage)));
+    }
+
+    // ROADMAP-147 review: the probe phase («основной проверяется») arms only
+    // at the real synthesis boundary — the primary cache already missed — so
+    // a cache hit never reports an in-flight probe and never consumes the
+    // manual probe request (only a synthesis outcome does, in the worker).
+    // The pipeline itself cannot emit events: `on_probe_start` lets the
+    // worker publish the state DTO exactly here, when the probe actually
+    // starts, so the UI shows the phase immediately (task 004 native pass).
+    // The generation comes from the probing job's frozen plan: a pair change
+    // before this boundary must not arm the new pair's in-flight flag, and a
+    // stale attempt must not publish the probe start either — the publisher
+    // fires only when `begin_probe` accepted the generation.
+    if let Some((service, generation)) = probe_signal {
+        if service.begin_probe(generation) {
+            if let Some(notify) = on_probe_start {
+                notify();
+            }
+        }
+    }
+
+    // The mode limit replaces the provider's own network timeout for this
+    // attempt: the copy raises its internal limit so the mode timeout is the
+    // binding constraint (an explicit provider timeout still fails the
+    // attempt immediately). The fallback provider runs with ordinary limits.
+    let attempt_provider = match attempt.timeout {
+        Some(limit) => provider.with_raised_synthesis_timeout(limit.as_secs()),
+        None => provider.clone(),
+    };
 
     // Task 005: hold the request span current while the engine runs, so the
-    // blocking pipeline joins this submission's trace.
-    let synth_future = synthesize_with_provider(&snapshot.tts_provider, &provider_text);
-    let audio_data = if let Some(span) = diag_span.as_ref() {
-        synth_future.instrument(span.clone()).await?
-    } else {
-        synth_future.await?
+    // blocking pipeline joins this submission's trace. The wrapper unifies
+    // the spanned and plain futures into one awaited result type.
+    let synth_future = synthesize_classified(&attempt_provider, &provider_text);
+    let synth_with_span = async {
+        if let Some(span) = diag_span {
+            synth_future.instrument(span.clone()).await
+        } else {
+            synth_future.await
+        }
+    };
+    let audio_data = match attempt.timeout {
+        Some(limit) => {
+            // The loser future is dropped at the first completed branch, so a
+            // timed-out attempt result can never complete later (no late
+            // winner playback), and cancellation drops it immediately.
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(StageFailure::Failed(
+                        Box::new(stage),
+                        SpeechPreparationFailure::Cancelled,
+                    ));
+                }
+                result = tokio::time::timeout(limit, synth_with_span) => match result {
+                    Ok(inner) => inner,
+                    Err(_) => {
+                        let message = format!(
+                            "Primary synthesis attempt exceeded the fallback limit ({}s)",
+                            limit.as_secs()
+                        );
+                        warn!(timeout_secs = limit.as_secs(), "Fallback mode timeout reached");
+                        return Err(StageFailure::Failed(
+                            Box::new(stage),
+                            SpeechPreparationFailure::Synthesis(
+                                crate::tts_fallback::SynthesisFailure::Timeout { message },
+                            ),
+                        ));
+                    }
+                },
+            }
+        }
+        None => synth_with_span.await,
+    };
+    let audio_data = match audio_data {
+        Ok(data) => data,
+        Err(failure) => return Err(StageFailure::Failed(Box::new(stage), failure)),
     };
     piper_diag_event!(
-        diag_span.as_ref(),
+        diag_span,
         tracing::Level::DEBUG,
         "synthesize_done",
         wav_bytes = audio_data.len()
     );
-    ensure_not_cancelled(cancel)?;
+    if ensure_not_cancelled(cancel).is_err() {
+        return Err(StageFailure::Failed(
+            Box::new(stage),
+            SpeechPreparationFailure::Cancelled,
+        ));
+    }
 
-    let audio = apply_effects_blocking(
+    // Provider payload validation (ROADMAP-147 review): empty or undecodable
+    // audio means the provider did not return usable audio, so the fallback
+    // is appropriate — attribute the failure to the provider, not to the
+    // local effects stage. When effects are disabled the pipeline's decode
+    // error is already the first failure; when they are enabled the effects
+    // stage would otherwise misreport a bad payload as a local error, so the
+    // payload is probed first (the pipeline decodes again internally).
+    if audio_data.is_empty() {
+        return Err(StageFailure::Failed(
+            Box::new(stage),
+            SpeechPreparationFailure::Synthesis(
+                crate::tts_fallback::SynthesisFailure::ProviderDown {
+                    message: "Provider returned no audio".to_string(),
+                },
+            ),
+        ));
+    }
+    if snapshot.audio_effects.enabled {
+        if let Err(e) = decode_audio(&audio_data) {
+            return Err(StageFailure::Failed(
+                Box::new(stage),
+                SpeechPreparationFailure::Synthesis(
+                    crate::tts_fallback::SynthesisFailure::ProviderDown {
+                        message: format!("Provider returned unusable audio: {e}"),
+                    },
+                ),
+            ));
+        }
+    }
+
+    let audio = match apply_effects_blocking(
         audio_data,
         snapshot.audio_effects.clone(),
         snapshot.dsp.clone(),
     )
-    .await?;
-    ensure_not_cancelled(cancel)?;
+    .await
+    {
+        Ok(audio) => audio,
+        Err(e) => {
+            return Err(StageFailure::Failed(
+                Box::new(stage),
+                SpeechPreparationFailure::PrePost(e),
+            ))
+        }
+    };
+    if ensure_not_cancelled(cancel).is_err() {
+        return Err(StageFailure::Failed(
+            Box::new(stage),
+            SpeechPreparationFailure::Cancelled,
+        ));
+    }
     piper_diag_event!(
-        diag_span.as_ref(),
+        diag_span,
         tracing::Level::DEBUG,
         "effects_done",
         sample_rate = audio.sample_rate,
@@ -697,7 +1073,7 @@ pub async fn prepare_speech(
     );
 
     let cache_saved = save_cache_blocking(cache_key.clone(), audio.clone()).await;
-    piper_diag_event!(diag_span.as_ref(), tracing::Level::DEBUG, "cache_save",
+    piper_diag_event!(diag_span, tracing::Level::DEBUG, "cache_save",
         cache_saved,
         cache_key = %cache_key,
         sample_rate = audio.sample_rate,
@@ -707,10 +1083,10 @@ pub async fn prepare_speech(
     Ok(PreparedSpeech {
         provider_text,
         insert_text,
-        delivery_text,
+        delivery_text: stage.delivery_text,
         audio,
-        provider_name: snapshot.provider.clone(),
-        voice_name: snapshot.voice.clone(),
+        provider_name: provider_kind.to_string(),
+        voice_name: voice.to_string(),
         cache_key,
         cache_hit: false,
         cache_saved,
@@ -1028,6 +1404,7 @@ mod tests {
             tts_provider: crate::tts::TtsProvider::Local(
                 crate::tts::local_http_server::LocalHttpServerTts::new(),
             ),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,
@@ -1345,7 +1722,7 @@ mod tests {
         let mut snapshot = make_snapshot(false, false, false);
         snapshot.tts_provider = crate::tts::TtsProvider::Piper(std::sync::Arc::new(engine));
         let sample_rate = config.audio.sample_rate;
-        assert_eq!(sample_rate, 22050, "WeissStille fixture must be 22050 Hz");
+        assert_eq!(sample_rate, 22050, "Piper probe fixture must be 22050 Hz");
 
         let text = "гномы любят хлеб и елки. как же палки копалки";
         let cancel = CancellationToken::new();
@@ -2112,6 +2489,7 @@ mod tests {
             audio: AudioSettings::default(),
             ai: AiSettings::default(),
             tts_provider: crate::tts::TtsProvider::OpenAi(alloy_tts),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,
@@ -2132,6 +2510,7 @@ mod tests {
             audio: AudioSettings::default(),
             ai: AiSettings::default(),
             tts_provider: crate::tts::TtsProvider::OpenAi(echo_tts),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,
@@ -2688,5 +3067,281 @@ mod tests {
         assert!(preview_ruaccent_runtime_slot(&state).is_none());
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ── ROADMAP-147 review: mode timeout on both sides of the ordinary
+    //    provider limit, late-result suppression, probe boundary ──
+
+    /// One-shot HTTP server with independent header/body delays. Delayed
+    /// headers cut a provider total-timeout during `send()`; delayed body
+    /// (headers already sent) is cut by the fallback-mode tokio limit while
+    /// the provider's ordinary 30s limit would still be waiting.
+    fn spawn_delayed_http_server(
+        headers_delay: std::time::Duration,
+        body_delay: std::time::Duration,
+        body: Vec<u8>,
+    ) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            if !headers_delay.is_zero() {
+                std::thread::sleep(headers_delay);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.flush();
+            if !body_delay.is_zero() {
+                std::thread::sleep(body_delay);
+            }
+            let chunk = format!("{:x}\r\n", body.len());
+            let _ = stream.write_all(chunk.as_bytes());
+            let _ = stream.write_all(&body);
+            let _ = stream.write_all(b"\r\n0\r\n\r\n");
+            let _ = stream.flush();
+        });
+        format!("http://{addr}")
+    }
+
+    fn spawn_delayed_body_server(body_delay: std::time::Duration, body: Vec<u8>) -> String {
+        spawn_delayed_http_server(std::time::Duration::ZERO, body_delay, body)
+    }
+
+    fn local_http_snapshot(server: &str, timeout_secs: Option<u64>) -> Snapshot {
+        let mut local = crate::tts::local_http_server::LocalHttpServerTts::new();
+        local.set_url(server.to_string());
+        let local = match timeout_secs {
+            Some(secs) => local.with_synthesis_timeout_secs(secs),
+            None => local,
+        };
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.tts_provider = crate::tts::TtsProvider::Local(local);
+        snapshot
+    }
+
+    /// Mode limit BELOW the ordinary provider limit (30s): a body that only
+    /// arrives after 5s is cut by the 1s mode limit, and the late body can
+    /// never produce a late winner playback (the attempt future is dropped).
+    #[tokio::test(flavor = "current_thread")]
+    async fn fallback_mode_timeout_cuts_a_slow_http_body() {
+        let server =
+            spawn_delayed_body_server(std::time::Duration::from_secs(5), b"not-audio".to_vec());
+        let snapshot = local_http_snapshot(&server, None);
+
+        let started = std::time::Instant::now();
+        let result = prepare_speech_with_mode(
+            &snapshot,
+            "fallback mode timeout probe 0x7F3A уникальный",
+            &CancellationToken::new(),
+            crate::tts_fallback::SynthesisAttempt {
+                timeout: Some(std::time::Duration::from_secs(1)),
+                skip_synthesis: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        match result {
+            PrimaryAttempt::SynthesisFailed(
+                _stage,
+                crate::tts_fallback::SynthesisFailure::Timeout { message },
+            ) => {
+                assert!(message.contains("fallback limit (1s)"), "{message}");
+            }
+            other => panic!("expected a mode timeout, got {other:?}"),
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(4),
+            "the mode limit must cut the attempt long before the 5s body / 30s provider limit"
+        );
+    }
+
+    /// Mode limit ABOVE the provider's own limit (1s): the attempt copy
+    /// raises the internal limit, so the provider timeout must not cut the
+    /// attempt — the mode timeout supersedes the internal one from above.
+    #[tokio::test(flavor = "current_thread")]
+    async fn mode_limit_supersedes_a_shorter_provider_limit() {
+        // ROADMAP-147 review: the mode timeout sits ON TOP of the provider's
+        // internal one in BOTH directions. With the provider's exact 1s
+        // total-timeout (test-only setter; the production attempt copy only
+        // raises) the attempt copy must RAISE it to the 10s mode limit, so
+        // the provider timeout must NOT cut the attempt at 1s: the 5s-delayed
+        // headers/body arrive, and the attempt only ends when the response
+        // ends (decoded locally as unusable payload) — the mode limit itself
+        // never fires because the attempt finished first.
+        let server = spawn_delayed_http_server(
+            std::time::Duration::from_secs(5),
+            std::time::Duration::ZERO,
+            b"not-audio".to_vec(),
+        );
+        let mut local = crate::tts::local_http_server::LocalHttpServerTts::new();
+        local.set_url(server);
+        let local = local.with_exact_timeout_secs(1);
+        let mut snapshot = make_snapshot(false, false, false);
+        snapshot.tts_provider = crate::tts::TtsProvider::Local(local);
+
+        let started = std::time::Instant::now();
+        let result = prepare_speech_with_mode(
+            &snapshot,
+            "provider timeout probe 0x7F3B уникальный",
+            &CancellationToken::new(),
+            crate::tts_fallback::SynthesisAttempt {
+                timeout: Some(std::time::Duration::from_secs(10)),
+                skip_synthesis: false,
+            },
+            None,
+            None,
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        match result {
+            // The 5s response arrived (not cut at 1s) and its non-base64 body
+            // failed inside the provider — a provider-side failure, exactly
+            // what an explicit failure should look like for the fallback.
+            PrimaryAttempt::SynthesisFailed(
+                _stage,
+                crate::tts_fallback::SynthesisFailure::ProviderDown { message },
+            ) => {
+                assert!(
+                    message.contains("decode"),
+                    "the unusable payload must surface as a provider failure: {message}"
+                );
+            }
+            other => panic!(
+                "neither the 1s provider limit nor the 10s mode limit must cut a 5s response; got {other:?}"
+            ),
+        }
+        assert!(
+            elapsed >= std::time::Duration::from_secs(5),
+            "the raised copy must not let the 1s provider limit cut the attempt (elapsed {elapsed:?})"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the attempt must end with the 5s response, not the 10s mode limit (elapsed {elapsed:?})"
+        );
+    }
+
+    /// The probe phase arms at the real synthesis boundary: a synthesis that
+    /// reached the provider arms it, and the worker disarm resets it.
+    /// Isolated cache dir: a successful preparation must not write into the
+    /// real user cache.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "run alone: redirects the process-wide audio cache to an isolated temp dir"]
+    async fn probe_signal_arms_at_the_synthesis_boundary_isolated() {
+        let cache_dir = std::env::temp_dir().join(format!(
+            "ttsbard-probe-boundary-cache-{}",
+            std::process::id()
+        ));
+        crate::history::init_audio_cache_dir(Some(cache_dir.to_string_lossy().as_ref()));
+
+        let pcm = AudioPcm::new(vec![0.0f32; 480], 22050, 1).expect("probe PCM is valid");
+        let wav = crate::audio::effects::encode_wav(&pcm.samples, pcm.sample_rate, pcm.channels)
+            .expect("encode probe WAV");
+        use base64::Engine as _;
+        let body = base64::engine::general_purpose::STANDARD.encode(&wav);
+        let server = spawn_delayed_body_server(std::time::Duration::ZERO, body.into_bytes());
+        let snapshot = local_http_snapshot(&server, None);
+
+        let service = crate::tts_fallback::TtsFallbackService::new();
+        let generation = service.config_generation();
+        // Task 004: the worker's publish callback must fire exactly at the
+        // synthesis boundary (cache miss → real probe start).
+        let publish_flag = std::sync::atomic::AtomicBool::new(false);
+        let prepared = match prepare_speech_with_mode(
+            &snapshot,
+            "probe boundary 0x7F3C уникальный",
+            &CancellationToken::new(),
+            crate::tts_fallback::SynthesisAttempt::default(),
+            Some((&service, generation)),
+            Some(&|| {
+                publish_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }),
+        )
+        .await
+        {
+            PrimaryAttempt::Ready(prepared) => prepared,
+            other => panic!("expected a prepared phrase, got {other:?}"),
+        };
+        assert!(!prepared.cache_hit, "the unique text must miss the cache");
+        assert!(
+            service.probe_in_flight(),
+            "the synthesis-boundary signal must arm during synthesis"
+        );
+        assert!(
+            publish_flag.load(std::sync::atomic::Ordering::SeqCst),
+            "the publish callback must fire with the probe start"
+        );
+        // Worker disarm once the outcome is known.
+        service.end_probe(generation);
+        assert!(!service.probe_in_flight());
+
+        crate::history::init_audio_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    /// A primary cache hit never arms the probe phase: cache use neither
+    /// consumes the manual probe request nor confirms recovery.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "run alone: redirects the process-wide audio cache to an isolated temp dir"]
+    async fn probe_signal_stays_pending_on_cache_hit_isolated() {
+        let cache_dir =
+            std::env::temp_dir().join(format!("ttsbard-probe-hit-cache-{}", std::process::id()));
+        crate::history::init_audio_cache_dir(Some(cache_dir.to_string_lossy().as_ref()));
+
+        let service = crate::tts_fallback::TtsFallbackService::new();
+        let generation = service.config_generation();
+        // A manual probe request is pending; a cache hit must keep it that
+        // way (only a synthesis outcome consumes it, in the worker).
+        service.request_probe();
+        // The dummy server must never be reached: the text is seeded below.
+        let snapshot = local_http_snapshot("http://127.0.0.1:1", None);
+
+        let text = "probe cache hit 0x7F3D уникальный текст";
+        let stress = StructuredStress::new(text.to_string(), vec![]).expect("plain stress");
+        let (provider_text, _) = provider_and_insert_text(&snapshot.tts_provider, &stress);
+        let effects_fp =
+            crate::history::compute_effects_fingerprint(&snapshot.audio_effects, &snapshot.dsp);
+        let cache_key =
+            crate::history::build_cache_key(&provider_text, "local", &snapshot.voice, effects_fp);
+        let seeded = AudioPcm::new(vec![0.25, -0.5, 0.75], 22050, 1).expect("seed PCM is valid");
+        crate::history::save_audio_cache(&cache_key, &seeded).expect("seed write must succeed");
+
+        let prepared = match prepare_speech_with_mode(
+            &snapshot,
+            text,
+            &CancellationToken::new(),
+            crate::tts_fallback::SynthesisAttempt {
+                timeout: Some(std::time::Duration::from_secs(5)),
+                skip_synthesis: false,
+            },
+            Some((&service, generation)),
+            None,
+        )
+        .await
+        {
+            PrimaryAttempt::Ready(prepared) => prepared,
+            other => panic!("expected a cache hit, got {other:?}"),
+        };
+        assert!(prepared.cache_hit, "the seeded entry must hit");
+        assert!(
+            !service.probe_in_flight(),
+            "a cache hit must never report an in-flight probe"
+        );
+        assert!(
+            service.probe_requested(),
+            "the manual probe request must stay pending on a cache hit"
+        );
+
+        crate::history::init_audio_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

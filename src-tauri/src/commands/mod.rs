@@ -32,6 +32,7 @@ pub mod spellcheck;
 pub mod storage;
 pub mod tabs;
 pub mod telegram;
+pub mod tts_fallback;
 pub mod tts_pipeline;
 pub mod twitch;
 pub mod updates;
@@ -716,6 +717,11 @@ pub async fn select_tts_provider_by_id(
         })
         .await
         .map_err(|e| CommandError::new(error_code::SELECTION_FAILED, e, false))?;
+    // ROADMAP-147: a manual primary switch bumps the fallback configuration
+    // generation and resets the countdown; the DTO is republished even when
+    // no bypass was running, so a ready→same_kind transition is visible
+    // immediately. (The legacy set_tts_provider command delegates here.)
+    crate::commands::tts_fallback::notify_primary_switch(&app_handle);
     emit_settings_changed(&app_handle);
     Ok(())
 }
@@ -780,6 +786,9 @@ pub async fn refresh_pocket_models(
 ) -> Result<Vec<PocketModelDto>, String> {
     state.register_pocket_providers();
     emit_settings_changed(&app_handle);
+    // ROADMAP-147: catalog readiness feeds the fallback phases; republish
+    // the DTO when the configuration actually changed.
+    crate::commands::tts_fallback::notify_fallback_configuration(&app_handle);
     Ok(pocket_models_snapshot(state.inner()))
 }
 
@@ -793,6 +802,9 @@ pub async fn refresh_piper_models(
 ) -> Result<Vec<TtsProviderInfoDto>, String> {
     state.register_piper_providers();
     emit_settings_changed(&app_handle);
+    // ROADMAP-147: catalog readiness feeds the fallback phases; republish
+    // the DTO when the configuration actually changed.
+    crate::commands::tts_fallback::notify_fallback_configuration(&app_handle);
     Ok(piper_provider_infos(state.inner()))
 }
 
@@ -831,6 +843,8 @@ pub async fn set_piper_model_synthesis_settings(
         sentence_split, pause_ms, applied, "Piper model synthesis settings updated"
     );
     emit_settings_changed(&app_handle);
+    // ROADMAP-147: Piper synthesis settings are frozen into fallback plans.
+    crate::commands::tts_fallback::notify_fallback_configuration(&app_handle);
     Ok(())
 }
 
@@ -921,6 +935,8 @@ pub async fn set_pocket_voice(
         Ok(updated.dto())
     })?;
     emit_settings_changed(&app_handle);
+    // ROADMAP-147: the Pocket voice identity feeds the fallback plan voice.
+    crate::commands::tts_fallback::notify_fallback_configuration(&app_handle);
     Ok(dto)
 }
 
@@ -1004,6 +1020,8 @@ pub async fn normalize_pocket_reference(
         Ok(updated.dto())
     })?;
     emit_settings_changed(&app_handle);
+    // ROADMAP-147: the Pocket voice identity feeds the fallback plan voice.
+    crate::commands::tts_fallback::notify_fallback_configuration(&app_handle);
     Ok(dto)
 }
 

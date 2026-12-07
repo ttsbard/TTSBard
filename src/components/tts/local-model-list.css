@@ -31,6 +31,37 @@
 }
 
 /*
+ * ROADMAP-147: the concrete model currently serving synthesis through the
+ * reserve. Marked by the filled accent tag only (no row outline); the class
+ * stays as a state hook.
+ */
+.local-model-row--fallback {
+  /* intentionally unstyled */
+}
+
+.local-model-fallback-tag {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--color-accent-strong);
+  color: #ffffff;
+  font-size: var(--ui-text-size-hint);
+  font-weight: var(--ui-text-weight-label);
+  line-height: var(--ui-line-height-control);
+  white-space: nowrap;
+}
+
+/*
+ * ROADMAP-147 stage 4: calm variant of the reserve tag for the configured
+ * reserve while it is not serving synthesis; the accent tag stays for use.
+ */
+.local-model-fallback-tag--idle {
+  border: 1px solid var(--color-border-strong);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+
+/*
  * The row whose details are open while another model stays active. A quiet
  * inset outline marks "being configured" without imitating an active fill.
  */

@@ -12,6 +12,14 @@ import './local-model-list.css';
 interface Props {
   providers: TtsProviderInfoDto[];
   activeId?: string | null;
+  /** Model configured as the universal fallback reserve (ROADMAP-147). */
+  fallbackModelId?: string | null;
+  /**
+   * Model actually serving synthesis through the reserve (from
+   * `active_provider_id`). Compared directly: an old job can keep a snapshot
+   * pair whose serving model differs from the assigned one.
+   */
+  activeFallbackModelId?: string | null;
   loading?: Record<string, boolean>;
   errors?: Record<string, string | null>;
   modelSettings?: Record<string, PiperModelSettingsDto>;
@@ -19,6 +27,8 @@ interface Props {
 
 const props = withDefaults(defineProps<Props>(), {
   activeId: null,
+  fallbackModelId: null,
+  activeFallbackModelId: null,
   loading: () => ({}),
   errors: () => ({}),
   modelSettings: () => ({}),
@@ -258,7 +268,10 @@ function retrySave(): void {
             v-for="row in rows"
             :key="row.provider.id"
             class="local-model-row"
-            :class="{ 'local-model-row--active': row.provider.id === activeId }"
+            :class="{
+              'local-model-row--active': row.provider.id === activeId,
+              'local-model-row--fallback': row.provider.id === activeFallbackModelId,
+            }"
           >
             <input
               class="local-model-radio"
@@ -270,6 +283,11 @@ function retrySave(): void {
               @change="emit('select', row.provider.id)"
             />
             <span class="local-model-name ui-choice-label">{{ row.provider.display_name }}</span>
+            <span
+              v-if="row.provider.id === activeFallbackModelId || row.provider.id === fallbackModelId"
+              class="local-model-fallback-tag"
+              :class="{ 'local-model-fallback-tag--idle': row.provider.id !== activeFallbackModelId }"
+            >{{ t('tts.fallback.badge') }}</span>
             <Loader2
               v-if="row.status.kind === 'loading'"
               :size="14"

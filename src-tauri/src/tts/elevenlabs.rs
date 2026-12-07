@@ -4,6 +4,7 @@ use crate::events::EventSender;
 use crate::secret_log;
 use crate::tts::engine::TtsEngine;
 use crate::tts::proxy_utils;
+use crate::tts_fallback::SynthesisFailure;
 use async_trait::async_trait;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -780,7 +781,14 @@ fn str_field(map: &serde_json::Map<String, serde_json::Value>, key: &str) -> Str
 /// classification tokens and a validated request id; the raw body, `message`,
 /// `param`, key and proxy details are never logged.
 pub fn map_elevenlabs_error(status: u16, body: &[u8]) -> String {
-    let detail = ElevenLabsErrorDetail::parse(body);
+    safe_error_message(status, &ElevenLabsErrorDetail::parse(body))
+}
+
+/// Shared tail of the safe-message mapping: the structured trace emission and
+/// the legacy classification, given an already parsed detail. Both the legacy
+/// string path and the typed failure path use this so the body is parsed only
+/// once per response.
+fn safe_error_message(status: u16, detail: &ElevenLabsErrorDetail) -> String {
     trace!(
         http_status = status,
         error_type = loggable_token(&detail.kind),
@@ -790,8 +798,122 @@ pub fn map_elevenlabs_error(status: u16, body: &[u8]) -> String {
         request_id = loggable_request_id(&detail.request_id),
         "ElevenLabs API error classified"
     );
-    let base = classify_elevenlabs_error(status, &detail);
+    let base = classify_elevenlabs_error(status, detail);
     append_safe_identifiers(base, &detail.code, &detail.request_id)
+}
+
+/// Typed production seam (ROADMAP-147 review): classify an ElevenLabs
+/// non-success synthesis response into a [`SynthesisFailure`] instead of a
+/// bare display string, so text-specific rejections keep their marker and
+/// never trigger the fallback bypass.
+///
+/// Goes through the same bounded parse and safe-message mapping as
+/// [`map_elevenlabs_error`] — the returned message is exactly that legacy
+/// display string and never contains the raw body, `detail.message`,
+/// `detail.param`, the API key, the request text or proxy credentials.
+pub fn map_elevenlabs_failure(status: u16, body: &[u8]) -> SynthesisFailure {
+    // One bounded parse shared by the safe message and the classifier.
+    let detail = ElevenLabsErrorDetail::parse(body);
+    let message = safe_error_message(status, &detail);
+    if elevenlabs_failure_is_text_specific(status, &detail) {
+        SynthesisFailure::TextSpecific { message }
+    } else {
+        SynthesisFailure::ProviderDown { message }
+    }
+}
+
+/// Decide whether an ElevenLabs failure concerns this specific text.
+///
+/// Account- and request-level failures take priority: auth, permissions,
+/// plan gating, credits, rate/concurrency limits and service availability
+/// are provider-level even when the body or status would also suggest a
+/// text problem (contradictory status/detail resolves towards the known
+/// auth/limit classifications). A saved parameter string such as
+/// `invalid_output_format` alone is not proof of a text problem, so generic
+/// validation/parameter errors stay provider-level. Only an explicit
+/// text classification, or an unambiguous content status (413/422) with no
+/// contradicting provider-level signal, is text-specific.
+fn elevenlabs_failure_is_text_specific(status: u16, detail: &ElevenLabsErrorDetail) -> bool {
+    // Provider-level signals first — they outrank any text marker.
+    if detail.is_missing_permissions()
+        || detail.is_paid_plan_required()
+        || status == 401
+        || status == 402
+        || status == 403
+        || status == 408
+        || status == 429
+        || (500..=599).contains(&status)
+        || detail.any_eq(&[
+            "model_not_found",
+            "model_denied",
+            "model_not_available",
+            "not_available_for_plan",
+            "model_access_denied",
+            "unsupported_model",
+            "feature_not_available",
+            "subscription_required",
+            "voice_not_found",
+            "voice_disabled",
+            "voice_not_available",
+            "voice_access_denied",
+            "invalid_voice_id",
+            "payment_required",
+            "insufficient_credits",
+            "not_enough_credits",
+            "quota_exceeded",
+            "insufficient_quota",
+            "system_busy",
+            "service_unavailable",
+            "maintenance",
+            "rate_limit_error",
+            "too_many_requests",
+            "authentication_error",
+            "authorization_error",
+            "invalid_api_key",
+            "missing_api_key",
+            "invalid_authorization_header",
+            "unauthorized",
+            "sign_in_required",
+            "invalid_token",
+            "authentication_failed",
+            "forbidden",
+            "insufficient_permissions",
+            "workspace_access_denied",
+        ])
+        || detail.any_contains(&["rate_limit", "concurrent"])
+        || (detail.kind == "authorization_error"
+            && detail.any_contains(&["model", "feature", "subscription", "plan"]))
+    {
+        return false;
+    }
+
+    // Explicit parameter problems are request-level, not text problems —
+    // even on a content status like 422.
+    if detail.any_eq(&[
+        "invalid_output_format",
+        "invalid_parameters",
+        "invalid_parameter",
+        "unsupported_output_format",
+        "missing_required_field",
+    ]) {
+        return false;
+    }
+
+    // Explicit text rejections: only the exact documented text codes count.
+    // A substring sweep over `too_long`/`length` would misread parameter
+    // markers like `output_format_length_invalid` as text problems.
+    if detail.any_eq(&[
+        "invalid_text",
+        "empty_text",
+        "text_too_long",
+        "text_length_exceeded",
+    ]) {
+        return true;
+    }
+
+    // Unambiguous content statuses with no contradicting provider-level
+    // signal: unprocessable content / payload too large.
+    matches!(status, 413 | 422)
 }
 
 /// Core classification of an ElevenLabs non-success response.
@@ -1113,6 +1235,17 @@ impl ElevenLabsTts {
         self
     }
 
+    /// Cloned attempt copy with the network timeout raised to `secs`
+    /// (ROADMAP-147): the fallback mode raises the provider limit so its own
+    /// attempt limit stays the binding constraint. The client cache is keyed
+    /// by proxy+timeout, so a raised copy transparently builds its own client.
+    pub fn with_synthesis_timeout_secs(mut self, secs: u64) -> Self {
+        if self.timeout_secs < secs {
+            self.timeout_secs = secs;
+        }
+        self
+    }
+
     pub fn set_voice_id(&mut self, voice_id: String) {
         self.voice_id = voice_id;
     }
@@ -1402,9 +1535,16 @@ impl ElevenLabsTts {
     }
 }
 
-#[async_trait]
-impl TtsEngine for ElevenLabsTts {
-    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, String> {
+impl ElevenLabsTts {
+    /// Typed synthesis entry point (ROADMAP-147 review): identical request
+    /// behaviour to [`TtsEngine::synthesize`], but the error carries a
+    /// classification ([`SynthesisFailure`]) derived at the provider
+    /// boundary, so the fallback pipeline can tell a text-specific rejection
+    /// from a provider-level failure. Local validation/config errors and
+    /// transport failures stay provider-level exactly as the legacy string
+    /// path classified them.
+    pub async fn synthesize_typed(&self, text: &str) -> Result<Vec<u8>, SynthesisFailure> {
+        let provider_down = |message: String| SynthesisFailure::ProviderDown { message };
         validate_synthesis_input(
             text,
             &self.voice_id,
@@ -1413,13 +1553,16 @@ impl TtsEngine for ElevenLabsTts {
             self.stability,
             self.similarity_boost,
             self.style,
-        )?;
+        )
+        .map_err(provider_down)?;
         if self.api_key.trim().is_empty() {
-            return Err("ElevenLabs API key is not configured.".to_string());
+            return Err(provider_down(
+                "ElevenLabs API key is not configured.".to_string(),
+            ));
         }
 
-        let client = self.cached_client()?;
-        let url = tts_url(&self.voice_id, &self.output_format)?;
+        let client = self.cached_client().map_err(provider_down)?;
+        let url = tts_url(&self.voice_id, &self.output_format).map_err(provider_down)?;
 
         let request = ElevenLabsTtsRequest {
             text: text.to_string(),
@@ -1479,14 +1622,14 @@ impl TtsEngine for ElevenLabsTts {
             .map_err(|e| {
                 log_elevenlabs_http_transport_error("synthesis", started.elapsed(), &e);
                 match proxy_utils::classify_transport_error(&e) {
-                    proxy_utils::TransportErrorKind::Timeout => {
-                        format!("ElevenLabs timeout ({}s)", self.timeout_secs)
-                    }
+                    proxy_utils::TransportErrorKind::Timeout => SynthesisFailure::Timeout {
+                        message: format!("ElevenLabs timeout ({}s)", self.timeout_secs),
+                    },
                     proxy_utils::TransportErrorKind::Connect => {
-                        format!("ElevenLabs connection failed: {}", e)
+                        provider_down(format!("ElevenLabs connection failed: {}", e))
                     }
                     proxy_utils::TransportErrorKind::Other => {
-                        format!("Failed to send ElevenLabs TTS request: {}", e)
+                        provider_down(format!("Failed to send ElevenLabs TTS request: {}", e))
                     }
                 }
             })?;
@@ -1513,13 +1656,23 @@ impl TtsEngine for ElevenLabsTts {
                 Some(&body),
                 &[&self.api_key, self.proxy_url.as_deref().unwrap_or(""), text],
             );
-            return Err(map_elevenlabs_error(status.as_u16(), &body));
+            return Err(map_elevenlabs_failure(status.as_u16(), &body));
         }
 
         let audio_data = response
             .bytes()
             .await
-            .map_err(|e| format!("Failed to read ElevenLabs audio data: {}", e))?
+            .map_err(|e| {
+                if e.is_timeout() {
+                    // A read stall is a transport timeout, not a dead
+                    // provider; same safe message format as the send timeout.
+                    SynthesisFailure::Timeout {
+                        message: format!("ElevenLabs timeout ({}s)", self.timeout_secs),
+                    }
+                } else {
+                    provider_down(format!("Failed to read ElevenLabs audio data: {}", e))
+                }
+            })?
             .to_vec();
 
         log_elevenlabs_http_response(
@@ -1533,11 +1686,24 @@ impl TtsEngine for ElevenLabsTts {
         );
 
         if audio_data.is_empty() {
-            return Err("ElevenLabs returned an empty audio response.".to_string());
+            return Err(provider_down(
+                "ElevenLabs returned an empty audio response.".to_string(),
+            ));
         }
 
         debug!(bytes = audio_data.len(), "ElevenLabs audio received");
         Ok(audio_data)
+    }
+}
+
+#[async_trait]
+impl TtsEngine for ElevenLabsTts {
+    async fn synthesize(&self, text: &str) -> Result<Vec<u8>, String> {
+        // Legacy string path: same messages as before, the classification is
+        // simply dropped for callers that only need a display string.
+        self.synthesize_typed(text)
+            .await
+            .map_err(|failure| failure.message().to_string())
     }
 }
 
@@ -2719,5 +2885,108 @@ mod tests {
         let msg = map_elevenlabs_error(400, b"not json at all");
         assert!(msg.contains("HTTP 400"));
         assert!(!msg.contains("not json"));
+    }
+
+    // ── typed failure classification (production synthesis seam) ──
+
+    /// Same adapter the production HTTP response passes through; a text
+    /// marker that survives as a string must keep its text-specific kind.
+    #[test]
+    fn typed_failure_marks_http_422_as_text_specific() {
+        let failure = map_elevenlabs_failure(422, b"{}");
+        assert!(failure.is_text_specific());
+        assert!(failure.message().contains("HTTP 422"));
+
+        let detail = err_json_current("validation_error", "invalid_text");
+        let failure = map_elevenlabs_failure(422, &detail);
+        assert!(failure.is_text_specific());
+        assert!(!failure.message().contains("req_secret_id"));
+        assert!(!failure.message().contains("xxxx"));
+
+        let empty = err_json_current("invalid_request", "empty_text");
+        assert!(map_elevenlabs_failure(422, &empty).is_text_specific());
+
+        // Text-length codes are text-specific even on a generic 400.
+        let long = err_json_current("validation_error", "text_too_long");
+        assert!(map_elevenlabs_failure(400, &long).is_text_specific());
+
+        // The code alone decides: invalid_text on a generic 400 is still a
+        // text-specific rejection.
+        let text_on_400 = err_json_current("invalid_request", "invalid_text");
+        assert!(map_elevenlabs_failure(400, &text_on_400).is_text_specific());
+    }
+
+    /// A saved parameter string alone is not proof of a text problem:
+    /// `invalid_output_format` and generic validation stay provider-level,
+    /// even on a content status like 422.
+    #[test]
+    fn typed_failure_keeps_ambiguous_parameter_errors_provider_level() {
+        let param = err_json_current("invalid_request", "invalid_output_format");
+        let failure = map_elevenlabs_failure(400, &param);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("invalid input or parameters"));
+
+        // Boundary: the 422 status alone must not upgrade an explicit
+        // parameter problem into a text-specific rejection.
+        assert!(!map_elevenlabs_failure(422, &param).is_text_specific());
+
+        // Regression: the removed ambiguous substring `length` matching must
+        // not turn an explicit parameter rejection into a text-specific one.
+        let output_format = err_json_current("validation_error", "output_format_length_invalid");
+        assert!(!map_elevenlabs_failure(400, &output_format).is_text_specific());
+
+        let generic = err_json_current("validation_error", "missing_required_field");
+        assert!(!map_elevenlabs_failure(400, &generic).is_text_specific());
+        assert!(!map_elevenlabs_failure(422, &generic).is_text_specific());
+    }
+
+    /// Auth and limit controls: known provider-level failures keep their
+    /// kind and their safe legacy messages.
+    #[test]
+    fn typed_failure_keeps_auth_and_rate_limit_provider_level() {
+        let auth = err_json_current("authentication_error", "invalid_api_key");
+        let failure = map_elevenlabs_failure(401, &auth);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("authentication"));
+
+        let limit = err_json_current("rate_limit_error", "rate_limit_exceeded");
+        let failure = map_elevenlabs_failure(429, &limit);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("rate limit"));
+    }
+
+    /// Contradictory status/detail resolves towards the known auth/limit
+    /// classification: a text marker never outranks an account-level signal.
+    #[test]
+    fn typed_failure_prefers_auth_and_limit_over_text_markers() {
+        // 422 with a rate-limit code stays provider-level.
+        let limited = err_json_current("rate_limit_error", "rate_limit_exceeded");
+        let failure = map_elevenlabs_failure(422, &limited);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("rate limit"));
+
+        // 422 with an auth code stays provider-level.
+        let denied = err_json_current("authentication_error", "invalid_api_key");
+        assert!(!map_elevenlabs_failure(422, &denied).is_text_specific());
+
+        // 200-family impossible here; 401 with a text code stays auth.
+        // (The display message keeps the legacy branch order — input error —
+        // while the typed kind resolves to the account-level failure.)
+        let text_code = err_json_current("validation_error", "invalid_text");
+        let failure = map_elevenlabs_failure(401, &text_code);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("invalid input or parameters"));
+    }
+
+    /// Credits and plan gating stay provider-level even on unusual statuses.
+    #[test]
+    fn typed_failure_keeps_credits_and_plan_provider_level() {
+        let credits = err_json("quota_exceeded");
+        let failure = map_elevenlabs_failure(422, &credits);
+        assert!(!failure.is_text_specific());
+        assert!(failure.message().contains("credits"));
+
+        let plan = err_json_current("invalid_request", "paid_plan_required");
+        assert!(!map_elevenlabs_failure(422, &plan).is_text_specific());
     }
 }

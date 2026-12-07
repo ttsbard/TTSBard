@@ -9,7 +9,9 @@
       "attempt": 1,
       "created_at_ms": 1000000000000,
       "last_activity_at_ms": 1000000000000,
-      "source": "editor"
+      "source": "editor",
+      "actual_provider_id": null,
+      "fallback_used": null
     },
     {
       "job_id": "00000000-0000-0000-0000-000000000002",
@@ -20,7 +22,9 @@
       "attempt": 1,
       "created_at_ms": 1000000000000,
       "last_activity_at_ms": 1000000000000,
-      "source": "editor"
+      "source": "editor",
+      "actual_provider_id": null,
+      "fallback_used": null
     }
   ]
 }

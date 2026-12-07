@@ -179,6 +179,11 @@ pub struct Snapshot {
     pub audio: AudioSettings,
     pub ai: AiSettings,
     pub tts_provider: TtsProvider,
+    /// ROADMAP-147: the primary/fallback provider pair frozen at submit time
+    /// (`None` whenever the mode is not armed for this primary). Old jobs
+    /// execute against their own pair and never drive the countdown of a
+    /// newer primary.
+    pub fallback: Option<crate::tts_fallback::FallbackPlan>,
     pub preprocessor: Option<TextPreprocessor>,
     pub network_settings: NetworkSettings,
     pub accentor_runtime: Option<RuAccentRuntimeSlot>,
@@ -198,6 +203,56 @@ pub enum JobStatus {
     Cancelled,
 }
 
+// ── Playback-start signal (ROADMAP-147 stage-1 review fix) ──
+
+/// One-shot per-attempt proof that this attempt's audio actually started
+/// playing. A fresh signal is installed at every successful playback handoff
+/// (bound to the current handoff) and fired by the event loop directly from
+/// the branch that applies the real `PlaybackStarted` — before and
+/// independently of any queue status transition.
+///
+/// The signal deliberately outlives status churn: a `Playing→Failed` flip, a
+/// user Skip/Retry between the event and the worker poll, or a
+/// retention-evicted `Completed` can never revoke a fired signal, and no
+/// status alone can fabricate one. Duplicate start events and resume cycles
+/// are absorbed (first fire wins).
+#[derive(Clone, Debug)]
+pub(crate) struct StartSignal {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl StartSignal {
+    pub(crate) fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx }
+    }
+
+    /// Record the actual start. Returns `true` when this call was the first
+    /// one for the attempt.
+    pub(crate) fn fire(&self) -> bool {
+        let already = *self.tx.borrow();
+        self.tx.send_replace(true);
+        !already
+    }
+
+    pub(crate) fn started(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once the attempt started; an already-fired signal resolves
+    /// immediately, even if the job has since been evicted (the watch keeps
+    /// the last value). A sender dropped without a fire (evicted job that
+    /// never started) resolves as "not started".
+    pub(crate) async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        while !*rx.borrow_and_update() {
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 // ── SpeechJob ──
 
 #[derive(Clone)]
@@ -213,6 +268,29 @@ pub struct SpeechJob {
     pub source: SubmissionSource,
     pub snapshot: Snapshot,
     pub handoff_guard: Arc<parking_lot::Mutex<()>>,
+    /// One-shot playback-start proof of the current attempt (see
+    /// [`StartSignal`]); refreshed at every successful handoff.
+    pub(crate) start_signal: Arc<StartSignal>,
+    /// Identity of the current attempt: the token allocated at the last
+    /// handoff. The fallback active marker binds to it, so a late
+    /// `PlaybackFinished` of an old attempt never unmarks a newer one.
+    pub(crate) start_attempt: Option<u64>,
+    /// ROADMAP-147: the provider id whose audio was actually served/handed
+    /// off for this job (`Some` only when the fallback served the phrase).
+    pub actual_provider_id: Option<String>,
+    /// ROADMAP-147: whether the fallback path was engaged for this job.
+    pub fallback_used: Option<bool>,
+    /// ROADMAP-147 review (off-by-one fix): whether the FIRST start of this
+    /// attempt consumes a countdown unit. `Some(true)` only for a bypass
+    /// cache-miss phrase (the phrases FOLLOWING the engaging one); `Some
+    /// (false)` for the engaging/text-specific fallback phrase; `None` when
+    /// the fallback did not serve this attempt.
+    pub consumes_on_start: Option<bool>,
+    /// Handoff-race fix: the fallback serving metadata
+    /// (`actual_provider_id`/`fallback_used`) was recorded before the enqueue
+    /// outcome is known; the public DTO hides it until the handoff is
+    /// confirmed or the start signal fires.
+    fallback_provisional: bool,
     cancel_token: CancellationToken,
 }
 
@@ -232,6 +310,12 @@ impl SpeechJob {
             source,
             snapshot,
             handoff_guard: Arc::new(parking_lot::Mutex::new(())),
+            start_signal: Arc::new(StartSignal::new()),
+            start_attempt: None,
+            consumes_on_start: None,
+            actual_provider_id: None,
+            fallback_used: None,
+            fallback_provisional: false,
             cancel_token: CancellationToken::new(),
         }
     }
@@ -262,6 +346,12 @@ impl SpeechJob {
             source,
             snapshot,
             handoff_guard: Arc::new(parking_lot::Mutex::new(())),
+            start_signal: Arc::new(StartSignal::new()),
+            start_attempt: None,
+            consumes_on_start: None,
+            actual_provider_id: None,
+            fallback_used: None,
+            fallback_provisional: false,
             cancel_token: CancellationToken::new(),
         }
     }
@@ -296,6 +386,13 @@ pub struct JobDto {
     pub created_at_ms: i64,
     pub last_activity_at_ms: i64,
     pub source: SubmissionSource,
+    /// ROADMAP-147: the provider id whose audio was actually handed off for
+    /// this job (`null` when the primary served it or nothing was served).
+    #[serde(default)]
+    pub actual_provider_id: Option<String>,
+    /// ROADMAP-147: whether the fallback path was engaged for this job.
+    #[serde(default)]
+    pub fallback_used: Option<bool>,
 }
 
 impl From<&SpeechJob> for JobDto {
@@ -310,6 +407,21 @@ impl From<&SpeechJob> for JobDto {
             created_at_ms: job.created_at_ms,
             last_activity_at_ms: job.last_activity_at_ms,
             source: job.source,
+            // Handoff-race fix: provisional serving metadata (recorded
+            // before the enqueue outcome is known) is not published until
+            // the handoff is confirmed or the start signal fires — a
+            // concurrent `state()` read during the enqueue call must never
+            // see a fallback label for a possibly rejected handoff.
+            actual_provider_id: if job.fallback_provisional {
+                None
+            } else {
+                job.actual_provider_id.clone()
+            },
+            fallback_used: if job.fallback_provisional {
+                None
+            } else {
+                job.fallback_used
+            },
         }
     }
 }
@@ -323,6 +435,8 @@ pub struct SpeechQueueStateDto {
 
 pub struct SpeechQueue {
     jobs: VecDeque<SpeechJob>,
+    /// Monotone allocator of per-attempt tokens (handoff identity).
+    next_attempt: u64,
 }
 
 impl Default for SpeechQueue {
@@ -335,6 +449,7 @@ impl SpeechQueue {
     pub fn new() -> Self {
         Self {
             jobs: VecDeque::new(),
+            next_attempt: 0,
         }
     }
 
@@ -548,6 +663,10 @@ impl SpeechQueue {
         job.status = JobStatus::Queued;
         job.error = None;
         job.spoken_text = None;
+        job.actual_provider_id = None;
+        job.fallback_used = None;
+        job.consumes_on_start = None;
+        job.fallback_provisional = false;
         job.attempt += 1;
         job.cancel_token = CancellationToken::new();
         bump_activity(job);
@@ -606,6 +725,128 @@ impl SpeechQueue {
             .map(|j| j.handoff_guard.clone())
     }
 
+    /// ROADMAP-147 stage-1 review fix: install a fresh one-shot start signal
+    /// bound to the handoff being made right now, stamped with a unique
+    /// attempt token. Called under the handoff guard immediately before the
+    /// audio is queued; the returned handle is what the worker waits on and
+    /// the token is what the fallback marker binds to.
+    pub(crate) fn install_start_signal(&mut self, job_id: Uuid) -> Option<(StartSignal, u64)> {
+        let job = self.jobs.iter_mut().find(|j| j.job_id == job_id)?;
+        let signal = StartSignal::new();
+        job.start_signal = Arc::new(signal.clone());
+        self.next_attempt += 1;
+        job.start_attempt = Some(self.next_attempt);
+        Some((signal, self.next_attempt))
+    }
+
+    /// Identity token of the job's current attempt (its last handoff).
+    pub fn current_start_attempt(&self, job_id: Uuid) -> Option<u64> {
+        self.jobs
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .and_then(|j| j.start_attempt)
+    }
+
+    /// `(attempt token, fallback provider id)` when this job's current
+    /// attempt is served by the fallback provider. The event loop reads it
+    /// at the real playback start to arm the active-fallback marker.
+    pub fn fallback_serving_attempt(&self, job_id: Uuid) -> Option<(u64, String)> {
+        let job = self.jobs.iter().find(|j| j.job_id == job_id)?;
+        let token = job.start_attempt?;
+        let fallback_id = job.actual_provider_id.clone()?;
+        Some((token, fallback_id))
+    }
+
+    /// The job's frozen fallback plan (ROADMAP-147): the event loop uses it
+    /// to gate a local repeat's countdown consumption on the frozen pair AND
+    /// generation matching the live epoch.
+    pub fn job_fallback_plan(&self, job_id: Uuid) -> Option<crate::tts_fallback::FallbackPlan> {
+        self.jobs
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .and_then(|j| j.snapshot.fallback.clone())
+    }
+
+    /// Fire the current attempt's start signal (event loop, next to the
+    /// `PlaybackStarted` processing). Returns `false` for unknown jobs or a
+    /// duplicate fire. A successful fire confirms any provisional serving
+    /// metadata: the start happened, so the handoff is real and the public
+    /// DTO may show the fallback label even if the enqueue return is still
+    /// in flight.
+    pub(crate) fn fire_start_signal(&mut self, job_id: Uuid) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) else {
+            return false;
+        };
+        if !job.start_signal.fire() {
+            return false;
+        }
+        job.fallback_provisional = false;
+        true
+    }
+
+    /// Handoff-race fix: toggle the provisional flag on the serving
+    /// metadata. While provisional, the public DTO hides the fallback label.
+    pub(crate) fn set_fallback_provisional(&mut self, job_id: Uuid, provisional: bool) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) else {
+            return false;
+        };
+        job.fallback_provisional = provisional;
+        true
+    }
+
+    /// Handoff-race fix: settle the provisional serving metadata once the
+    /// enqueue outcome is known. A confirmation publishes the metadata
+    /// as-is; a rejection rolls it back to the fresh-attempt state (no
+    /// phantom fallback label, no consumption flag).
+    pub(crate) fn settle_fallback_provisional(&mut self, job_id: Uuid, confirmed: bool) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) else {
+            return false;
+        };
+        if job.fallback_provisional && !confirmed {
+            job.actual_provider_id = None;
+            job.fallback_used = None;
+            job.consumes_on_start = None;
+        }
+        job.fallback_provisional = false;
+        true
+    }
+
+    /// ROADMAP-147: record which provider actually served this job, that the
+    /// fallback path was used, and whether this attempt's first start
+    /// consumes a countdown unit (bypass cache-miss phrases only). Called
+    /// when fallback audio is handed off or when the fallback itself fails
+    /// (double failure).
+    pub fn set_fallback_outcome(
+        &mut self,
+        job_id: Uuid,
+        actual_provider_id: Option<String>,
+        fallback_used: Option<bool>,
+        consumes_on_start: bool,
+    ) -> bool {
+        let Some(job) = self.jobs.iter_mut().find(|j| j.job_id == job_id) else {
+            return false;
+        };
+        // Only a SERVED phrase can ever consume; a double failure (no actual
+        // provider) never gets a consumption flag.
+        job.consumes_on_start = if actual_provider_id.is_some() {
+            Some(consumes_on_start)
+        } else {
+            None
+        };
+        job.actual_provider_id = actual_provider_id;
+        job.fallback_used = fallback_used;
+        true
+    }
+
+    /// ROADMAP-147 review: the per-attempt consumption flag for the event
+    /// loop's first-start rule (`Some(true)` — bypass cache-miss phrase).
+    pub fn job_consumes_countdown(&self, job_id: Uuid) -> Option<bool> {
+        self.jobs
+            .iter()
+            .find(|j| j.job_id == job_id)
+            .and_then(|j| j.consumes_on_start)
+    }
+
     pub fn skip_job(&mut self, job_id: Uuid) -> Result<(), QueueError> {
         let job = self.get_mut(job_id)?;
         if job.status != JobStatus::Failed {
@@ -643,6 +884,10 @@ impl SpeechQueue {
         let job = self.get_mut(job_id)?;
         job.status = JobStatus::Queued;
         job.spoken_text = None;
+        job.actual_provider_id = None;
+        job.fallback_used = None;
+        job.consumes_on_start = None;
+        job.fallback_provisional = false;
         job.handoff_guard = Arc::new(parking_lot::Mutex::new(()));
         job.cancel_token = CancellationToken::new();
         bump_activity(job);
@@ -724,6 +969,7 @@ pub(crate) async fn speech_worker(
     webview: Arc<crate::webview::service::WebViewService>,
     twitch: Arc<crate::twitch::TwitchService>,
     vrchat: Arc<crate::vrchat::VrchatService>,
+    fallback: Arc<crate::tts_fallback::FallbackCoordinator>,
 ) {
     use crate::commands::tts_pipeline;
 
@@ -794,11 +1040,64 @@ pub(crate) async fn speech_worker(
             tracing::Span::none()
         };
 
-        let preparation = tts_pipeline::prepare_speech(&snapshot, &original_text, &cancellation)
-            .instrument(job_span.clone());
+        // ROADMAP-147 stage 2: derive the attempt plan for this job from its
+        // frozen snapshot pair and the live fallback state before preparing.
+        // `None` snapshot plan keeps the pre-feature behavior unchanged.
+        let job_plan = fallback.plan_for_job(snapshot.fallback.as_ref());
+        let attempt = job_plan.synthesis_attempt();
+        let probing = job_plan.probing;
+
+        // ROADMAP-147 review fix: the probe phase is armed by the pipeline
+        // itself at the real synthesis boundary — after the primary cache
+        // missed — so a primary cache hit neither reports «основной
+        // проверяется» nor consumes the manual probe request. The worker only
+        // disarms the flag once the preparation outcome is known. The probe
+        // bookkeeping is gated by the job's frozen plan generation: a pair
+        // change while an old attempt is still running must not mutate the
+        // new pair's probe request/in-flight flags (review: the probe flags
+        // are owned by the same lock that owns the generation).
+        let probe_generation = if probing {
+            job_plan.plan.as_ref().map(|plan| plan.generation)
+        } else {
+            None
+        };
+        let probe_signal = probe_generation.map(|generation| (&fallback.service, generation));
+        // Task 004 (native pass fix): the pipeline arms the probe at the
+        // synthesis boundary but cannot emit events; this callback publishes
+        // the state DTO exactly when the primary probe actually starts after
+        // a cache miss, so the UI shows «Проверяем основной» immediately
+        // instead of only after `end_probe` below. A cache hit never calls it.
+        let probe_notify = || emit_fallback_changed(&app_handle, &fallback);
+        let preparation = tts_pipeline::prepare_speech_with_mode(
+            &snapshot,
+            &original_text,
+            &cancellation,
+            attempt,
+            probe_signal,
+            if probing {
+                Some(&probe_notify as &(dyn Fn() + Send + Sync))
+            } else {
+                None
+            },
+        )
+        .instrument(job_span.clone());
         let prepared = match await_preparation(preparation, &cancellation, &shutdown).await {
-            PreparationWait::Completed(result) => result,
+            PreparationWait::Completed(result) => {
+                if let Some(generation) = probe_generation {
+                    // A stale attempt's end_probe is refused; only an accepted
+                    // generation republishes the state DTO.
+                    if fallback.service.end_probe(generation) {
+                        emit_fallback_changed(&app_handle, &fallback);
+                    }
+                }
+                result
+            }
             PreparationWait::Cancelled => {
+                if let Some(generation) = probe_generation {
+                    if fallback.service.end_probe(generation) {
+                        emit_fallback_changed(&app_handle, &fallback);
+                    }
+                }
                 info!(
                     job_id = %job_id,
                     "Speech preparation cancelled; dropping pending provider work"
@@ -806,6 +1105,9 @@ pub(crate) async fn speech_worker(
                 continue;
             }
             PreparationWait::Shutdown => {
+                if let Some(generation) = probe_generation {
+                    fallback.service.end_probe(generation);
+                }
                 let mut q = queue.lock();
                 let _ = q.fail_generation(
                     job_id,
@@ -820,239 +1122,836 @@ pub(crate) async fn speech_worker(
         };
 
         match prepared {
-            Ok(prepared) => {
-                let (speaker, mic_gated) =
-                    tts_pipeline::compute_output_configs(&snapshot.audio, &snapshot.audio_effects);
-                // Capture speech gain even while VBAN is disabled so a queued
-                // phrase can use the output if it is enabled before playback.
-                let vban_gain = Some(tts_pipeline::speech_dsp_gain(&snapshot.audio_effects));
-                // ROADMAP-142 review fix: микрофонный кандидат сохраняется и
-                // при выключенном на момент постановки переключателе —
-                // включение до фактического старта даёт фразу микрофон с
-                // захваченным устройством и DSP-gain. Живой гейт
-                // mic_start_allowed решает на старте в обе стороны; None
-                // (нет устройства) остаётся запретом. Кандидат совпадает с
-                // гейт-конфигурацией включённого пути, поэтому замена ничего
-                // не меняет для фраз, поставленных при включённом выходе.
-                let mic = tts_pipeline::candidate_mic_config(
-                    &snapshot.audio,
-                    tts_pipeline::speech_dsp_gain(&snapshot.audio_effects),
-                );
-
-                // Ранний отказ остаётся по снимку постановки: он не зависит
-                // от позднего переключения и не резервирует playback-очередь.
-                if speaker.is_none() && mic_gated.is_none() && !snapshot.audio.vban.enabled {
-                    let mut q = queue.lock();
-                    let _ = q.fail_generation(
-                        job_id,
-                        "All outputs disabled (speaker, virtual mic and VBAN are off)".to_string(),
-                    );
-                    let dto = q.state();
-                    drop(q);
-                    let _ = app_handle.emit("speech-queue-changed", dto);
-                    continue;
-                }
-
-                let provider_text = prepared.provider_text.clone();
-                let insert_text = prepared.insert_text.clone();
-
-                let handoff_guard = {
-                    let mut q = queue.lock();
-                    let status = q.get_status(job_id);
-                    if status != Some(JobStatus::Generating) {
-                        drop(q);
-                        info!(job_id = %job_id, observed_status = ?status, "worker discard: not Generating after preparation");
-                        let _ = app_handle.emit("speech-queue-changed", q_state_dto(&queue));
-                        continue;
-                    }
-                    let _ = q.mark_ready(job_id, insert_text.clone());
-                    let guard = q
-                        .get_handoff_guard(job_id)
-                        .expect("handoff_guard missing after mark_ready");
-                    let dto = q.state();
-                    drop(q);
-                    let _ = app_handle.emit("speech-queue-changed", dto);
-                    guard
-                };
-
-                // Task 005: capture the finished PCM identity and the armed
-                // output branches before the audio/configs are moved into the
-                // playback queue, for the correlated handoff record below.
-                let handoff_pcm = (
-                    prepared.audio.sample_rate,
-                    prepared.audio.channels,
-                    prepared.audio.frame_count(),
-                );
-                let handoff_speaker = speaker.is_some();
-                let handoff_mic_candidate = mic.is_some();
-                let handoff_accepted = {
-                    let _g = handoff_guard.lock();
-
-                    {
-                        let q = queue.lock();
-                        let status = q.get_status(job_id);
-                        if status != Some(JobStatus::Ready) {
-                            drop(q);
-                            info!(job_id = %job_id, observed_status = ?status, "worker discard: cancelled after mark_ready");
-                            false
-                        } else {
-                            drop(q);
-                            let pb_guard = playback_manager.lock();
-                            if let Some(pb) = pb_guard.as_ref() {
-                                pb.enqueue_with_outputs(
-                                    job_id.to_string(),
-                                    insert_text.clone(),
-                                    prepared.audio,
-                                    speaker,
-                                    mic,
-                                    vban_gain,
-                                )
-                            } else {
-                                false
+            tts_pipeline::PrimaryAttempt::Ready(prepared) => {
+                // ROADMAP-147: recovery is confirmed only by a real synthesis
+                // success on a probe attempt of the current generation; a
+                // primary cache hit during the bypass neither consumes the
+                // countdown nor the probe request nor confirms recovery.
+                if probing && !prepared.cache_hit {
+                    if let Some(plan) = job_plan.plan.as_ref() {
+                        let recovery = fallback.recover_if_probing(plan, probing);
+                        if recovery.changed() {
+                            info!(job_id = %job_id, "TTS fallback recovered: primary answered on probe");
+                            emit_fallback_changed(&app_handle, &fallback);
+                            if recovery.recovered() {
+                                // A real probe synthesis cleared a running
+                                // bypass: the probe-confirmed recovery is a
+                                // semantic transition for the global
+                                // notifications, never derived from an
+                                // ordinary snapshot (ready) update.
+                                info!(job_id = %job_id, "TTS fallback transition: primary recovery confirmed");
+                                emit_fallback_transition(
+                                    &app_handle,
+                                    &fallback,
+                                    crate::tts_fallback::TtsFallbackTransitionKind::Recovered,
+                                    &plan.primary_id,
+                                );
                             }
                         }
                     }
-                };
-
-                if handoff_accepted && matches!(snapshot.tts_provider, TtsProvider::Piper(_)) {
-                    // Task 005: minimal piper_diag record of the actual
-                    // playback handoff — which output branches receive the
-                    // finished PCM. Explicit parent joins the job span opened
-                    // above, so job_id correlates with the whole request trace.
-                    use crate::tts::piper::runtime::PIPER_DIAG_TARGET;
-                    tracing::debug!(
-                        target: PIPER_DIAG_TARGET,
-                        parent: job_span.clone(),
-                        stage = "playback_handoff",
-                        provider = %snapshot.provider,
-                        voice = %snapshot.voice,
-                        sample_rate = handoff_pcm.0,
-                        channels = handoff_pcm.1,
-                        frames = handoff_pcm.2,
-                        speaker = handoff_speaker,
-                        mic_candidate = handoff_mic_candidate,
-                        vban = snapshot.audio.vban.enabled,
-                        cache_hit = prepared.cache_hit,
-                        cache_saved = prepared.cache_saved,
-                        "piper_diag playback handoff"
-                    );
                 }
-
-                if !handoff_accepted {
-                    let mut q = queue.lock();
-                    if q.get_status(job_id) == Some(JobStatus::Ready) {
-                        let _ = q.fail_playback(
-                            job_id,
-                            "Playback handoff rejected (queue full or no manager)".to_string(),
-                        );
-                        let dto = q.state();
-                        drop(q);
-                        let _ = app_handle.emit("speech-queue-changed", dto);
-                    }
-                    continue;
-                }
-
+                if deliver_prepared_phrase(
+                    &queue,
+                    &notify,
+                    &app_handle,
+                    &shutdown,
+                    &playback_manager,
+                    &webview,
+                    &twitch,
+                    &vrchat,
+                    &editor,
+                    &job_span,
+                    job_id,
+                    prepared,
+                    &snapshot,
+                    None,
+                    false,
+                )
+                .await
+                .is_none()
                 {
-                    let text = insert_text.clone();
-                    let delivery_text = prepared.delivery_text.clone();
-                    let webview_svc = webview.clone();
-                    let twitch_svc = twitch.clone();
-                    let vrchat_svc = vrchat.clone();
-                    let skip_twitch = snapshot.delivery.skip_twitch();
-                    let skip_webview = snapshot.delivery.skip_webview();
-                    let skip_vrchat = snapshot.delivery.skip_vrchat();
-                    let join_handle = tokio::task::spawn_blocking(move || {
-                        route_external_text_from_handles(
-                            &webview_svc,
-                            &twitch_svc,
-                            &vrchat_svc,
-                            &delivery_text,
-                            &text,
-                            skip_twitch,
-                            skip_webview,
-                            skip_vrchat,
-                        );
-                    });
-                    if let Err(e) = join_handle.await {
-                        warn!(error = %e, "route_external_text join failed");
-                    }
-                }
-
-                {
-                    // Owned handle: the history slot guard must not be held
-                    // across blocking I/O or awaits. The write stays on the
-                    // blocking pool and is awaited before the phrase event is
-                    // published (persist-before-publish).
-                    if let Some(history) = editor.history_handle() {
-                        let (provider, voice, cache_key) =
-                            if prepared.cache_saved || prepared.cache_hit {
-                                (
-                                    prepared.provider_name.clone(),
-                                    prepared.voice_name.clone(),
-                                    prepared.cache_key.clone(),
-                                )
-                            } else {
-                                (String::new(), String::new(), String::new())
-                            };
-                        let provider_text = provider_text.clone();
-                        let insert_text_for_history = insert_text.clone();
-                        let write = move || {
-                            history.record_phrase_with_meta(
-                                &provider_text,
-                                &insert_text_for_history,
-                                &provider,
-                                &voice,
-                                &cache_key,
-                            )
-                        };
-                        if let Err(error) = crate::history::write_phrase_blocking(write).await {
-                            warn!(error = %error, "Failed to persist phrase history");
-                        }
-                    }
-                }
-
-                let history_event = crate::events::AppEvent::TextSentToTts(
-                    crate::events::RoutedText::broadcast(insert_text.clone()),
-                );
-                crate::setup::emit_app_event(&app_handle, history_event);
-
-                loop {
-                    let status = {
-                        let q = queue.lock();
-                        q.get_status(job_id)
-                    };
-
-                    match status {
-                        Some(JobStatus::Playing) => break,
-                        Some(JobStatus::Failed) => break,
-                        Some(JobStatus::Ready) => {
-                            tokio::select! {
-                                _ = notify.notified() => {
-                                    continue;
-                                }
-                                _ = shutdown.cancelled() => {
-                                    info!("Speech worker exiting on shutdown (waiting for Playing)");
-                                    return;
-                                }
-                            }
-                        }
-                        _ => {
-                            warn!(?status, job_id = %job_id, "Unexpected status waiting for Playing");
-                            break;
-                        }
-                    }
+                    return;
                 }
             }
-            Err(e) => {
+            tts_pipeline::PrimaryAttempt::Bypassed(stage) => {
+                // Countdown running with units left and no probe: the primary
+                // cache missed, so this phrase goes straight to the snapshot's
+                // fallback provider. Its playback start consumes a unit; the
+                // primary attempt was intentionally skipped, so a later
+                // failure names the active bypass reason.
+                let bypass_reason = fallback
+                    .service
+                    .bypass_epoch()
+                    .filter(|epoch| {
+                        job_plan
+                            .plan
+                            .as_ref()
+                            .is_some_and(|plan| epoch.matches(plan))
+                    })
+                    .map(|epoch| epoch.reason.key());
+                if attempt_fallback_phrase(
+                    &queue,
+                    &notify,
+                    &app_handle,
+                    &shutdown,
+                    &playback_manager,
+                    &webview,
+                    &twitch,
+                    &vrchat,
+                    &editor,
+                    &fallback,
+                    &job_span,
+                    job_id,
+                    &snapshot,
+                    stage,
+                    &cancellation,
+                    None,
+                    bypass_reason,
+                    true,
+                )
+                .await
+                .is_none()
+                {
+                    return;
+                }
+            }
+            tts_pipeline::PrimaryAttempt::SynthesisFailed(stage, failure) => {
+                // A real synthesis attempt happened: the manual probe request
+                // is consumed even though it failed — but only by an attempt
+                // of the current generation (a stale attempt never spends the
+                // new pair's request).
+                if let Some(generation) = probe_generation {
+                    fallback.service.consume_probe_request(generation);
+                }
+                // ROADMAP-147: a provider-level failure (timeout or provider
+                // down) engages the countdown for the current configuration —
+                // an explicit failure starts the fallback right away. A
+                // text-specific error only sends this phrase to the fallback
+                // and never starts the countdown.
+                if !failure.is_text_specific() {
+                    if let Some(plan) = job_plan.plan.as_ref() {
+                        let reason = match &failure {
+                            crate::tts_fallback::SynthesisFailure::Timeout { .. } => {
+                                crate::tts_fallback::SwitchReason::Timeout
+                            }
+                            _ => crate::tts_fallback::SwitchReason::ProviderFailed,
+                        };
+                        let engage = fallback.engage_if_current(plan, reason);
+                        if engage.changed() {
+                            info!(job_id = %job_id, reason = reason.key(), "TTS fallback engaged");
+                            emit_fallback_changed(&app_handle, &fallback);
+                            if engage.first() {
+                                // First creation of the bypass: the synthesis
+                                // actually switched to the reserve. A counter
+                                // restart over an already-active bypass (a
+                                // failed probe extending it) republishes the
+                                // DTO but is NOT a new transition.
+                                info!(job_id = %job_id, "TTS fallback transition: synthesis switched to the reserve");
+                                emit_fallback_transition(
+                                    &app_handle,
+                                    &fallback,
+                                    crate::tts_fallback::TtsFallbackTransitionKind::Engaged,
+                                    &plan.fallback_id,
+                                );
+                            }
+                        }
+                    }
+                }
+                // The engaging phrase does not consume the fresh countdown;
+                // exactly the following fallback-started phrases do.
+                if attempt_fallback_phrase(
+                    &queue,
+                    &notify,
+                    &app_handle,
+                    &shutdown,
+                    &playback_manager,
+                    &webview,
+                    &twitch,
+                    &vrchat,
+                    &editor,
+                    &fallback,
+                    &job_span,
+                    job_id,
+                    &snapshot,
+                    stage,
+                    &cancellation,
+                    Some(failure.message().to_string()),
+                    None,
+                    false,
+                )
+                .await
+                .is_none()
+                {
+                    return;
+                }
+            }
+            tts_pipeline::PrimaryAttempt::Aborted(
+                crate::tts_fallback::SpeechPreparationFailure::PrePost(message),
+            ) => {
+                // Pre/postprocessing failure: switching providers cannot fix
+                // a local stage, so the job fails plainly (no countdown).
                 let mut q = queue.lock();
-                let _ = q.fail_generation(job_id, e.clone());
+                let _ = q.fail_generation(job_id, message);
                 let dto = q.state();
                 drop(q);
                 let _ = app_handle.emit("speech-queue-changed", dto);
-                warn!(error = %e, job_id = %job_id, "Speech preparation failed, worker waiting for retry/skip");
+                warn!(job_id = %job_id, "Speech preparation failed (pre/postprocessing), worker waiting for retry/skip");
+            }
+            tts_pipeline::PrimaryAttempt::Aborted(
+                crate::tts_fallback::SpeechPreparationFailure::Synthesis(failure),
+            ) => {
+                // Unreachable through `prepare_speech_with_mode` (a typed
+                // synthesis failure arrives as `SynthesisFailed`); kept for
+                // exhaustiveness — fail plainly, no fallback engagement.
+                let mut q = queue.lock();
+                let _ = q.fail_generation(job_id, failure.message().to_string());
+                let dto = q.state();
+                drop(q);
+                let _ = app_handle.emit("speech-queue-changed", dto);
+                warn!(job_id = %job_id, "Speech preparation aborted unexpectedly; job failed without fallback");
+            }
+            tts_pipeline::PrimaryAttempt::Aborted(
+                crate::tts_fallback::SpeechPreparationFailure::Cancelled,
+            ) => {
+                info!(
+                    job_id = %job_id,
+                    "Speech preparation cancelled; dropping pending provider work"
+                );
             }
         }
     }
+}
+
+/// Compose the double-failure error message in the job's captured UI
+/// language, keeping both diagnostics. When the primary attempt was
+/// intentionally skipped by the bypass, the active bypass reason is named
+/// instead of a primary error.
+fn compose_double_failure_message(
+    ui_language: &str,
+    primary_cause: Option<&str>,
+    bypass_reason: Option<&str>,
+    fallback_kind: &str,
+    fallback_error: &str,
+) -> String {
+    let russian = ui_language.to_lowercase().starts_with("ru");
+    match (primary_cause, bypass_reason) {
+        (Some(primary), _) if russian => format!(
+            "Основной TTS: {primary}. Резерв ({fallback_kind}) тоже не удался: {fallback_error}."
+        ),
+        (Some(primary), _) => format!(
+            "Primary TTS failed: {primary}. Fallback ({fallback_kind}) failed too: {fallback_error}."
+        ),
+        (None, Some(reason)) if russian => format!(
+            "Обход активен ({reason}). Резерв ({fallback_kind}) тоже не удался: {fallback_error}."
+        ),
+        (None, Some(reason)) => format!(
+            "Fallback bypass active ({reason}). Fallback ({fallback_kind}) failed too: {fallback_error}."
+        ),
+        (None, None) if russian => {
+            format!("Резерв ({fallback_kind}) не удался: {fallback_error}.")
+        }
+        (None, None) => format!("Fallback ({fallback_kind}) failed: {fallback_error}."),
+    }
+}
+
+/// ROADMAP-147 stage 2: publish the current fallback state to the frontend.
+fn emit_fallback_changed(
+    app_handle: &AppHandle,
+    fallback: &crate::tts_fallback::FallbackCoordinator,
+) {
+    let dto = fallback.build_state_dto();
+    let _ = app_handle.emit(crate::ipc::tts_fallback::STATE_CHANGED_EVENT, dto);
+}
+
+/// ROADMAP-147 follow-up: publish a semantic fallback transition for the
+/// global notifications — the first engagement of a bypass or a
+/// probe-confirmed recovery. The payload carries only the transition kind
+/// and the friendly provider label resolved from the live registry; never
+/// the phrase text, error messages or raw ids.
+fn emit_fallback_transition(
+    app_handle: &AppHandle,
+    fallback: &crate::tts_fallback::FallbackCoordinator,
+    kind: crate::tts_fallback::TtsFallbackTransitionKind,
+    provider_id: &str,
+) {
+    let dto = fallback.build_transition_dto(kind, provider_id);
+    let _ = app_handle.emit(crate::ipc::tts_fallback::TRANSITION_EVENT, dto);
+}
+
+/// `None` means the shutdown fired while waiting for the playback start: the
+/// caller must exit the worker loop (pre-existing behavior).
+type DeliverOutcome = Option<bool>;
+
+/// Result of the playback-start wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitStart {
+    /// The shutdown fired while still waiting.
+    Shutdown,
+    /// Whether this attempt's playback actually started.
+    Started(bool),
+}
+
+/// ROADMAP-147 stage-1 review fix: wait for the current attempt's playback
+/// start, bound to the one-shot start signal installed at the handoff.
+///
+/// The signal is the single source of truth for "the sound actually started":
+/// statuses (Playing/Completed/Failed/Cancelled/evicted) only provide bounded
+/// wakes and early exits. Because the event loop fires the signal from the
+/// same pass that applies the status transition — always before marking
+/// `Playing` and before any post-start `Failed` — a terminal status observed
+/// here re-checks the signal once more, so a fire landing between the two
+/// reads can never be lost (TOCTOU fix), while a genuine pre-start failure or
+/// cancel still wakes the waiter immediately through the queue notify.
+async fn wait_for_playback_start(
+    queue: &Arc<parking_lot::Mutex<SpeechQueue>>,
+    notify: &Arc<tokio::sync::Notify>,
+    shutdown: &CancellationToken,
+    job_id: Uuid,
+    start_signal: &StartSignal,
+) -> WaitStart {
+    loop {
+        if start_signal.started() {
+            return WaitStart::Started(true);
+        }
+
+        let status = {
+            let q = queue.lock();
+            q.get_status(job_id)
+        };
+
+        match status {
+            Some(JobStatus::Ready) => {
+                tokio::select! {
+                    _ = start_signal.wait() => {
+                        // Re-check at the loop top.
+                        continue;
+                    }
+                    _ = notify.notified() => {
+                        continue;
+                    }
+                    _ = shutdown.cancelled() => {
+                        return WaitStart::Shutdown;
+                    }
+                }
+            }
+            // Playing/Completed prove a start only through the signal, which
+            // the event loop fired before applying either transition.
+            Some(JobStatus::Failed)
+            | Some(JobStatus::Cancelled)
+            | Some(JobStatus::Playing)
+            | Some(JobStatus::Completed)
+            | Some(JobStatus::Queued)
+            | Some(JobStatus::Generating)
+            | None => {
+                // Final signal re-check closes the fire-between-reads race.
+                let started = start_signal.started();
+                return WaitStart::Started(started);
+            }
+        }
+    }
+}
+
+/// Playback-start handoff race fix: register a Ready job's handoff to the
+/// playback queue. The fresh one-shot start signal is installed and the
+/// fallback serving metadata is recorded BEFORE the enqueue closure runs:
+/// the playback thread can start the audio and the event loop can process
+/// `PlaybackStarted` while `enqueue` is still in flight, and that callback
+/// reads the queue — it must already see the current attempt's serving
+/// provider and countdown eligibility, or the active-fallback marker is
+/// missed and a bypass cache-miss phrase loses a countdown unit.
+///
+/// The registration is provisional: a rejected handoff (playback queue full
+/// or no manager) rolls the metadata back to the fresh-attempt state before
+/// the caller fails the job. Nothing is published in between — while the
+/// flag is provisional the public DTO hides the metadata (`state()` shows no
+/// fallback label), so a concurrent `speech-queue-changed` for another
+/// phrase can never surface a label for a possibly rejected attempt. The
+/// flag is confirmed under the queue lock once the enqueue outcome is known,
+/// or by the start signal firing (a real start proves the handoff).
+///
+/// The queue lock is released across `enqueue`, keeping the existing
+/// discipline: no queue lock is held while the playback manager lock or the
+/// playback state is taken, so the playback thread and the event loop can
+/// lock the queue while the handoff is in flight.
+fn register_playback_handoff(
+    queue: &parking_lot::Mutex<SpeechQueue>,
+    job_id: Uuid,
+    fallback_served: Option<&crate::tts_fallback::FallbackPlan>,
+    consume_on_start: bool,
+    enqueue: impl FnOnce() -> bool,
+) -> (bool, Option<(StartSignal, u64)>) {
+    // Under the queue lock: the status gate, the fresh signal for THIS
+    // handoff and the provisional serving metadata for fallback-served
+    // attempts.
+    let signal = {
+        let mut q = queue.lock();
+        let status = q.get_status(job_id);
+        if status != Some(JobStatus::Ready) {
+            drop(q);
+            info!(job_id = %job_id, observed_status = ?status, "worker discard: cancelled after mark_ready");
+            return (false, None);
+        }
+        let signal = q.install_start_signal(job_id);
+        if let Some(plan) = fallback_served {
+            let _ = q.set_fallback_outcome(
+                job_id,
+                Some(plan.fallback_id.clone()),
+                Some(true),
+                consume_on_start,
+            );
+            // Provisional until the handoff outcome is known: the public
+            // DTO hides it so a concurrent `state()` read during enqueue
+            // never sees a fallback label for a possibly rejected handoff.
+            q.set_fallback_provisional(job_id, true);
+        }
+        signal
+    };
+    // No queue lock held: the handoff itself. A start callback racing
+    // ahead of the enqueue return observes the metadata recorded above
+    // (the internal event-loop reads), while the public DTO hides the
+    // provisional label until the outcome settles below — or until the
+    // start signal fires, which proves the handoff real.
+    let accepted = enqueue();
+    {
+        let mut q = queue.lock();
+        q.settle_fallback_provisional(job_id, accepted);
+    }
+    (accepted, signal)
+}
+
+/// ROADMAP-147 stage 2: the shared post-preparation sequence for one phrase —
+/// output configs, playback handoff with a fresh one-shot start signal bound
+/// to this handoff, history write with the actual provider/voice, external
+/// routing on the confirmed start, and the fallback countdown consumption
+/// when the fallback served the audio. Primary and fallback audio share this
+/// path, so routing, history and start semantics stay identical.
+///
+/// The active-fallback PLAYING marker is NOT set here: the event loop owns
+/// the whole playback marker lifecycle in event order (start arms it for the
+/// attempt token, finish/failure releases it), so a marker can never outlive
+/// or preempt its own phrase. ROADMAP-147 stage 4 adds the separate
+/// PREPARATION marker (job-id bound): the caller arms it at the entry into
+/// the fallback preparation and releases it on every outcome of this path
+/// without a confirmed start — a confirmed start hands it to the playback
+/// marker.
+#[allow(clippy::too_many_arguments)]
+async fn deliver_prepared_phrase(
+    queue: &Arc<parking_lot::Mutex<SpeechQueue>>,
+    notify: &Arc<tokio::sync::Notify>,
+    app_handle: &AppHandle,
+    shutdown: &CancellationToken,
+    playback_manager: &Arc<parking_lot::Mutex<Option<Arc<crate::playback::PlaybackManager>>>>,
+    webview: &Arc<crate::webview::service::WebViewService>,
+    twitch: &Arc<crate::twitch::TwitchService>,
+    vrchat: &Arc<crate::vrchat::VrchatService>,
+    editor: &Arc<crate::editor::EditorService>,
+    job_span: &tracing::Span,
+    job_id: Uuid,
+    prepared: crate::commands::tts_pipeline::PreparedSpeech,
+    snapshot: &Snapshot,
+    fallback_served: Option<&crate::tts_fallback::FallbackPlan>,
+    consume_on_start: bool,
+) -> DeliverOutcome {
+    use crate::commands::tts_pipeline;
+
+    let (speaker, mic_gated) =
+        tts_pipeline::compute_output_configs(&snapshot.audio, &snapshot.audio_effects);
+    // Capture speech gain even while VBAN is disabled so a queued
+    // phrase can use the output if it is enabled before playback.
+    let vban_gain = Some(tts_pipeline::speech_dsp_gain(&snapshot.audio_effects));
+    // ROADMAP-142 review fix: микрофонный кандидат сохраняется и
+    // при выключенном на момент постановки переключателе —
+    // включение до фактического старта даёт фразу микрофон с
+    // захваченным устройством и DSP-gain. Живой гейт
+    // mic_start_allowed решает на старте в обе стороны; None
+    // (нет устройства) остаётся запретом. Кандидат совпадает с
+    // гейт-конфигурацией включённого пути, поэтому замена ничего
+    // не меняет для фраз, поставленных при включённом выходе.
+    let mic = tts_pipeline::candidate_mic_config(
+        &snapshot.audio,
+        tts_pipeline::speech_dsp_gain(&snapshot.audio_effects),
+    );
+
+    // Ранний отказ остаётся по снимку постановки: он не зависит
+    // от позднего переключения и не резервирует playback-очередь.
+    if speaker.is_none() && mic_gated.is_none() && !snapshot.audio.vban.enabled {
+        let mut q = queue.lock();
+        let _ = q.fail_generation(
+            job_id,
+            "All outputs disabled (speaker, virtual mic and VBAN are off)".to_string(),
+        );
+        let dto = q.state();
+        drop(q);
+        let _ = app_handle.emit("speech-queue-changed", dto);
+        return Some(false);
+    }
+
+    let provider_text = prepared.provider_text.clone();
+    let insert_text = prepared.insert_text.clone();
+
+    let handoff_guard = {
+        let mut q = queue.lock();
+        let status = q.get_status(job_id);
+        if status != Some(JobStatus::Generating) {
+            drop(q);
+            info!(job_id = %job_id, observed_status = ?status, "worker discard: not Generating after preparation");
+            let _ = app_handle.emit("speech-queue-changed", q_state_dto(queue));
+            return Some(false);
+        }
+        let _ = q.mark_ready(job_id, insert_text.clone());
+        let guard = q
+            .get_handoff_guard(job_id)
+            .expect("handoff_guard missing after mark_ready");
+        let dto = q.state();
+        drop(q);
+        let _ = app_handle.emit("speech-queue-changed", dto);
+        guard
+    };
+
+    // Task 005: capture the finished PCM identity and the armed
+    // output branches before the audio/configs are moved into the
+    // playback queue, for the correlated handoff record below.
+    let handoff_pcm = (
+        prepared.audio.sample_rate,
+        prepared.audio.channels,
+        prepared.audio.frame_count(),
+    );
+    let handoff_speaker = speaker.is_some();
+    let handoff_mic_candidate = mic.is_some();
+    let (handoff_accepted, start_signal) = {
+        let _g = handoff_guard.lock();
+
+        // Handoff-race fix: the seam registers the fresh start signal and
+        // the serving metadata BEFORE the enqueue closure runs, so the
+        // event loop's start callback — which can observe the job while
+        // the enqueue call is still in flight — always sees the current
+        // attempt's provider and countdown eligibility. A rejected handoff
+        // is rolled back inside the seam, and the DTO is published only
+        // after the handoff is confirmed, so no intermediate state with a
+        // phantom fallback label is ever surfaced.
+        let (accepted, signal) =
+            register_playback_handoff(queue, job_id, fallback_served, consume_on_start, || {
+                let pb_guard = playback_manager.lock();
+                pb_guard
+                    .as_ref()
+                    .map(|pb| {
+                        pb.enqueue_with_outputs(
+                            job_id.to_string(),
+                            insert_text.clone(),
+                            prepared.audio,
+                            speaker,
+                            mic,
+                            vban_gain,
+                        )
+                    })
+                    .unwrap_or(false)
+            });
+        if accepted && fallback_served.is_some() {
+            let dto = q_state_dto(queue);
+            let _ = app_handle.emit("speech-queue-changed", dto);
+        }
+        (accepted, signal)
+    };
+
+    if handoff_accepted
+        && fallback_served.is_none()
+        && matches!(snapshot.tts_provider, TtsProvider::Piper(_))
+    {
+        // Task 005: minimal piper_diag record of the actual
+        // playback handoff — which output branches receive the
+        // finished PCM. Explicit parent joins the job span opened
+        // above, so job_id correlates with the whole request trace.
+        use crate::tts::piper::runtime::PIPER_DIAG_TARGET;
+        tracing::debug!(
+            target: PIPER_DIAG_TARGET,
+            parent: job_span.clone(),
+            stage = "playback_handoff",
+            provider = %snapshot.provider,
+            voice = %snapshot.voice,
+            sample_rate = handoff_pcm.0,
+            channels = handoff_pcm.1,
+            frames = handoff_pcm.2,
+            speaker = handoff_speaker,
+            mic_candidate = handoff_mic_candidate,
+            vban = snapshot.audio.vban.enabled,
+            cache_hit = prepared.cache_hit,
+            cache_saved = prepared.cache_saved,
+            "piper_diag playback handoff"
+        );
+    }
+
+    if !handoff_accepted {
+        let mut q = queue.lock();
+        if q.get_status(job_id) == Some(JobStatus::Ready) {
+            let _ = q.fail_playback(
+                job_id,
+                "Playback handoff rejected (queue full or no manager)".to_string(),
+            );
+            let dto = q.state();
+            drop(q);
+            let _ = app_handle.emit("speech-queue-changed", dto);
+        }
+        return Some(false);
+    }
+
+    // ROADMAP-147 stage 1: external text delivery moved after the
+    // playback-start wait below; the handoff alone no longer
+    // sends anything to Twitch/WebView/VRChat.
+
+    {
+        // Owned handle: the history slot guard must not be held
+        // across blocking I/O or awaits. The write stays on the
+        // blocking pool and is awaited before the phrase event is
+        // published (persist-before-publish).
+        if let Some(history) = editor.history_handle() {
+            // ROADMAP-147 review: provenance always records the ACTUAL
+            // provider/voice/cache key — including a fallback-served phrase
+            // whose cache save failed — so history and cache provenance stay
+            // truthful regardless of the cache outcome.
+            let provider = prepared.provider_name.clone();
+            let voice = prepared.voice_name.clone();
+            let cache_key = prepared.cache_key.clone();
+            let provider_text = provider_text.clone();
+            let insert_text_for_history = insert_text.clone();
+            let write = move || {
+                history.record_phrase_with_meta(
+                    &provider_text,
+                    &insert_text_for_history,
+                    &provider,
+                    &voice,
+                    &cache_key,
+                )
+            };
+            if let Err(error) = crate::history::write_phrase_blocking(write).await {
+                warn!(error = %error, "Failed to persist phrase history");
+            }
+        }
+    }
+
+    let history_event = crate::events::AppEvent::TextSentToTts(
+        crate::events::RoutedText::broadcast(insert_text.clone()),
+    );
+    crate::setup::emit_app_event(app_handle, history_event);
+
+    // ROADMAP-147 stage-1 review fix: the wait is bound to the one-shot start
+    // signal fired by the event loop from the real start branch, so Twitch,
+    // WebView and VRChat receive the phrase exactly once per started attempt
+    // and never when the job is cancelled or fails before that start. The
+    // signal is the single source of truth for the start; statuses only
+    // provide bounded wakes, and a terminal status re-checks the signal once
+    // more so a fire landing between the two reads can never be lost.
+    let (start_signal, _attempt_token) =
+        start_signal.expect("fresh signal installed for an accepted handoff");
+    let playback_started =
+        match wait_for_playback_start(queue, notify, shutdown, job_id, &start_signal).await {
+            WaitStart::Shutdown => {
+                info!("Speech worker exiting on shutdown (waiting for Playing)");
+                return None;
+            }
+            WaitStart::Started(started) => started,
+        };
+
+    // ROADMAP-147 review: the countdown consumption lives in the event
+    // loop's PlaybackStarted handler — the single source of truth for an
+    // actual start — so worker handoffs, completed replays and restored
+    // fallback phrases all consume exactly once through the same gate,
+    // while the worker path cannot double-count.
+
+    if playback_started {
+        // Same route and text rules as before; only the timing
+        // moved from the playback handoff to the confirmed start.
+        let text = insert_text.clone();
+        let delivery_text = prepared.delivery_text.clone();
+        let webview_svc = webview.clone();
+        let twitch_svc = twitch.clone();
+        let vrchat_svc = vrchat.clone();
+        let skip_twitch = snapshot.delivery.skip_twitch();
+        let skip_webview = snapshot.delivery.skip_webview();
+        let skip_vrchat = snapshot.delivery.skip_vrchat();
+        let join_handle = tokio::task::spawn_blocking(move || {
+            route_external_text_from_handles(
+                &webview_svc,
+                &twitch_svc,
+                &vrchat_svc,
+                &delivery_text,
+                &text,
+                skip_twitch,
+                skip_webview,
+                skip_vrchat,
+            );
+        });
+        if let Err(e) = join_handle.await {
+            warn!(error = %e, "route_external_text join failed");
+        }
+    }
+
+    Some(playback_started)
+}
+
+/// `None` means the shutdown fired during the fallback preparation: the
+/// caller must exit the worker loop.
+type FallbackAttemptOutcome = Option<()>;
+
+/// ROADMAP-147 stage 2: serve one phrase with the snapshot's fallback
+/// provider after the primary attempt lost (failed, hit the mode timeout or
+/// was bypassed by the running countdown). The shared text stage of the
+/// primary attempt is reused, so AI correction and stress annotation run
+/// exactly once per phrase. A fallback failure keeps the job `Failed` with
+/// both causes (localized by the captured UI language) and the standard
+/// Retry/Skip actions; the queue continues with the next job either way.
+///
+/// ROADMAP-147 stage 4: the fallback's `active_provider_id` is published
+/// from the START of the preparation (`note_fallback_preparing`,
+/// generation-gated — a stale snapshot job never touches the live mode
+/// state) and is released on every outcome where the audio never reaches a
+/// confirmed playback start — cancel, shutdown, double failure, handoff
+/// rejection, pre-start failure. A confirmed start hands the marker to the
+/// event loop's attempt-token-bound playback marker in event order.
+#[allow(clippy::too_many_arguments)]
+async fn attempt_fallback_phrase(
+    queue: &Arc<parking_lot::Mutex<SpeechQueue>>,
+    notify: &Arc<tokio::sync::Notify>,
+    app_handle: &AppHandle,
+    shutdown: &CancellationToken,
+    playback_manager: &Arc<parking_lot::Mutex<Option<Arc<crate::playback::PlaybackManager>>>>,
+    webview: &Arc<crate::webview::service::WebViewService>,
+    twitch: &Arc<crate::twitch::TwitchService>,
+    vrchat: &Arc<crate::vrchat::VrchatService>,
+    editor: &Arc<crate::editor::EditorService>,
+    fallback: &crate::tts_fallback::FallbackCoordinator,
+    job_span: &tracing::Span,
+    job_id: Uuid,
+    snapshot: &Snapshot,
+    stage: crate::commands::tts_pipeline::PreparedTextStage,
+    cancellation: &CancellationToken,
+    primary_cause: Option<String>,
+    bypass_reason: Option<&'static str>,
+    consume_on_start: bool,
+) -> FallbackAttemptOutcome {
+    use crate::commands::tts_pipeline;
+
+    let Some(plan) = snapshot.fallback.as_ref() else {
+        // The mode was disarmed between the plan and the failure (racing
+        // settings change): keep the plain primary failure behavior.
+        let message = primary_cause.unwrap_or_else(|| "TTS synthesis failed".to_string());
+        let mut q = queue.lock();
+        let _ = q.fail_generation(job_id, message);
+        let dto = q.state();
+        drop(q);
+        let _ = app_handle.emit("speech-queue-changed", dto);
+        warn!(job_id = %job_id, "Fallback plan missing; job failed without fallback");
+        return Some(());
+    };
+
+    info!(
+        job_id = %job_id,
+        fallback_id = %plan.fallback_id,
+        fallback_kind = plan.fallback_kind,
+        "Primary TTS lost; serving this phrase with the fallback provider"
+    );
+
+    // ROADMAP-147 stage 4: publish the actual fallback id from the entry
+    // into the fallback preparation. The marker is bound to this job and
+    // generation inside the service (a stale snapshot plan is refused),
+    // never consumes the countdown and never intercepts the primary
+    // attempt.
+    if fallback.service.note_fallback_preparing(job_id, plan) {
+        emit_fallback_changed(app_handle, fallback);
+    }
+
+    let preparation = tts_pipeline::finish_fallback_from_stage(snapshot, plan, stage, cancellation);
+    let prepared = match await_preparation(preparation, cancellation, shutdown).await {
+        PreparationWait::Completed(result) => result,
+        PreparationWait::Cancelled => {
+            info!(
+                job_id = %job_id,
+                "Fallback preparation cancelled; dropping pending provider work"
+            );
+            // Stage 4: the cancelled attempt never plays — release its
+            // preparation marker (only the owning job is cleared).
+            if fallback.service.clear_fallback_preparing_if(job_id) {
+                emit_fallback_changed(app_handle, fallback);
+            }
+            return Some(());
+        }
+        PreparationWait::Shutdown => {
+            if fallback.service.clear_fallback_preparing_if(job_id) {
+                emit_fallback_changed(app_handle, fallback);
+            }
+            let mut q = queue.lock();
+            let _ = q.fail_generation(
+                job_id,
+                "Speech preparation cancelled (shutdown)".to_string(),
+            );
+            let dto = q.state();
+            drop(q);
+            let _ = app_handle.emit("speech-queue-changed", dto);
+            info!("Speech worker exiting on shutdown (during fallback preparation)");
+            return None;
+        }
+    };
+
+    match prepared {
+        Ok(fb_prepared) => {
+            let outcome = deliver_prepared_phrase(
+                queue,
+                notify,
+                app_handle,
+                shutdown,
+                playback_manager,
+                webview,
+                twitch,
+                vrchat,
+                editor,
+                job_span,
+                job_id,
+                fb_prepared,
+                snapshot,
+                Some(plan),
+                consume_on_start,
+            )
+            .await;
+            // Stage 4 guard: the preparation marker for this job is released
+            // idempotently at ANY outcome, a confirmed start included. The
+            // event loop normally released it in event order, but a very
+            // fast PlaybackStarted could clear it before the serving
+            // metadata was recorded, leaving this guard armed forever; the
+            // clear is keyed by this job only, so it is a no-op when the
+            // event loop already handled it. The playback token/counter/
+            // queue ownership is untouched. Every non-start outcome —
+            // cancel, pre-start failure, handoff rejection, shutdown —
+            // releases it here.
+            if fallback.service.clear_fallback_preparing_if(job_id) {
+                emit_fallback_changed(app_handle, fallback);
+            }
+            outcome?;
+        }
+        Err(fb_failure) => {
+            // Double failure: both causes stay on the job with the standard
+            // Failed actions; the queue proceeds with the next jobs. The job
+            // never looks like a successful fallback playback. Stage 4: the
+            // preparation marker is released with the failed attempt.
+            if fallback.service.clear_fallback_preparing_if(job_id) {
+                emit_fallback_changed(app_handle, fallback);
+            }
+            let message = compose_double_failure_message(
+                &snapshot.ui_language,
+                primary_cause.as_deref(),
+                bypass_reason,
+                plan.fallback_kind,
+                &fb_failure.message(),
+            );
+            let mut q = queue.lock();
+            let _ = q.set_fallback_outcome(job_id, None, Some(true), false);
+            let _ = q.fail_generation(job_id, message);
+            let dto = q.state();
+            drop(q);
+            let _ = app_handle.emit("speech-queue-changed", dto);
+            warn!(job_id = %job_id, "Fallback also failed; job left Failed with both causes");
+        }
+    }
+
+    Some(())
 }
 
 /// Deliver the routed text to the external channels according to the snapshot
@@ -1128,6 +2027,7 @@ mod tests {
             tts_provider: TtsProvider::Local(
                 crate::tts::local_http_server::LocalHttpServerTts::new(),
             ),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,
@@ -1232,6 +2132,550 @@ mod tests {
         // AudioOnly (voice_only): both Twitch & WebView skipped -> skips VRChat
         let voice_only = DeliveryPolicy::incoming(true, true);
         assert!(voice_only.skip_vrchat());
+    }
+
+    // ── ROADMAP-147 stage-1 review fix: one-shot per-attempt start signal ──
+
+    fn handed_off_queue() -> (SpeechQueue, Uuid) {
+        let mut q = SpeechQueue::new();
+        let id = q.submit("hello", snap()).unwrap();
+        q.start_generation(id).unwrap();
+        q.mark_ready(id, "hello".into()).unwrap();
+        (q, id)
+    }
+
+    async fn wait_start(
+        queue: &Arc<parking_lot::Mutex<SpeechQueue>>,
+        notify: &Arc<tokio::sync::Notify>,
+        signal: &StartSignal,
+        job_id: Uuid,
+    ) -> WaitStart {
+        let shutdown = CancellationToken::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_for_playback_start(queue, notify, &shutdown, job_id, signal),
+        )
+        .await
+        .expect("wait resolves without shutdown")
+    }
+
+    /// The event loop fires the signal BEFORE applying the status
+    /// transitions, so a start followed by an immediate `Playing→Failed` flip
+    /// is still reported as started — the exact case the previous status
+    /// polling lost.
+    #[tokio::test]
+    async fn wait_sees_fired_signal_despite_immediate_failure() {
+        let (mut q, id) = handed_off_queue();
+        let (signal, token) = q.install_start_signal(id).expect("signal installed");
+        assert!(q.fire_start_signal(id), "first fire wins");
+        assert!(!q.fire_start_signal(id), "duplicate fire is a no-op");
+        q.mark_playing(id).unwrap();
+        q.fail_playback(id, "device lost mid playback".into())
+            .unwrap();
+        assert_eq!(q.get_status(id), Some(JobStatus::Failed));
+
+        let queue = Arc::new(parking_lot::Mutex::new(q));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert_eq!(
+            wait_start(&queue, &notify, &signal, id).await,
+            WaitStart::Started(true),
+            "a status flip must never revoke a fired start"
+        );
+        assert_eq!(queue.lock().current_start_attempt(id), Some(token));
+    }
+
+    /// A "no output" failure before the start must never prove a start: the
+    /// signal never fires and the waiter wakes on the queue notify.
+    #[tokio::test]
+    async fn wait_reports_not_started_on_pre_start_failure() {
+        let (mut q, id) = handed_off_queue();
+        let (signal, _token) = q.install_start_signal(id).expect("signal installed");
+        q.fail_playback(id, "No output could be started".into())
+            .unwrap();
+
+        let queue = Arc::new(parking_lot::Mutex::new(q));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert_eq!(
+            wait_start(&queue, &notify, &signal, id).await,
+            WaitStart::Started(false),
+            "no external send on failure before the start"
+        );
+    }
+
+    /// A Ready-cancel before the start must never prove a start.
+    #[tokio::test]
+    async fn wait_reports_not_started_on_ready_cancel() {
+        let (mut q, id) = handed_off_queue();
+        let (signal, _token) = q.install_start_signal(id).expect("signal installed");
+        q.cancel_ready_job(id).unwrap();
+
+        let queue = Arc::new(parking_lot::Mutex::new(q));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert_eq!(
+            wait_start(&queue, &notify, &signal, id).await,
+            WaitStart::Started(false),
+            "no external send on cancel before the start"
+        );
+    }
+
+    /// A phrase that starts and finishes before the worker finishes its
+    /// history write is still proven started (the fired signal survives the
+    /// Completed transition and the terminal re-check).
+    #[tokio::test]
+    async fn wait_sees_fired_signal_through_immediate_completion() {
+        let (mut q, id) = handed_off_queue();
+        let (signal, _token) = q.install_start_signal(id).expect("signal installed");
+        q.fire_start_signal(id);
+        q.mark_playing(id).unwrap();
+        q.mark_completed(id).unwrap();
+
+        let queue = Arc::new(parking_lot::Mutex::new(q));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        assert_eq!(
+            wait_start(&queue, &notify, &signal, id).await,
+            WaitStart::Started(true)
+        );
+    }
+
+    /// A waiter blocked on a Ready job wakes when the signal fires
+    /// concurrently (the event-loop start arrives while the worker waits).
+    #[tokio::test]
+    async fn wait_wakes_on_concurrent_start() {
+        let (mut q, id) = handed_off_queue();
+        let (signal, _token) = q.install_start_signal(id).expect("signal installed");
+        let queue = Arc::new(parking_lot::Mutex::new(q));
+        let notify = Arc::new(tokio::sync::Notify::new());
+
+        let waker_queue = queue.clone();
+        tokio::task::spawn_blocking(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            waker_queue.lock().fire_start_signal(id);
+        });
+
+        assert_eq!(
+            wait_start(&queue, &notify, &signal, id).await,
+            WaitStart::Started(true)
+        );
+    }
+
+    /// A new handoff installs a fresh, unfired signal with a new token: a
+    /// stale attempt's start can never prove the next attempt.
+    #[test]
+    fn fresh_handoff_installs_an_unfired_signal() {
+        let (mut q, id) = handed_off_queue();
+        let (first, token1) = q.install_start_signal(id).expect("first signal");
+        assert!(q.fire_start_signal(id));
+        assert!(first.started());
+
+        let (second, token2) = q.install_start_signal(id).expect("second signal");
+        assert_ne!(token1, token2, "each handoff gets a unique attempt token");
+        assert!(!second.started(), "the new attempt starts unproven");
+        assert!(q.fire_start_signal(id), "the new signal fires once");
+        assert!(second.started());
+        assert_eq!(q.current_start_attempt(id), Some(token2));
+    }
+
+    /// The fallback-served marker lookup binds the attempt token to the
+    /// actual provider so the event loop can arm and release the active
+    /// marker for exactly the right attempt.
+    #[test]
+    fn fallback_serving_attempt_binds_marker_identity() {
+        let (mut q, id) = handed_off_queue();
+        let (_signal, token) = q.install_start_signal(id).expect("signal installed");
+        assert_eq!(q.fallback_serving_attempt(id), None, "primary-served");
+
+        assert!(q.set_fallback_outcome(id, Some("local-http".into()), Some(true), false));
+        assert_eq!(
+            q.fallback_serving_attempt(id),
+            Some((token, "local-http".to_string()))
+        );
+    }
+
+    // ── Playback-start handoff race: registration order regression ──
+
+    fn fallback_plan(fallback_id: &str) -> crate::tts_fallback::FallbackPlan {
+        crate::tts_fallback::FallbackPlan {
+            primary_id: "silero".into(),
+            primary_kind: "silero",
+            fallback_id: fallback_id.into(),
+            fallback_kind: "local",
+            fallback_voice: fallback_id.into(),
+            fallback_provider: TtsProvider::Local(
+                crate::tts::local_http_server::LocalHttpServerTts::new(),
+            ),
+            timeout: std::time::Duration::from_secs(5),
+            phrase_count: 2,
+            generation: 7,
+        }
+    }
+
+    /// Regression: the playback thread can start the audio and the event
+    /// loop can process `PlaybackStarted` while the enqueue call is still
+    /// in flight. The start callback runs the exact queue reads of
+    /// `process_playback_started` between the serving-metadata registration
+    /// and the enqueue return — deterministically, on one thread — and must
+    /// already see the current attempt's provider and countdown eligibility,
+    /// or the active-fallback marker is missed and a bypass cache-miss
+    /// phrase loses a countdown unit.
+    #[test]
+    fn start_callback_before_enqueue_return_sees_serving_metadata() {
+        let (q, id) = handed_off_queue();
+        let queue = parking_lot::Mutex::new(q);
+        let plan = fallback_plan("local-http");
+        let mut callback_token: Option<u64> = None;
+
+        let (accepted, signal) = register_playback_handoff(&queue, id, Some(&plan), true, || {
+            // Event-loop start callback: the enqueue call has not
+            // returned yet. Mirror `process_playback_started`'s reads.
+            let mut q = queue.lock();
+            assert!(
+                q.fire_start_signal(id),
+                "the fresh one-shot signal fires on the fast start"
+            );
+            let (token, fallback_id) = q
+                .fallback_serving_attempt(id)
+                .expect("serving metadata must be visible before the enqueue call returns");
+            assert_eq!(fallback_id, "local-http");
+            assert_eq!(
+                q.job_consumes_countdown(id),
+                Some(true),
+                "countdown eligibility must be visible for the first-start rule"
+            );
+            // A fired start proves the handoff real: the public DTO may
+            // already publish the serving label before enqueue returns.
+            let dto = q.state();
+            assert_eq!(
+                dto.jobs[0].actual_provider_id.as_deref(),
+                Some("local-http")
+            );
+            assert_eq!(dto.jobs[0].fallback_used, Some(true));
+            callback_token = Some(token);
+            true
+        });
+
+        assert!(accepted, "the handoff went through");
+        let (signal, token) = signal.expect("the accepted handoff returns the signal handle");
+        assert_eq!(
+            callback_token,
+            Some(token),
+            "the start callback saw exactly the current attempt's token"
+        );
+        assert!(
+            signal.started(),
+            "the callback fired the very signal the worker waits on"
+        );
+        let q = queue.lock();
+        assert_eq!(q.current_start_attempt(id), Some(token));
+        assert_eq!(
+            q.fallback_serving_attempt(id),
+            Some((token, "local-http".to_string())),
+            "the confirmed handoff keeps the serving metadata"
+        );
+    }
+
+    /// Regression: a rejected handoff (playback queue full or no manager —
+    /// both surface as `false` from the enqueue closure) rolls the
+    /// provisional serving metadata back to the fresh-attempt state: no
+    /// phantom fallback label, no consumption flag, and the installed
+    /// signal stays unfired.
+    #[test]
+    fn rejected_handoff_rolls_back_provisional_serving_metadata() {
+        let (q, id) = handed_off_queue();
+        let queue = parking_lot::Mutex::new(q);
+        let plan = fallback_plan("local-http");
+
+        let (accepted, signal) = register_playback_handoff(&queue, id, Some(&plan), true, || {
+            // A concurrent reader during the in-flight enqueue (e.g. a
+            // `speech-queue-changed` for another phrase) reads the public
+            // DTO: the provisional label must be hidden, not published.
+            let dto = queue.lock().state();
+            assert_eq!(
+                dto.jobs[0].actual_provider_id, None,
+                "no phantom fallback label in the public DTO while the enqueue is in flight"
+            );
+            assert_eq!(dto.jobs[0].fallback_used, None);
+            false
+        });
+
+        assert!(!accepted);
+        let q = queue.lock();
+        assert_eq!(
+            q.fallback_serving_attempt(id),
+            None,
+            "no phantom fallback label after a rejected handoff"
+        );
+        assert_eq!(
+            q.job_consumes_countdown(id),
+            None,
+            "no countdown eligibility after a rejected handoff"
+        );
+        // After the rejected enqueue the public DTO stays clean too.
+        let dto = q.state();
+        assert_eq!(dto.jobs[0].actual_provider_id, None);
+        assert_eq!(dto.jobs[0].fallback_used, None);
+        let (signal, _token) = signal.expect("the signal was installed for the attempt");
+        assert!(!signal.started(), "a rejected handoff never signals start");
+    }
+
+    /// The primary-served handoff records no fallback metadata at all: the
+    /// event loop's provenance gate (marker and countdown) stays closed for
+    /// primary audio, as before.
+    #[test]
+    fn primary_served_handoff_records_no_serving_metadata() {
+        let (q, id) = handed_off_queue();
+        let queue = parking_lot::Mutex::new(q);
+
+        let (accepted, _signal) = register_playback_handoff(&queue, id, None, false, || true);
+
+        assert!(accepted);
+        let q = queue.lock();
+        assert_eq!(q.fallback_serving_attempt(id), None);
+        assert_eq!(q.job_consumes_countdown(id), None);
+    }
+
+    /// A job discarded between mark_ready and the handoff (cancel wins) gets
+    /// no signal and no metadata — the attempt never happened.
+    #[test]
+    fn non_ready_job_gets_no_signal_and_no_metadata() {
+        let (mut q, id) = handed_off_queue();
+        q.cancel_ready_job(id).unwrap();
+        let queue = parking_lot::Mutex::new(q);
+        let plan = fallback_plan("local-http");
+
+        let (accepted, signal) = register_playback_handoff(&queue, id, Some(&plan), true, || true);
+
+        assert!(!accepted);
+        assert!(signal.is_none(), "no attempt token for a discarded job");
+        let q = queue.lock();
+        assert_eq!(q.fallback_serving_attempt(id), None);
+        assert_eq!(q.job_consumes_countdown(id), None);
+    }
+
+    /// ROADMAP-147 review: a local repeat consumes the countdown only for a
+    /// fallback-served phrase of a matching frozen plan; the queue exposes
+    /// the plan (pair + generation) the repeat gating needs, and plain
+    /// primary jobs carry none.
+    #[test]
+    fn job_fallback_plan_carries_frozen_pair_for_repeat_gating() {
+        let mut q = SpeechQueue::new();
+        let id = q.submit("hi", snap()).unwrap();
+        assert!(
+            q.job_fallback_plan(id).is_none(),
+            "a primary-only job has no fallback plan to gate repeats"
+        );
+
+        let mut planned = snap();
+        planned.fallback = Some(crate::tts_fallback::FallbackPlan {
+            primary_id: "silero".into(),
+            primary_kind: "silero",
+            fallback_id: "local-http".into(),
+            fallback_kind: "local",
+            fallback_voice: "local-http".into(),
+            fallback_provider: TtsProvider::Local(
+                crate::tts::local_http_server::LocalHttpServerTts::new(),
+            ),
+            timeout: std::time::Duration::from_secs(5),
+            phrase_count: 2,
+            generation: 7,
+        });
+        let id2 = q.submit("re", planned).unwrap();
+        let plan = q
+            .job_fallback_plan(id2)
+            .expect("the snapshot plan must be reachable for repeat gating");
+        assert_eq!(plan.fallback_id, "local-http");
+        assert_eq!(plan.generation, 7);
+        assert_eq!(plan.phrase_count, 2);
+    }
+
+    /// ROADMAP-147: the fallback outcome fields reach the job DTO.
+    #[test]
+    fn fallback_outcome_reaches_job_dto() {
+        let (mut q, id) = handed_off_queue();
+        let dto = q.state();
+        assert_eq!(dto.jobs[0].actual_provider_id, None);
+        assert_eq!(dto.jobs[0].fallback_used, None);
+
+        assert!(q.set_fallback_outcome(id, Some("local-http".to_string()), Some(true), false));
+        let dto = q.state();
+        assert_eq!(
+            dto.jobs[0].actual_provider_id.as_deref(),
+            Some("local-http")
+        );
+        assert_eq!(dto.jobs[0].fallback_used, Some(true));
+
+        // Retry clears the per-attempt outcome.
+        q.fail_playback(id, "err".into()).unwrap();
+        q.retry_job(id).unwrap();
+        let dto = q.state();
+        assert_eq!(dto.jobs[0].actual_provider_id, None);
+        assert_eq!(dto.jobs[0].fallback_used, None);
+    }
+
+    /// ROADMAP-147 acceptance (off-by-one): the engaging phrase leaves the
+    /// countdown at 3; exactly the next three DISTINCT fallback starts run
+    /// 3→2→1→0; primary repeats and cache hits never touch it. Mirrors the
+    /// event-loop rules — a first start consumes only with the per-attempt
+    /// flag, a confirmed replay/restart consumes separately, and both paths
+    /// require the actual fallback provenance (`actual_provider_id`).
+    #[test]
+    fn countdown_engage_then_three_starts_with_provenance_gates() {
+        use crate::config::{AppSettings, TtsFallbackSettings};
+        use crate::state::AppState;
+        use crate::tts::registry::TtsProviderEntry;
+
+        // A shared coordinator like the real managed state.
+        let state = AppState::new();
+        let mut settings = AppSettings::default();
+        settings.tts.fallback = TtsFallbackSettings {
+            enabled: true,
+            provider_id: Some("local-http".to_string()),
+            timeout_secs: 20,
+            phrase_count: 3,
+        };
+        *state.settings_cache.write() = settings;
+        {
+            let mut registry = state.tts_registry.lock();
+            registry.add_or_replace(TtsProviderEntry {
+                id: "silero".to_string(),
+                display_name: "Silero".to_string(),
+                provider: TtsProvider::Silero(crate::tts::silero::SileroTts::new()),
+            });
+            registry.add_or_replace(TtsProviderEntry {
+                id: "local-http".to_string(),
+                display_name: "Local".to_string(),
+                provider: TtsProvider::Local(
+                    crate::tts::local_http_server::LocalHttpServerTts::new(),
+                ),
+            });
+            registry.select("silero").unwrap();
+        }
+        let coord = crate::tts_fallback::FallbackCoordinator::new(
+            state.settings_cache.clone(),
+            state.tts_registry.clone(),
+        );
+        coord.refresh_configuration();
+        let plan = coord
+            .snapshot_plan()
+            .expect("the armed plan must be available for the acceptance flow");
+
+        // Primary fails → the engaging phrase goes to the fallback and
+        // STARTS the countdown without consuming it.
+        assert!(
+            coord
+                .engage_if_current(&plan, crate::tts_fallback::SwitchReason::Timeout)
+                .first(),
+            "the first failure creates the bypass"
+        );
+        let mut q = SpeechQueue::new();
+        let engaging = q.submit("engage", snap()).unwrap();
+        let (_sig, _tok) = q.install_start_signal(engaging).unwrap();
+        assert!(q.set_fallback_outcome(
+            engaging,
+            Some("local-http".to_string()),
+            Some(true),
+            false
+        ));
+        assert_eq!(q.job_consumes_countdown(engaging), Some(false));
+        // Event-loop first-start rule: flag false → no consumption.
+        assert_eq!(coord.build_state_dto().remaining, 3, "engaging phrase");
+
+        // A primary cache hit / primary repeat: no fallback provenance →
+        // the provenance gate skips both paths.
+        let primary_hit = q.submit("cache-hit", snap()).unwrap();
+        let (_s, _t) = q.install_start_signal(primary_hit).unwrap();
+        assert!(q.fallback_serving_attempt(primary_hit).is_none());
+        assert_eq!(coord.build_state_dto().remaining, 3, "primary cache hit");
+        let primary_repeat = q.submit("primary-repeat", snap()).unwrap();
+        assert!(q.fallback_serving_attempt(primary_repeat).is_none());
+        assert_eq!(coord.build_state_dto().remaining, 3, "primary repeat");
+
+        // Exactly the next three DISTINCT fallback starts: 3 → 2 → 1 → 0.
+        for expected in [2u32, 1, 0] {
+            let bypass = q.submit("bypass", snap()).unwrap();
+            let (_s, _t) = q.install_start_signal(bypass).unwrap();
+            assert!(q.set_fallback_outcome(
+                bypass,
+                Some("local-http".to_string()),
+                Some(true),
+                true
+            ));
+            assert_eq!(q.job_consumes_countdown(bypass), Some(true));
+            // Event-loop rule: flag true → consume one unit.
+            assert_eq!(
+                coord.consume_fallback_start(&plan),
+                Some(expected),
+                "bypass start must consume"
+            );
+        }
+        // Exhausted: a further fallback start (and any repeat of it)
+        // consumes nothing — the next synthesis-needing phrase probes.
+        assert_eq!(coord.consume_fallback_start(&plan), None);
+        assert_eq!(
+            coord.build_state_dto().phase,
+            crate::tts_fallback::TtsFallbackPhase::Fallback
+        );
+        assert_eq!(coord.build_state_dto().remaining, 0);
+
+        // A confirmed replay/restart of a served phrase consumes separately —
+        // but only while the countdown is live (here it is exhausted).
+        let replay = q.submit("replay", snap()).unwrap();
+        let (_s, _t) = q.install_start_signal(replay).unwrap();
+        assert!(q.set_fallback_outcome(replay, Some("local-http".to_string()), Some(true), false));
+        assert!(
+            q.fallback_serving_attempt(replay).is_some(),
+            "the provenance gate must pass for a served phrase"
+        );
+        assert_eq!(coord.consume_fallback_start(&plan), None);
+    }
+
+    /// Double-failure messages keep both diagnostics in the captured UI
+    /// language, naming the active bypass reason when the primary attempt
+    /// was intentionally skipped.
+    #[test]
+    fn double_failure_message_localization() {
+        let ru = compose_double_failure_message(
+            "ru",
+            Some("provider down"),
+            None,
+            "local",
+            "fallback error",
+        );
+        assert!(ru.contains("Основной TTS: provider down"), "{ru}");
+        assert!(ru.contains("Резерв (local)"), "{ru}");
+        assert!(ru.contains("fallback error"), "{ru}");
+
+        let ru_bypass = compose_double_failure_message(
+            "ru",
+            None,
+            Some(crate::tts_fallback::reason::PRIMARY_TIMEOUT),
+            "local",
+            "fallback error",
+        );
+        assert!(
+            ru_bypass.contains("Обход активен (primary_timeout)"),
+            "{ru_bypass}"
+        );
+
+        let en = compose_double_failure_message(
+            "en",
+            Some("provider down"),
+            None,
+            "local",
+            "fallback error",
+        );
+        assert!(en.contains("Primary TTS failed: provider down"), "{en}");
+
+        let en_bypass = compose_double_failure_message(
+            "en",
+            None,
+            Some(crate::tts_fallback::reason::PRIMARY_TIMEOUT),
+            "local",
+            "fallback error",
+        );
+        assert!(
+            en_bypass.contains("Fallback bypass active (primary_timeout)"),
+            "{en_bypass}"
+        );
     }
 
     // ── submit ──
@@ -2878,6 +4322,7 @@ mod tests {
             tts_provider: TtsProvider::Local(
                 crate::tts::local_http_server::LocalHttpServerTts::new(),
             ),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,
@@ -3618,6 +5063,7 @@ mod tests {
             tts_provider: TtsProvider::Local(
                 crate::tts::local_http_server::LocalHttpServerTts::new(),
             ),
+            fallback: None,
             preprocessor: None,
             network_settings: NetworkSettings::default(),
             accentor_runtime: None,

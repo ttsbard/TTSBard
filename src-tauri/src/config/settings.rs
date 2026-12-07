@@ -548,6 +548,10 @@ pub struct TtsSettings {
     /// and never removed by load/validate so a missing model keeps its record.
     #[serde(default)]
     pub piper_models: BTreeMap<String, PiperModelSettings>,
+    /// Universal TTS fallback mode (ROADMAP-147). Exposed to the frontend only
+    /// through the dedicated fallback commands, not through the settings DTO.
+    #[serde(default)]
+    pub fallback: TtsFallbackSettings,
 }
 
 fn default_visible_provider_ids() -> Vec<String> {
@@ -625,7 +629,92 @@ impl Default for TtsSettings {
             provider_id: None,
             visible_provider_ids: default_visible_provider_ids(),
             piper_models: BTreeMap::new(),
+            fallback: TtsFallbackSettings::default(),
         }
+    }
+}
+
+// ========== Universal TTS fallback (ROADMAP-147) ==========
+
+/// Minimal wait for one primary synthesis attempt while the fallback mode is
+/// armed, in seconds. Below this the provider's own network timeout would
+/// pre-empt the mode limit, so the attempt copy raises the provider limit.
+pub const TTS_FALLBACK_TIMEOUT_SECS_MIN: u64 = 5;
+pub const TTS_FALLBACK_TIMEOUT_SECS_MAX: u64 = 600;
+pub const TTS_FALLBACK_TIMEOUT_SECS_DEFAULT: u64 = 90;
+/// How many phrases whose playback started through the fallback consume the
+/// countdown before the next synthesis-needing phrase retries the primary.
+pub const TTS_FALLBACK_PHRASE_COUNT_MIN: u32 = 1;
+pub const TTS_FALLBACK_PHRASE_COUNT_MAX: u32 = 10;
+pub const TTS_FALLBACK_PHRASE_COUNT_DEFAULT: u32 = 5;
+
+fn default_tts_fallback_timeout_secs() -> u64 {
+    TTS_FALLBACK_TIMEOUT_SECS_DEFAULT
+}
+
+fn default_tts_fallback_phrase_count() -> u32 {
+    TTS_FALLBACK_PHRASE_COUNT_DEFAULT
+}
+
+/// Persisted settings of the universal TTS fallback mode (ROADMAP-147).
+///
+/// The mode is off by default. `provider_id` keeps the raw user choice: a
+/// selection that disappeared from the runtime catalog stays persisted and is
+/// reported as unavailable by the state DTO instead of being silently reset.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct TtsFallbackSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default = "default_tts_fallback_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_tts_fallback_phrase_count")]
+    pub phrase_count: u32,
+}
+
+impl Default for TtsFallbackSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider_id: None,
+            timeout_secs: TTS_FALLBACK_TIMEOUT_SECS_DEFAULT,
+            phrase_count: TTS_FALLBACK_PHRASE_COUNT_DEFAULT,
+        }
+    }
+}
+
+impl TtsFallbackSettings {
+    /// Range check for command input: the backend never trusts HTML min/max.
+    pub fn is_valid(&self) -> Result<(), String> {
+        if !(TTS_FALLBACK_TIMEOUT_SECS_MIN..=TTS_FALLBACK_TIMEOUT_SECS_MAX)
+            .contains(&self.timeout_secs)
+        {
+            return Err(format!(
+                "Fallback timeout_secs must be between {} and {}",
+                TTS_FALLBACK_TIMEOUT_SECS_MIN, TTS_FALLBACK_TIMEOUT_SECS_MAX
+            ));
+        }
+        if !(TTS_FALLBACK_PHRASE_COUNT_MIN..=TTS_FALLBACK_PHRASE_COUNT_MAX)
+            .contains(&self.phrase_count)
+        {
+            return Err(format!(
+                "Fallback phrase_count must be between {} and {}",
+                TTS_FALLBACK_PHRASE_COUNT_MIN, TTS_FALLBACK_PHRASE_COUNT_MAX
+            ));
+        }
+        Ok(())
+    }
+
+    /// Normalize damaged persisted values (load-time repair, VBAN-style).
+    pub fn clamped(mut self) -> Self {
+        self.timeout_secs = self
+            .timeout_secs
+            .clamp(TTS_FALLBACK_TIMEOUT_SECS_MIN, TTS_FALLBACK_TIMEOUT_SECS_MAX);
+        self.phrase_count = self
+            .phrase_count
+            .clamp(TTS_FALLBACK_PHRASE_COUNT_MIN, TTS_FALLBACK_PHRASE_COUNT_MAX);
+        self
     }
 }
 
@@ -2209,6 +2298,23 @@ impl AppSettings {
             }
         }
 
+        // Validate fallback mode numbers (ROADMAP-147): load-time repair keeps
+        // the persisted provider choice (it may legitimately point at a model
+        // that is currently undiscovered) and only clamps the numeric fields.
+        {
+            let fallback = self.tts.fallback.clone().clamped();
+            if fallback.timeout_secs != self.tts.fallback.timeout_secs
+                || fallback.phrase_count != self.tts.fallback.phrase_count
+            {
+                warn!(
+                    timeout_secs = self.tts.fallback.timeout_secs,
+                    phrase_count = self.tts.fallback.phrase_count,
+                    "clamped TTS fallback settings"
+                );
+                self.tts.fallback = fallback;
+            }
+        }
+
         // Validate update check interval (ROADMAP-141): загрузочный путь
         // нормализует повреждённое значение вместо отклонения файла.
         {
@@ -2886,6 +2992,21 @@ impl SettingsManager {
         let provider_id = provider_id.to_string();
         self.update_settings_atomically(move |settings_file| {
             settings_file.tts.piper_models.insert(provider_id, settings);
+            Ok(())
+        })
+    }
+
+    // ========== Universal TTS Fallback (ROADMAP-147) ==========
+
+    /// Atomically persist the fallback mode settings (ROADMAP-147).
+    ///
+    /// Numbers are validated here (never trust HTML limits); the provider
+    /// choice is stored verbatim — an id that is missing from the runtime
+    /// catalog stays persisted so the form can keep showing it as unavailable.
+    pub fn set_tts_fallback_settings(&self, settings: TtsFallbackSettings) -> Result<()> {
+        settings.is_valid().map_err(anyhow::Error::msg)?;
+        self.update_settings_atomically(move |settings_file| {
+            settings_file.tts.fallback = settings;
             Ok(())
         })
     }
@@ -8196,6 +8317,20 @@ mod tests {
         assert!(!json.contains("token"), "json: {}", json);
         assert!(!json.contains("instanceID"), "json: {}", json);
         assert!(!json.contains("instance_id"), "json: {}", json);
+    }
+
+    #[test]
+    fn tts_fallback_uses_new_defaults_only_when_values_are_missing() {
+        let defaults = TtsFallbackSettings::default();
+        assert_eq!((defaults.timeout_secs, defaults.phrase_count), (90, 5));
+        assert_eq!(
+            serde_json::from_str::<TtsFallbackSettings>("{}").unwrap(),
+            defaults
+        );
+
+        let saved: TtsFallbackSettings =
+            serde_json::from_str(r#"{"timeout_secs":20,"phrase_count":3}"#).unwrap();
+        assert_eq!((saved.timeout_secs, saved.phrase_count), (20, 3));
     }
 
     // ==================== Silero timing settings tests ====================

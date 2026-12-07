@@ -29,12 +29,22 @@ import {
 
 interface Props {
   activeModelId?: string | null;
+  /** Model configured as the universal fallback reserve (ROADMAP-147). */
+  fallbackModelId?: string | null;
+  /**
+   * Model actually serving synthesis through the reserve (from
+   * `active_provider_id`). Compared directly: an old job can keep a snapshot
+   * pair whose serving model differs from the assigned one.
+   */
+  activeFallbackModelId?: string | null;
   speakerDevice?: string | null;
   speakerVolume?: number;
 }
 
 const props = withDefaults(defineProps<Props>(), {
   activeModelId: null,
+  fallbackModelId: null,
+  activeFallbackModelId: null,
   speakerDevice: null,
   speakerVolume: 100,
 });
@@ -509,6 +519,7 @@ onBeforeUnmount(() => {
             :class="{
               'local-model-row--active': model.id === props.activeModelId,
               'local-model-row--focused': model.id === focusId && model.id !== props.activeModelId,
+              'local-model-row--fallback': model.id === props.activeFallbackModelId,
             }"
             @click="handleModelRowClick(model)"
           >
@@ -523,6 +534,11 @@ onBeforeUnmount(() => {
               @change="handleModelChange(model)"
             />
             <span class="local-model-name ui-choice-label">{{ model.display_name }}</span>
+            <span
+              v-if="model.id === props.activeFallbackModelId || model.id === props.fallbackModelId"
+              class="local-model-fallback-tag"
+              :class="{ 'local-model-fallback-tag--idle': model.id !== props.activeFallbackModelId }"
+            >{{ t('tts.fallback.badge') }}</span>
             <span
               class="pocket-model-language"
               :title="languageTitle(model.language)"

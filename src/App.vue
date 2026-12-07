@@ -52,6 +52,7 @@ import { convertOcrOneShotFailure } from './composables/ocrFailureNotifications'
 import { useOcrRuntimeNotifications } from './composables/useOcrRuntimeNotifications'
 import { useVbanHealthMonitor } from './composables/useVbanHealth'
 import { useVbanHealthNotifications } from './composables/useVbanHealthNotifications'
+import { useTtsFallbackNotifications } from './composables/useTtsFallbackNotifications'
 import type { ModelCategory } from './composables/useModelDownloads'
 import { TWITCH_DELIVERY_FAILED_EVENT, twitchDeliveryFailureLocaleKey } from './ipc/twitchDelivery'
 import {
@@ -179,6 +180,11 @@ useVbanHealthMonitor()
 // Global receiver-failure toasts: the alert stream plus the boot catch-up,
 // independent of any panel (ROADMAP-139).
 useVbanHealthNotifications()
+
+// Global fallback transition toasts («переключился на резерв» /
+// «основной восстановлен») on the semantic transition stream, independent
+// of the TTS panel and window focus (ROADMAP-147 follow-up).
+useTtsFallbackNotifications()
 
 useStartupNotifications(appSettings.settings)
 
@@ -694,7 +700,7 @@ onUnmounted(() => {
       <div class="app-content-wrapper">
         <Sidebar v-if="!isMinimalMode" :current-panel="currentPanel" @set-panel="setPanel" />
 
-        <main class="main-content" :class="{ 'minimal-content': isMinimalMode, 'mono-content': isMono, 'input-content': currentPanel === 'input' }">
+        <main class="main-content" :class="{ 'minimal-content': isMinimalMode, 'mono-content': isMono, 'input-content': currentPanel === 'input', 'tts-content': currentPanel === 'tts' }">
           <InputPanel ref="inputPanelRef" v-show="currentPanel === 'input'" />
           <TtsPanel v-show="currentPanel === 'tts'" />
           <AudioPanel v-show="currentPanel === 'audio'" />
@@ -1017,5 +1023,9 @@ onUnmounted(() => {
   padding-top: 8px;
   padding-left: 12px;
   padding-right: 12px;
+}
+
+.main-content.tts-content:not(.minimal-content) {
+  padding-bottom: var(--ui-section-gap);
 }
 </style>

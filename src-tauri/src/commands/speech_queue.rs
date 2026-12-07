@@ -9,7 +9,7 @@ use crate::state::AppState;
 use crate::telegram::SileroRuntimeSettings;
 use parking_lot::Mutex;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::Notify;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -71,6 +71,7 @@ fn resolve_silero_speaker(settings_voice: &str, captured: Option<&str>) -> Resul
 
 pub(crate) fn build_snapshot(
     state: &AppState,
+    fallback: Option<&crate::tts_fallback::FallbackCoordinator>,
     source: SubmissionSource,
     delivery: DeliveryPolicy,
 ) -> Result<Snapshot, String> {
@@ -108,6 +109,23 @@ pub(crate) fn build_snapshot(
     let voice = tts_provider
         .voice_identity_or_registry(&entry.id)
         .to_string();
+    // ROADMAP-147: freeze the fallback pair for this job at submit time.
+    // `None` whenever the mode is not armed for this primary — such jobs run
+    // exactly like before the feature. P0 review fix: the plan is built from
+    // the ALREADY captured registry guard (the coordinator's
+    // `snapshot_plan` would re-lock the same non-reentrant mutex and
+    // deadlock every real submit), so the primary and the fallback providers
+    // come from one atomic registry state; the generation is then stamped
+    // from the coordinator's own service mutex.
+    let fallback = fallback.and_then(|coordinator| {
+        let mut plan = crate::tts_fallback::build_fallback_plan(
+            &settings.tts.fallback,
+            &registry,
+            &settings.tts.telegram,
+        )?;
+        plan.generation = coordinator.service.config_generation();
+        Some(plan)
+    });
     drop(registry);
 
     let preprocessor = state.editor.get_preprocessor();
@@ -127,6 +145,7 @@ pub(crate) fn build_snapshot(
         audio: settings.audio,
         ai: settings.ai,
         tts_provider,
+        fallback,
         preprocessor,
         network_settings,
         accentor_runtime,
@@ -147,13 +166,21 @@ pub fn submit_speech_job(
     source: SubmissionSource,
     delivery: DeliveryPolicy,
 ) -> Result<AcceptedJob, CommandError> {
-    let snapshot = build_snapshot(state, source, delivery).map_err(|error| {
-        CommandError::new(
-            speech_contract::error_code::SNAPSHOT_UNAVAILABLE,
-            format!("Snapshot error: {error}"),
-            ipc::speech_error_code_to_retryable(speech_contract::error_code::SNAPSHOT_UNAVAILABLE),
-        )
-    })?;
+    // ROADMAP-147: the fallback coordinator supplies the configuration
+    // generation stamped into the snapshot plan.
+    let fallback = app_handle
+        .try_state::<crate::commands::tts_fallback::TtsFallbackServiceState>()
+        .map(|s| s.coordinator());
+    let snapshot =
+        build_snapshot(state, fallback.as_deref(), source, delivery).map_err(|error| {
+            CommandError::new(
+                speech_contract::error_code::SNAPSHOT_UNAVAILABLE,
+                format!("Snapshot error: {error}"),
+                ipc::speech_error_code_to_retryable(
+                    speech_contract::error_code::SNAPSHOT_UNAVAILABLE,
+                ),
+            )
+        })?;
     let mut q = queue.lock();
     let job_id = q.submit(&text, snapshot).map_err(map_submit_queue_error)?;
     let dto = q.state();
@@ -509,6 +536,7 @@ mod tests {
 
         let snapshot = build_snapshot(
             &state,
+            None,
             SubmissionSource::Editor,
             DeliveryPolicy::editor(false, false),
         )
@@ -552,6 +580,7 @@ mod tests {
 
         let snapshot = build_snapshot(
             &state,
+            None,
             SubmissionSource::Editor,
             DeliveryPolicy::editor(false, false),
         )
@@ -599,6 +628,7 @@ mod tests {
 
         let snapshot = build_snapshot(
             &state,
+            None,
             SubmissionSource::Editor,
             DeliveryPolicy::editor(false, false),
         )
@@ -610,6 +640,82 @@ mod tests {
             snapshot.ui_language, "en-GB",
             "queued snapshot must retain the language captured at submit time"
         );
+    }
+
+    /// ROADMAP-147 P0 review fix: `build_snapshot` with a coordinator must
+    /// progress with the mode enabled AND disabled. The plan is built from
+    /// the already captured registry guard (the coordinator's own
+    /// `snapshot_plan` re-locks the same non-reentrant registry mutex and
+    /// would deadlock every real submit), so the primary and fallback
+    /// providers come from one atomic registry state and the generation is
+    /// stamped from the coordinator's service mutex.
+    #[test]
+    fn build_snapshot_with_coordinator_progresses_and_stamps_generation() {
+        use crate::config::{AppSettings, TtsFallbackSettings};
+        use crate::state::AppState;
+        use crate::tts::registry::TtsProviderEntry;
+        use crate::tts::TtsProvider;
+
+        let state = AppState::new();
+        let mut settings = AppSettings::default();
+        settings.tts.telegram.current_voice_id = "baya_16".to_string();
+        settings.tts.fallback = TtsFallbackSettings {
+            enabled: true,
+            provider_id: Some("silero".to_string()),
+            timeout_secs: 20,
+            phrase_count: 3,
+        };
+        *state.settings_cache.write() = settings;
+
+        {
+            let mut registry = state.tts_registry.lock();
+            registry.add_or_replace(TtsProviderEntry {
+                id: "local-http".to_string(),
+                display_name: "Local".to_string(),
+                provider: TtsProvider::Local(
+                    crate::tts::local_http_server::LocalHttpServerTts::new(),
+                ),
+            });
+            registry.add_or_replace(TtsProviderEntry {
+                id: "silero".to_string(),
+                display_name: "Silero".to_string(),
+                provider: TtsProvider::Silero(crate::tts::silero::SileroTts::new()),
+            });
+            registry.select("local-http").unwrap();
+        }
+
+        // Shared coordinator over the SAME registry/settings arcs the
+        // snapshot builder uses — this is where the old code deadlocked.
+        let coordinator = crate::tts_fallback::FallbackCoordinator::new(
+            state.settings_cache.clone(),
+            state.tts_registry.clone(),
+        );
+        coordinator.refresh_configuration();
+
+        let snapshot = build_snapshot(
+            &state,
+            Some(&coordinator),
+            SubmissionSource::Editor,
+            DeliveryPolicy::editor(false, false),
+        )
+        .expect("submit with an armed coordinator must progress (P0: no registry re-lock)");
+        let plan = snapshot.fallback.expect("armed plan");
+        assert_eq!(plan.primary_id, "local-http");
+        assert_eq!(plan.fallback_id, "silero");
+        assert_eq!(plan.fallback_voice, "baya_16");
+        assert_eq!(plan.generation, coordinator.service.config_generation());
+
+        // Disabled mode: still progresses, no plan.
+        *state.settings_cache.write() = AppSettings::default();
+        coordinator.refresh_configuration();
+        let snapshot = build_snapshot(
+            &state,
+            Some(&coordinator),
+            SubmissionSource::Editor,
+            DeliveryPolicy::editor(false, false),
+        )
+        .expect("submit with a disabled coordinator must progress");
+        assert!(snapshot.fallback.is_none());
     }
 
     /// ROADMAP-146 follow-up: the Piper synthesis settings captured by the
@@ -645,6 +751,7 @@ mod tests {
 
         let snapshot = build_snapshot(
             &state,
+            None,
             SubmissionSource::Editor,
             DeliveryPolicy::editor(false, false),
         )

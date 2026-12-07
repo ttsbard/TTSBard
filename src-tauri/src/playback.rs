@@ -82,6 +82,15 @@ pub struct ActivityRow {
     pub last_activity_at_ms: i64,
     pub is_current: bool,
     pub can_replay: bool,
+    /// ROADMAP-147: playback of this row started through the fallback
+    /// provider. Mirrored from the JobDto only when the fallback audio was
+    /// actually handed off (`actual_provider_id` present) — a failed
+    /// fallback attempt never renders as "served by the fallback".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_used: Option<bool>,
+    /// ROADMAP-147: the fallback provider id that served this row, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actual_provider_id: Option<String>,
 }
 
 fn job_status_activity_str(
@@ -200,6 +209,17 @@ pub fn project_playback_activity(
             && (job.status == JobStatus::Completed || *pb_status == PlaybackStatus::Stopped)
             && !(is_current && *pb_status != PlaybackStatus::Stopped);
 
+        // ROADMAP-147: mirror the fallback provenance only when the fallback
+        // audio was actually handed off; a job whose fallback merely TRIED
+        // (double failure, actual_provider_id = None) stays unmarked so a
+        // failed row never renders as "served by the fallback".
+        let actual_provider_id = job.actual_provider_id.clone();
+        let fallback_used = if actual_provider_id.is_some() {
+            job.fallback_used
+        } else {
+            None
+        };
+
         rows.push(ActivityRow {
             id: job_id_str.clone(),
             job_id: Some(job_id_str.clone()),
@@ -212,6 +232,8 @@ pub fn project_playback_activity(
             last_activity_at_ms: job.last_activity_at_ms,
             is_current,
             can_replay,
+            fallback_used,
+            actual_provider_id,
         });
     }
 
@@ -245,6 +267,10 @@ pub fn project_playback_activity(
             last_activity_at_ms: *cache_ts,
             is_current,
             can_replay,
+            // Cache-only rows carry no queue job, hence no fallback
+            // provenance.
+            fallback_used: None,
+            actual_provider_id: None,
         });
     }
 
@@ -263,6 +289,13 @@ enum Cmd {
     Resume,
     Stop,
     Repeat,
+}
+
+/// ROADMAP-147: a seek-repeat counts as restarted only when at least one
+/// output actually plays again — a live local holder or a successfully
+/// started VBAN speech track.
+fn repeat_restarted_outputs(speaker_alive: bool, mic_alive: bool, vban_restarted: bool) -> bool {
+    speaker_alive || mic_alive || vban_restarted
 }
 
 struct Shared {
@@ -1053,6 +1086,32 @@ impl PlaybackManager {
                         }
                         playing = true;
                         stopped = false;
+                        // ROADMAP-147: the local repeat restarts the audio
+                        // without a fresh PlaybackStarted (external text
+                        // routing must not run twice); the fallback
+                        // countdown consumes repeats through this dedicated
+                        // confirmed-restart event instead. The event is
+                        // emitted ONLY when at least one output actually
+                        // restarted: a live local holder after play() or a
+                        // successfully started VBAN speech track — a
+                        // VBAN-only repeat whose restart failed and with no
+                        // local holders did NOT restart any audio and must
+                        // not count.
+                        let outputs_restarted = repeat_restarted_outputs(
+                            spk_holder.is_some(),
+                            mic_holder.is_some(),
+                            vban_speech.is_some(),
+                        );
+                        if outputs_restarted {
+                            if let Some(current_id) =
+                                state.read().current.as_ref().map(|p| p.id.clone())
+                            {
+                                let _ =
+                                    internal_ev.send(crate::events::AppEvent::PlaybackRepeated {
+                                        text_id: current_id,
+                                    });
+                            }
+                        }
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -2204,6 +2263,8 @@ mod tests {
             created_at_ms: last_activity_at_ms,
             last_activity_at_ms,
             source: SubmissionSource::Editor,
+            actual_provider_id: None,
+            fallback_used: None,
         }
     }
 
@@ -2224,6 +2285,89 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "11111111-1111-1111-1111-111111111111");
         assert!(rows[0].job_id.is_some());
+    }
+
+    /// ROADMAP-147 review: a VBAN-only seek-repeat whose VBAN restart failed
+    /// and without live local holders did NOT restart any output — no
+    /// PlaybackRepeated, no countdown consumption. Any single live output is
+    /// enough.
+    #[test]
+    fn repeat_restarted_outputs_requires_one_live_output() {
+        assert!(!repeat_restarted_outputs(false, false, false));
+        assert!(repeat_restarted_outputs(true, false, false));
+        assert!(repeat_restarted_outputs(false, true, false));
+        assert!(repeat_restarted_outputs(false, false, true));
+        assert!(repeat_restarted_outputs(true, true, true));
+    }
+
+    /// ROADMAP-147 review: the ActivityRow IPC projection carries the actual
+    /// fallback provenance from the JobDto — a started-through-fallback row
+    /// keeps both fields, a DOUBLE FAILURE (fallback tried, nothing served)
+    /// must never render as "served by the fallback", and cache-only rows
+    /// carry no provenance at all.
+    #[test]
+    fn project_activity_row_mirrors_fallback_provenance() {
+        // 1) Started through the fallback: both fields reach the row.
+        let mut served = job_dto(
+            "11111111-1111-1111-1111-111111111111",
+            JobStatus::Completed,
+            "hello",
+            1000,
+        );
+        served.actual_provider_id = Some("local-http".to_string());
+        served.fallback_used = Some(true);
+        let cache: Vec<(String, String, i64)> = vec![(
+            "11111111-1111-1111-1111-111111111111".into(),
+            "hello".into(),
+            1000,
+        )];
+        let rows = project_playback_activity(&[served], &cache, &None, &[], &PlaybackStatus::Idle);
+        let served_row = rows
+            .iter()
+            .find(|r| r.id == "11111111-1111-1111-1111-111111111111")
+            .expect("job row");
+        assert_eq!(
+            served_row.fallback_used,
+            Some(true),
+            "a fallback-served row renders as served by the fallback"
+        );
+        assert_eq!(served_row.actual_provider_id.as_deref(), Some("local-http"));
+
+        // 2) Double failure: the fallback TRIED (fallback_used = Some(true)
+        //    on the job) but nothing was served (actual_provider_id = None)
+        //    — the row must stay unmarked.
+        let mut double_failed = job_dto(
+            "22222222-2222-2222-2222-222222222222",
+            JobStatus::Failed,
+            "bye",
+            2000,
+        );
+        double_failed.actual_provider_id = None;
+        double_failed.fallback_used = Some(true);
+        let rows =
+            project_playback_activity(&[double_failed], &[], &None, &[], &PlaybackStatus::Idle);
+        let failed_row = &rows[0];
+        assert_eq!(
+            failed_row.fallback_used, None,
+            "a failed fallback must never render as served by the fallback"
+        );
+        assert_eq!(failed_row.actual_provider_id, None);
+
+        // 3) Cache-only row (no queue job): no provenance fields.
+        let rows = project_playback_activity(
+            &[],
+            &[(
+                "33333333-3333-3333-3333-333333333333".into(),
+                "old".into(),
+                3000,
+            )],
+            &None,
+            &[],
+            &PlaybackStatus::Idle,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].fallback_used, None);
+        assert_eq!(rows[0].actual_provider_id, None);
     }
 
     #[test]

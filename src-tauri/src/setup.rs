@@ -209,6 +209,9 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
         let worker_webview = app_state.inner().webview.clone();
         let worker_twitch = app_state.inner().twitch.clone();
         let worker_vrchat = app_state.inner().vrchat.clone();
+        let worker_fallback = app
+            .state::<crate::commands::tts_fallback::TtsFallbackServiceState>()
+            .coordinator();
         app_state.inner().runtime.spawn(async move {
             crate::speech_queue::speech_worker(
                 worker_queue,
@@ -220,6 +223,7 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
                 worker_webview,
                 worker_twitch,
                 worker_vrchat,
+                worker_fallback,
             )
             .await;
         });
@@ -485,6 +489,33 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
         }
     }
 
+    // ROADMAP-147: with every provider registered and the primary restored,
+    // initialize the fallback configuration generation and prewarm the
+    // persisted fallback model — before any window or external ingress can
+    // submit text. The countdown/probe runtime state and the prewarm are
+    // per-process memory; nothing here is persisted. The prewarm helper spawns
+    // through `tokio::spawn`, so it runs inside the existing app runtime
+    // instead of directly on the setup thread.
+    {
+        let fallback = app
+            .state::<crate::commands::tts_fallback::TtsFallbackServiceState>()
+            .coordinator();
+        // Cold start: `init_tts_provider` registers most built-ins only while
+        // they are the primary provider. The fallback selection reads the
+        // backend catalog, so configured inactive providers are registered
+        // here — after the restore above, keeping the old restore order
+        // for the primary and the missing-model case intact.
+        register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+        fallback.refresh_configuration();
+        let fallback_settings = fallback.settings();
+        app_state.inner().runtime.spawn(async move {
+            crate::commands::tts_fallback::prewarm_fallback_provider_coordinator(
+                &fallback,
+                &fallback_settings,
+            );
+        });
+    }
+
     // Initialize offline spellcheck
     init_spellcheck(app, &app_state);
 
@@ -730,6 +761,95 @@ fn init_tts_provider(
                 app_state.init_elevenlabs_tts(api_key.clone());
                 info!("ElevenLabs TTS provider registered (inactive)");
             }
+        }
+    }
+}
+
+/// Register configured built-in TTS providers that are missing from the
+/// registry so the fallback catalog keeps them across a cold start
+/// (ROADMAP-147).
+///
+/// `init_tts_provider` registers most built-ins only while they are the
+/// selected primary provider, but the fallback mode picks its provider from
+/// the backend catalog: configured OpenAI/Fish/Local HTTP/Silero must stay
+/// selectable after a restart regardless of the primary card. Entries carry
+/// the real saved values (voice, reference, URL, proxy) through the same
+/// set/init calls the primary path uses. ElevenLabs keeps its existing
+/// inactive registration in `init_tts_provider` (old settings behavior) and
+/// is not touched here. Applicability is checked before registration: a blank
+/// API key and a Silero without a configured voice never become candidates.
+/// Registration is local runtime state only — nothing here sends a request
+/// or synthesizes text.
+fn register_configured_inactive_tts_providers(
+    app_state: &AppState,
+    telegram_state: &TelegramState,
+    settings: &AppSettings,
+) {
+    let is_registered = |id: &str| app_state.tts_registry.lock().get(id).is_some();
+
+    if !is_registered("openai") {
+        if let Some(api_key) = settings
+            .tts
+            .openai
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            let api_key = api_key.to_string();
+            app_state.set_openai_api_key(Some(api_key.clone()));
+            app_state.init_openai_tts(api_key);
+            app_state.set_openai_voice(settings.tts.openai.voice.clone());
+            // Apply proxy settings respecting use_proxy flag.
+            let proxy_url = if settings.tts.openai.use_proxy {
+                settings.tts.network.proxy.proxy_url.clone()
+            } else {
+                None
+            };
+            app_state.set_openai_proxy(proxy_url);
+            info!("OpenAI TTS provider registered (configured, inactive)");
+        }
+    }
+
+    // A Silero without a configured voice cannot synthesize and must not
+    // become a fallback candidate (same rule as `resolve_silero_speaker`).
+    if !is_registered("silero") && !settings.tts.telegram.current_voice_id.trim().is_empty() {
+        app_state.init_silero_tts(Arc::clone(&telegram_state.client));
+        info!("Silero TTS provider registered (configured voice, inactive)");
+    }
+
+    if !is_registered("local-http") {
+        let url = settings.tts.local.url.clone();
+        if !url.trim().is_empty() {
+            app_state.set_local_tts_url(url.clone());
+            app_state.init_local_tts(url);
+            info!("Local HTTP TTS provider registered (inactive)");
+        }
+    }
+
+    if !is_registered("fish") {
+        if let Some(api_key) = settings
+            .tts
+            .fish
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            let api_key = api_key.to_string();
+            app_state.set_fish_audio_api_key(Some(api_key.clone()));
+            app_state.set_fish_audio_format(settings.tts.fish.format.clone());
+            app_state.set_fish_audio_temperature(settings.tts.fish.temperature);
+            app_state.set_fish_audio_sample_rate(settings.tts.fish.sample_rate);
+            app_state.init_fish_audio_tts(api_key);
+            app_state.set_fish_audio_reference_id(settings.tts.fish.reference_id.clone());
+
+            if settings.tts.fish.use_proxy {
+                if let Some(ref proxy_url) = settings.tts.network.proxy.proxy_url {
+                    app_state.set_fish_audio_proxy(Some(proxy_url.clone()));
+                }
+            }
+            info!("Fish Audio TTS provider registered (configured, inactive)");
         }
     }
 }
@@ -1959,5 +2079,144 @@ mod tests {
         assert!(!super::ocr_boot_should_start(true, false));
         assert!(!super::ocr_boot_should_start(false, true));
         assert!(!super::ocr_boot_should_start(false, false));
+    }
+
+    // ── ROADMAP-147 startup: configured inactive providers & fallback prewarm ──
+
+    #[test]
+    fn configured_inactive_builtins_are_registered_after_restore() {
+        let app_state = crate::state::AppState::new();
+        let telegram_state = crate::commands::telegram::TelegramState::new();
+        let mut settings = crate::config::AppSettings::default();
+        settings.tts.openai.api_key = Some("sk-test".to_string());
+        settings.tts.openai.voice = "nova".to_string();
+        settings.tts.openai.use_proxy = true;
+        settings.tts.network.proxy.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+        settings.tts.fish.api_key = Some("fish-key".to_string());
+        settings.tts.fish.reference_id = "ref-1".to_string();
+        settings.tts.fish.use_proxy = true;
+        settings.tts.local.url = "http://127.0.0.1:9999".to_string();
+        settings.tts.telegram.current_voice_id = "speaker-1".to_string();
+
+        // The restored primary (Silero) is already registered and selected.
+        app_state.init_silero_tts(std::sync::Arc::clone(&telegram_state.client));
+        app_state.tts_registry.lock().select("silero").unwrap();
+
+        super::register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+
+        let registry = app_state.tts_registry.lock();
+        // The active primary keeps its registration (no replacement churn)…
+        assert_eq!(
+            registry
+                .get("silero")
+                .map(|entry| entry.display_name.as_str()),
+            Some("Silero TTS")
+        );
+        // …while every other configured built-in joins the fallback catalog.
+        assert!(registry.get("openai").is_some());
+        assert!(registry.get("local-http").is_some());
+        assert!(registry.get("fish").is_some());
+        drop(registry);
+
+        // Saved values reach the runtime configuration the providers read.
+        assert_eq!(app_state.get_local_tts_url(), "http://127.0.0.1:9999");
+        let config = app_state.tts_config.read();
+        assert_eq!(config.openai_voice, "nova");
+        assert_eq!(
+            config.openai_proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(config.fish_reference_id, "ref-1");
+        assert_eq!(
+            config.fish_proxy_url.as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+    }
+
+    #[test]
+    fn blank_keys_and_unvoiced_silero_stay_out_of_the_fallback_catalog() {
+        let app_state = crate::state::AppState::new();
+        let telegram_state = crate::commands::telegram::TelegramState::new();
+        let mut settings = crate::config::AppSettings::default();
+        settings.tts.openai.api_key = Some("   ".to_string());
+        settings.tts.fish.api_key = None;
+        settings.tts.telegram.current_voice_id = String::new();
+        settings.tts.local.url = "   ".to_string();
+
+        super::register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+
+        let registry = app_state.tts_registry.lock();
+        assert!(
+            registry.get("openai").is_none(),
+            "a blank OpenAI key must not become a fallback candidate"
+        );
+        assert!(
+            registry.get("fish").is_none(),
+            "Fish without an API key must not become a fallback candidate"
+        );
+        assert!(
+            registry.get("silero").is_none(),
+            "Silero without a configured voice must not become a fallback candidate"
+        );
+        assert!(
+            registry.get("local-http").is_none(),
+            "Local HTTP without a URL must not become a fallback candidate"
+        );
+    }
+
+    #[test]
+    fn voiced_silero_and_default_local_url_are_registered_when_missing() {
+        let app_state = crate::state::AppState::new();
+        let telegram_state = crate::commands::telegram::TelegramState::new();
+        let mut settings = crate::config::AppSettings::default();
+        settings.tts.telegram.current_voice_id = "speaker-1".to_string();
+
+        super::register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+
+        let registry = app_state.tts_registry.lock();
+        assert!(registry.get("silero").is_some());
+        assert!(
+            registry.get("local-http").is_some(),
+            "the default Local HTTP URL is always configured"
+        );
+    }
+
+    #[test]
+    fn inactive_providers_take_the_global_proxy_only_with_use_proxy() {
+        let app_state = crate::state::AppState::new();
+        let telegram_state = crate::commands::telegram::TelegramState::new();
+        let mut settings = crate::config::AppSettings::default();
+        settings.tts.openai.api_key = Some("sk-test".to_string());
+        settings.tts.openai.use_proxy = false;
+        settings.tts.fish.api_key = Some("fish-key".to_string());
+        settings.tts.fish.use_proxy = false;
+        settings.tts.network.proxy.proxy_url = Some("socks5://127.0.0.1:1080".to_string());
+
+        super::register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+
+        let config = app_state.tts_config.read();
+        assert_eq!(
+            config.openai_proxy_url, None,
+            "use_proxy=false must not leak the global proxy into OpenAI"
+        );
+        assert_eq!(
+            config.fish_proxy_url, None,
+            "use_proxy=false must not leak the global proxy into Fish"
+        );
+    }
+
+    #[test]
+    fn elevenlabs_keeps_its_existing_inactive_registration_in_init_tts_provider() {
+        let app_state = crate::state::AppState::new();
+        let telegram_state = crate::commands::telegram::TelegramState::new();
+        let mut settings = crate::config::AppSettings::default();
+        settings.tts.elevenlabs.api_key = Some("el-key".to_string());
+
+        super::register_configured_inactive_tts_providers(&app_state, &telegram_state, &settings);
+
+        assert!(
+            app_state.tts_registry.lock().get("elevenlabs").is_none(),
+            "ElevenLabs is registered by init_tts_provider only; the helper must not duplicate it"
+        );
     }
 }

@@ -106,6 +106,16 @@ impl FishTts {
         self
     }
 
+    /// Cloned attempt copy with the network timeout raised to `secs`
+    /// (ROADMAP-147): the fallback mode raises the provider limit so its own
+    /// attempt limit stays the binding constraint.
+    pub fn with_synthesis_timeout_secs(mut self, secs: u64) -> Self {
+        if self.timeout_secs < secs {
+            self.timeout_secs = secs;
+        }
+        self
+    }
+
     pub fn set_reference_id(&mut self, reference_id: String) {
         self.reference_id = reference_id;
     }

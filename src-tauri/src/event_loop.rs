@@ -116,6 +116,10 @@ impl EventHandler {
                 debug!(text_id = %text_id, error = %error, "[EVENT] Playback failed");
                 self.process_playback_failed(text_id, error);
             }
+            AppEvent::PlaybackRepeated { ref text_id } => {
+                debug!(text_id = %text_id, "[EVENT] Playback repeated");
+                self.process_playback_repeated(text_id);
+            }
             AppEvent::PlaybackPaused => {
                 debug!("[EVENT] Playback paused");
             }
@@ -124,6 +128,7 @@ impl EventHandler {
             }
             AppEvent::PlaybackStopped => {
                 debug!("[EVENT] Playback stopped");
+                self.release_marker_for_current_phrase();
             }
             AppEvent::ShowPlaybackControlWindow => {
                 debug!("[EVENT] ShowPlaybackControlWindow event received");
@@ -146,15 +151,90 @@ impl EventHandler {
             if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
                 let mut q = sq.lock();
                 if q.has_job(job_id) {
+                    // ROADMAP-147 stage-1 review fix: the one-shot start
+                    // signal is fired here — directly from the branch that
+                    // applies the real start, before and independently of any
+                    // status transition — so the milestone survives an
+                    // immediate Playing→Failed flip, Skip/Retry, and a
+                    // retention-evicted Completed.
+                    let fired = q.fire_start_signal(job_id);
+                    // ROADMAP-147 stage-2 review fix: the active-fallback
+                    // marker is armed HERE, in event order, bound to the
+                    // attempt token — so a marker can never appear after its
+                    // phrase already finished (no stale marker) and a late
+                    // finish of an older attempt never unmarks a newer one.
+                    let mut marker_changed = false;
+                    let mut consumed = false;
+                    if let Some((token, fallback_id)) = q.fallback_serving_attempt(job_id) {
+                        if let Some(fb) = self
+                            .app_handle
+                            .try_state::<crate::commands::tts_fallback::TtsFallbackServiceState>(
+                        ) {
+                            marker_changed = fb.0.service.note_fallback_active(token, fallback_id);
+                            // ROADMAP-147 stage 4: hand the preparation
+                            // marker over to this attempt in event order —
+                            // the playing marker above is armed before the
+                            // preparing one is released, so the published
+                            // `active_provider_id` never blinks. The clear is
+                            // scoped to this job, so a late start event of
+                            // another phrase can never release a newer
+                            // preparation.
+                            let preparing_released =
+                                fb.0.service.clear_fallback_preparing_if(job_id);
+                            marker_changed = marker_changed || preparing_released;
+                            // ROADMAP-147 review (off-by-one fix): only the
+                            // phrases FOLLOWING the engaging one consume a
+                            // countdown unit. The per-attempt flag is set at
+                            // handoff — `true` only for a bypass cache-miss
+                            // phrase; the engaging phrase, a text-specific
+                            // fallback phrase and a primary cache hit never
+                            // consume through the first start. A confirmed
+                            // replay/restart of the same attempt (the fire is
+                            // already spent) counts as a separate consumption
+                            // instead, exactly once per start event.
+                            let consumes = if fired {
+                                q.job_consumes_countdown(job_id) == Some(true)
+                            } else {
+                                true
+                            };
+                            if consumes {
+                                if let Some(plan) = q.job_fallback_plan(job_id) {
+                                    consumed = fb.0.consume_fallback_start(&plan).is_some();
+                                }
+                            }
+                        }
+                    }
                     match q.mark_playing(job_id) {
                         Ok(()) => {
                             let dto = q.state();
                             drop(q);
                             let _ = self.app_handle.emit("speech-queue-changed", dto);
+                            if marker_changed || consumed {
+                                if let Some(fb) = self.app_handle.try_state::<
+                                    crate::commands::tts_fallback::TtsFallbackServiceState,
+                                >() {
+                                    let dto = fb.0.build_state_dto();
+                                    let _ = self.app_handle.emit(
+                                        crate::ipc::tts_fallback::STATE_CHANGED_EVENT,
+                                        dto,
+                                    );
+                                }
+                            }
                             sq.notify_one();
                         }
                         Err(e) => {
-                            debug!(error = %e, job_id = %job_id, "PlaybackStarted: invalid transition for queue job");
+                            debug!(error = %e, job_id = %job_id, fired, "PlaybackStarted: invalid transition for queue job");
+                            if marker_changed || consumed {
+                                if let Some(fb) = self.app_handle.try_state::<
+                                    crate::commands::tts_fallback::TtsFallbackServiceState,
+                                >() {
+                                    let dto = fb.0.build_state_dto();
+                                    let _ = self.app_handle.emit(
+                                        crate::ipc::tts_fallback::STATE_CHANGED_EVENT,
+                                        dto,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -164,10 +244,14 @@ impl EventHandler {
 
     /// Process PlaybackFinished — if queue job, transition Playing→Completed, then always advance.
     fn process_playback_finished(&self, text_id: &str) {
+        let mut attempt_token = None;
         if let Ok(job_id) = Uuid::parse_str(text_id) {
             if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
                 let mut q = sq.lock();
                 if q.has_job(job_id) {
+                    // Capture the attempt identity before the transition: the
+                    // retention inside mark_completed could evict the job.
+                    attempt_token = q.current_start_attempt(job_id);
                     match q.mark_completed(job_id) {
                         Ok(()) => {
                             let dto = q.state();
@@ -181,6 +265,11 @@ impl EventHandler {
                 }
             }
         }
+        // ROADMAP-147 stage-2 review fix: release the active-fallback marker
+        // only for the finished attempt's own token (a previous attempt's
+        // late finish never unmarks a newer generation's marker), and emit
+        // only when the marker actually changed.
+        self.release_fallback_active_marker(attempt_token);
         // Always advance playback (legacy behavior)
         if let Some(pb) = self.state.playback_manager.lock().as_ref() {
             pb.on_playback_finished();
@@ -190,10 +279,14 @@ impl EventHandler {
     /// Process PlaybackFailed — if queue job, transition Ready/Playing→Failed, fail-closed.
     fn process_playback_failed(&self, text_id: &str, error_msg: &str) {
         let mut notify_worker = false;
+        let mut attempt_token = None;
         if let Ok(job_id) = Uuid::parse_str(text_id) {
             if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
                 let mut q = sq.lock();
                 if q.has_job(job_id) {
+                    // Capture the attempt identity before the transition:
+                    // mark_completed-style retention could evict the job.
+                    attempt_token = q.current_start_attempt(job_id);
                     match q.fail_playback(job_id, error_msg.to_string()) {
                         Ok(()) => {
                             let dto = q.state();
@@ -214,6 +307,10 @@ impl EventHandler {
                 }
             }
         }
+        // ROADMAP-147 stage-2 review fix: a started fallback phrase that
+        // failed during playback is no longer active either; only the
+        // matching attempt token releases the marker.
+        self.release_fallback_active_marker(attempt_token);
         // Always advance playback (fail-closed, matches successful completion).
         if let Some(pb) = self.state.playback_manager.lock().as_ref() {
             pb.on_playback_finished();
@@ -223,6 +320,105 @@ impl EventHandler {
         if notify_worker {
             if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
                 sq.notify_one();
+            }
+        }
+    }
+
+    /// ROADMAP-147: release the "fallback audio is playing" marker when it
+    /// belongs to `attempt_token`, and publish the fallback state only when
+    /// something actually changed (never for every phrase while the mode is
+    /// off).
+    fn release_fallback_active_marker(&self, attempt_token: Option<u64>) {
+        let Some(token) = attempt_token else {
+            return;
+        };
+        if let Some(fb) = self
+            .app_handle
+            .try_state::<crate::commands::tts_fallback::TtsFallbackServiceState>()
+        {
+            if fb.0.service.clear_fallback_active_if(token) {
+                let dto = fb.0.build_state_dto();
+                let _ = self
+                    .app_handle
+                    .emit(crate::ipc::tts_fallback::STATE_CHANGED_EVENT, dto);
+            }
+        }
+    }
+
+    /// PlaybackStopped: the user interrupted the CURRENT phrase, so its
+    /// active-fallback marker is released by the current phrase's own
+    /// attempt token — a newer attempt's marker is never touched.
+    fn release_marker_for_current_phrase(&self) {
+        let Some(id_str) = self
+            .state
+            .playback_manager
+            .lock()
+            .as_ref()
+            .and_then(|pb| pb.current_id())
+        else {
+            return;
+        };
+        let Ok(job_id) = Uuid::parse_str(&id_str) else {
+            return;
+        };
+        if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
+            let token = {
+                let q = sq.lock();
+                q.current_start_attempt(job_id)
+            };
+            self.release_fallback_active_marker(token);
+        }
+    }
+
+    /// Process PlaybackRepeated — a confirmed local restart of the currently
+    /// playing phrase. ROADMAP-147: «Повтор» counts when the repeated audio
+    /// is the fallback audio of the CURRENT configuration while its countdown
+    /// is still running. Everything else (primary repeats, history `hist_`
+    /// ids, previews, restored phrases outside a live countdown) is a no-op,
+    /// and no external text delivery ever runs for a repeat.
+    fn process_playback_repeated(&self, text_id: &str) {
+        let Ok(job_id) = Uuid::parse_str(text_id) else {
+            // History/previews carry non-UUID ids; they never count.
+            return;
+        };
+        if let Some(sq) = self.app_handle.try_state::<SpeechQueueState>() {
+            let plan = {
+                let q = sq.lock();
+                if !q.has_job(job_id) {
+                    return;
+                }
+                // ROADMAP-147 review: the repeated audio must actually BE the
+                // fallback audio (`actual_provider_id` provenance); a primary
+                // phrase whose snapshot merely carries an armed plan never
+                // consumes the countdown on a repeat.
+                let served = q.fallback_serving_attempt(job_id).is_some();
+                let plan = q.job_fallback_plan(job_id);
+                if served {
+                    plan
+                } else {
+                    None
+                }
+            };
+            let Some(plan) = plan else {
+                // Primary-served phrase: its repeat does not touch the
+                // countdown.
+                return;
+            };
+            if let Some(fb) = self
+                .app_handle
+                .try_state::<crate::commands::tts_fallback::TtsFallbackServiceState>()
+            {
+                // consume_fallback_start is generation-gated inside: a repeat
+                // of a stale-generation phrase never consumes the live
+                // countdown, and an exhausted/probing countdown consumes
+                // nothing.
+                if fb.0.consume_fallback_start(&plan).is_some() {
+                    info!(job_id = %job_id, "TTS fallback repeat started; countdown consumed");
+                    let dto = fb.0.build_state_dto();
+                    let _ = self
+                        .app_handle
+                        .emit(crate::ipc::tts_fallback::STATE_CHANGED_EVENT, dto);
+                }
             }
         }
     }

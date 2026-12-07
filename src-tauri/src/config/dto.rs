@@ -661,6 +661,10 @@ impl From<TtsSettingsDto> for TtsSettings {
                 .into_iter()
                 .map(|(id, settings)| (id, settings.into()))
                 .collect(),
+            // ROADMAP-147: the fallback section is not part of the settings
+            // DTO (dedicated fallback commands own it); this DTO round-trip
+            // conversion (used by tests) keeps the default.
+            fallback: crate::config::settings::TtsFallbackSettings::default(),
         }
     }
 }

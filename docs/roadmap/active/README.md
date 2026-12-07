@@ -6,4 +6,4 @@ implementation plans и не задания AI-агентам.
 
 ## Текущие направления
 
-Пока активных направлений нет.
+- [ROADMAP-147 — Универсальный резерв TTS](./147-universal-tts-fallback.md) — `planned`.

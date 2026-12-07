@@ -15,6 +15,25 @@ pub mod speech {
     }
 }
 
+/// Stable IPC names for the universal TTS fallback mode (ROADMAP-147).
+pub mod tts_fallback {
+    pub const GET_STATE_COMMAND: &str = "get_tts_fallback_state";
+    pub const SET_SETTINGS_COMMAND: &str = "set_tts_fallback_settings";
+    pub const REQUEST_PROBE_COMMAND: &str = "request_tts_fallback_probe";
+    pub const STATE_CHANGED_EVENT: &str = "tts-fallback-changed";
+    /// Semantic transition event for the global notifications (ROADMAP-147
+    /// follow-up): fired only on the FIRST engagement of a bypass and on a
+    /// probe-confirmed recovery. The ordinary snapshot stream
+    /// (`tts-fallback-changed`) never carries these semantics, so the frontend
+    /// can toast without deriving transitions from state snapshots.
+    pub const TRANSITION_EVENT: &str = "tts-fallback-transition";
+
+    pub mod error_code {
+        pub const INVALID_SETTINGS: &str = "tts_fallback.invalid_settings";
+        pub const PERSISTENCE_FAILED: &str = "tts_fallback.persistence_failed";
+    }
+}
+
 /// Stable IPC names for the Twitch-only delivery vertical slice.
 pub mod twitch_delivery {
     pub const DELIVER_COMMAND: &str = "deliver_twitch_message";

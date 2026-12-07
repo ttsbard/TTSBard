@@ -21,6 +21,10 @@ export interface JobDto {
   created_at_ms: number
   last_activity_at_ms: number
   source: SubmissionSource
+  /** ROADMAP-147: provider that actually served the attempt (absent/null when the primary did). */
+  actual_provider_id?: string | null
+  /** ROADMAP-147: playback of this job started through the fallback provider. */
+  fallback_used?: boolean | null
 }
 
 export interface SpeechQueueStateDto {
@@ -63,6 +67,14 @@ function isSubmissionSource(s: unknown): s is SubmissionSource {
   return typeof s === 'string' && VALID_SOURCES.has(s)
 }
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string'
+}
+
+function isOptionalBoolean(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'boolean'
+}
+
 function isJobDto(job: unknown): job is JobDto {
   if (!job || typeof job !== 'object') return false
   const j = job as Record<string, unknown>
@@ -79,7 +91,9 @@ function isJobDto(job: unknown): job is JobDto {
     Number.isFinite(j.created_at_ms) &&
     typeof j.last_activity_at_ms === 'number' &&
     Number.isFinite(j.last_activity_at_ms) &&
-    isSubmissionSource(j.source)
+    isSubmissionSource(j.source) &&
+    isOptionalString(j.actual_provider_id) &&
+    isOptionalBoolean(j.fallback_used)
   )
 }
 
@@ -151,6 +165,8 @@ export interface ActivityRow {
   last_activity_at_ms: number
   is_current: boolean
   can_replay: boolean
+  /** ROADMAP-147: playback started through the fallback provider. */
+  fallback_used?: boolean | null
 }
 
 export interface PlaybackActivityDto {
@@ -193,8 +209,16 @@ function isActivityRow(row: unknown): row is ActivityRow {
     typeof r.last_activity_at_ms === 'number' &&
     Number.isFinite(r.last_activity_at_ms) &&
     typeof r.is_current === 'boolean' &&
-    typeof r.can_replay === 'boolean'
+    typeof r.can_replay === 'boolean' &&
+    isOptionalBoolean(r.fallback_used)
   )
+}
+
+/** True when the row's playback is known to have started through the fallback. */
+export function isFallbackUsedRow(
+  row: Pick<ActivityRow, 'fallback_used'>,
+): boolean {
+  return row.fallback_used === true
 }
 
 export function isPlaybackActivityDto(
