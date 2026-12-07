@@ -46,6 +46,18 @@ const showPhone = ref(false)
 const showApiId = ref(false)
 const showApiHash = ref(false)
 
+// Clear the local form and start fully masked. Shared by modal open and
+// retry; runs synchronously so a new showing never inherits revealed fields.
+function clearForm() {
+  showPhone.value = false
+  showApiId.value = false
+  showApiHash.value = false
+  showPassword.value = false
+  credentials.value = { phone: '', api_id: '', api_hash: '' }
+  code.value = ''
+  password.value = ''
+}
+
 // Retain the last actionable step while the backend is in `loading`, so the
 // code/password form does not flicker back to the credentials form mid-flight.
 const rememberedStep = ref<TelegramAuthActionStep>('credentials')
@@ -84,13 +96,11 @@ useModalFocus({
 })
 
 // Watch for modal open to init status
-watch(() => props.modelValue, async (isOpen) => {
+watch(() => props.modelValue, (isOpen) => {
   if (isOpen) {
-    await reset()
     rememberedStep.value = 'credentials'
-    credentials.value = { phone: '', api_id: '', api_hash: '' }
-    code.value = ''
-    password.value = ''
+    clearForm()
+    reset()
   }
 })
 
@@ -160,9 +170,7 @@ async function handleCheckPassword() {
 async function handleRetry() {
   reset()
   rememberedStep.value = 'credentials'
-  credentials.value = { phone: '', api_id: '', api_hash: '' }
-  code.value = ''
-  password.value = ''
+  clearForm()
 }
 
 async function handleSignOut() {
@@ -215,13 +223,19 @@ async function handleSignOut() {
             <div class="auth-grid">
               <label class="ui-label ui-label--secondary" for="phone">{{ t('tts.telegram.auth.phone') }}</label>
               <div class="input-with-toggle">
+                <!-- Fields stay focusable (read-only) while a request runs:
+                     disabling them would drop focus and let the modal's focus
+                     trap land on the close button, so the next Enter would
+                     cancel the connection. Data changes stay blocked by
+                     readonly; the handlers already bail out on isLoading. -->
                 <input
                   id="phone"
                   v-model="credentials.phone"
                   class="ui-input"
                   :type="showPhone ? 'tel' : 'password'"
+                  autocomplete="off"
                   placeholder="+79991234567"
-                  :disabled="isLoading"
+                  :readonly="isLoading"
                   @keypress.enter="handleRequestCode"
                 />
                 <button
@@ -244,8 +258,9 @@ async function handleSignOut() {
                   v-model="credentials.api_id"
                   class="ui-input"
                   :type="showApiId ? 'text' : 'password'"
+                  autocomplete="off"
                   placeholder="12345678"
-                  :disabled="isLoading"
+                  :readonly="isLoading"
                   @keypress.enter="handleRequestCode"
                 />
                 <button
@@ -268,8 +283,9 @@ async function handleSignOut() {
                   v-model="credentials.api_hash"
                   class="ui-input"
                   :type="showApiHash ? 'text' : 'password'"
+                  autocomplete="off"
                   :placeholder="t('tts.telegram.auth.api_hash_placeholder')"
-                  :disabled="isLoading"
+                  :readonly="isLoading"
                   @keypress.enter="handleRequestCode"
                 />
                 <button
@@ -311,7 +327,8 @@ async function handleSignOut() {
                 class="ui-input"
                 type="text"
                 placeholder="12345"
-                :disabled="isLoading"
+                autocomplete="off"
+                :readonly="isLoading"
                 @keypress.enter="handleSignIn"
               />
             </div>
@@ -344,8 +361,9 @@ async function handleSignOut() {
                   v-model="password"
                   class="ui-input"
                   :type="showPassword ? 'text' : 'password'"
+                  autocomplete="off"
                   :placeholder="t('tts.telegram.auth.password_placeholder')"
-                  :disabled="isLoading"
+                  :readonly="isLoading"
                   @keypress.enter="handleCheckPassword"
                 />
                 <button
