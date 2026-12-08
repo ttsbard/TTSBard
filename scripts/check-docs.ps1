@@ -261,7 +261,7 @@ function Test-RoadmapFiles(
     $dateFormat = 'yyyy-MM-dd'
 
     foreach ($file in Get-ChildItem -LiteralPath $directory -Filter '*.md' -File) {
-        if ($file.Name -eq 'README.md') {
+        if ($file.Name -eq 'README.md' -or $file.Name -eq 'AGENTS.md') {
             continue
         }
 
