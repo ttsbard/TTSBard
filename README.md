@@ -99,8 +99,7 @@ The idea began with a [YouTube interview](https://www.youtube.com/watch?v=O6StzI
 featuring [megubite](https://www.twitch.tv/megubite) and
 [alexxa69419](https://www.twitch.tv/alexxa69419). Watching alexxa69419 led to
 the community of streamers who communicate through TTS, including
-[pirunka_tsd](https://www.twitch.tv/pirunka_tsd),
-[weissstille](https://www.twitch.tv/weissstille) and
+[pirunka_tsd](https://www.twitch.tv/pirunka_tsd) and
 [safutara_kaino](https://www.twitch.tv/safutara_kaino).
 
 They use TTS Voice Wizard with alexxa69419's
@@ -234,7 +233,7 @@ TTSBard — Windows-приложение для общения с помощью
 
 Всё началось с [интервью на YouTube](https://www.youtube.com/watch?v=O6StzI8CCx0) с участием стримеров [megubite](https://www.twitch.tv/megubite) и [alexxa69419](https://www.twitch.tv/alexxa69419).
 
-Наблюдая за трансляциями [alexxa69419](https://www.twitch.tv/alexxa69419), глубже погрузился в тему TTS и через неё узнал о существовании целого комьюнити стримеров, общающихся с аудиторией исключительно с помощью синтеза речи: [pirunka_tsd](https://www.twitch.tv/pirunka_tsd), [weissstille](https://www.twitch.tv/weissstille), [safutara_kaino](https://www.twitch.tv/safutara_kaino).
+Наблюдая за трансляциями [alexxa69419](https://www.twitch.tv/alexxa69419), глубже погрузился в тему TTS и через неё узнал о существовании целого комьюнити стримеров, общающихся с аудиторией исключительно с помощью синтеза речи: [pirunka_tsd](https://www.twitch.tv/pirunka_tsd), [safutara_kaino](https://www.twitch.tv/safutara_kaino).
 
 Стримеры используют программу **TTS Voice Wizard** в связке с Python-скриптом [TTS-Wizard-2-Silero-Telegram-Bot](https://github.com/alexxa69420/TTS-Wizard-2-Silero-Telegram-Bot) (написанным `alexxa69419`) для интеграции с Telegram-ботом [@silero_voice_bot](https://t.me/silero_voice_bot). Также `alexxa69419` разработала вспомогательную утилиту [randompad](https://github.com/alexxa69420/randompad) — написанный с помощью нейросетей саундпад, который при нажатии одной горячей клавиши воспроизводит случайный звук из заранее заданного набора. А у [pirunka_tsd](https://www.twitch.tv/pirunka_tsd) была подсмотрена идея вывода произносимого текста прямо в OBS Studio для удобства зрителей.
 

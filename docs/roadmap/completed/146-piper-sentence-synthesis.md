@@ -167,7 +167,7 @@ espeak API сообщает терминатор клаузы отдельным
 
 ### Доказательство результата
 
-- Реальная проба WeissStille (voice ru, 22050 Гц): точный текст пользователя →
+- Реальная проба русской модели Piper (22050 Гц): точный текст пользователя →
   3 сегмента с восстановленными `,`/`.`, ровно 3 inference-запуска; memoized
   сравнение 0/500 мс на одном наборе inference outputs — разница ровно
   2 × pause_frames, обе паузы — точные нули, остальной аудиопоток совпадает
@@ -231,7 +231,7 @@ gap_count, inserted_gap_frames, post_roll, final_frames), `wav_encoded`,
 
 Проверки: целевые Piper/cache-тесты 168/0, изолированный ignored cache-probe
 (hit/miss на temp-кеше в отдельном процессе), строгий Clippy и fmt — зелёные.
-Реальный probe на WeissStille с временным `--config`-patch: exact текст →
+Реальная проба русской модели Piper с временным `--config`-patch: exact текст →
 3 сегмента, 3 inference, 2 гэпа по 11025 frames; захвачен реальный trace
 (28 строк, e2e-строки с контекстом span). Отчёт: WORK/005-verification.md,
 trace: WORK/005-probe/piper-diag-trace.log. Пересобран отдельный debug exe
@@ -298,7 +298,7 @@ Native `ReadClause` считает точку перед строчной бук
 - Целевые Piper-тесты 114 passed / 0 failed / 6 ignored; исправленные pure
   cache key тесты 3/3; fmt --check и strict Clippy `--all-targets
   -- -D warnings` — зелёные (`root-gates.json`).
-- Реальная матрица WeissStille (voice ru, 22050 Гц): 13 intended-рядов —
+- Матрица проверок русской модели Piper (22050 Гц): 13 intended-рядов —
   ровно 2 предложения с восстановленной точкой (числа/версии/домены/
   адреса/`т. е.`/оба порядка кавычек/U+0301/EN); 12 protected-рядов —
   сегментация byte-identical baseline'у; junk-входы дают 0 сегментов.
@@ -330,7 +330,7 @@ Native `ReadClause` считает точку перед строчной бук
   `Cargo.lock`. Штатный `scripts/build.ps1 -Mode debug` собрал приложение
   без временного Cargo patch.
 - Повторная независимая проверка 2026-12-03: 2943 теста Rust прошли, 14
-  пропущены при общем запуске; пробы WeissStille на разбиение и кеш отдельно
+  пропущены при общем запуске; пробы Piper на разбиение и кеш отдельно
   прошли. Также прошли 18 тестов карточки Piper, rustfmt, строгий Clippy,
   проверки IPC, настроек, переводов, контракта речи и документации.
 - В запущенной debug-сборке журнал трёх новых озвучек Leonid показал

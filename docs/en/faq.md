@@ -48,6 +48,9 @@ describe cross-privilege limits, not a confirmed diagnosis for that game.
 
 Read a failed phrase's notification, fix the cause and retry. One failed phrase
 does not cancel subsequent jobs.
+If [fallback synthesis](user/tts.md#fallback-synthesis) is enabled, check its
+status below the provider list. If both providers fail, the **Playback** window
+shows the reason for each failure.
 
 ## VTube Studio's action test works, but typing does not activate the parameter
 

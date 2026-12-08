@@ -194,6 +194,11 @@ Everywhere is listed without a “no prefix” label: absence of a prefix uses t
 tab's selected route. Icons/descriptions enumerate permitted destinations;
 disabled integrations receive nothing. Incoming routes include VRChat in
 Everywhere/No Twitch, not Voice/Voice + Twitch.
+
+Voice routes send text to the selected Twitch, WebView and VRChat destinations
+when playback starts. Cancellation or failure before playback prevents delivery
+to those destinations. **Twitch only** sends text directly.
+
 The star saves a default route for empty editors/new tabs. A successful send
 resets the tab route to that default. Delivery errors preserve text and route
 so you can correct and resend.

@@ -63,6 +63,10 @@ Combine cloud services and locally installed voices:
 
 See [provider setup and models](user/tts.md).
 
+Configure [fallback synthesis](user/tts.md#fallback-synthesis) in the TTS
+panel to keep speaking through another provider when the primary fails.
+The app tries the primary again after a set number of phrases.
+
 ## 3. Audio processing and outputs
 
 Adjust pitch, tempo and volume, preserve timbre and preview WAV/MP3 files.
