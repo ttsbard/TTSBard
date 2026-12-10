@@ -238,29 +238,35 @@ The mode is off by default.
    the settings open automatically.
 2. Pick a provider in **Reserve**. The list includes configured providers
    hidden through the `⋯` menu. The reserve uses its saved voice.
-3. Adjust **Primary timeout, s** (5–600, default 20) and **Phrases via reserve**
-   (1–10, default 3) as needed. The timeout covers the primary synthesis
-   attempt and fetching its audio.
+3. Adjust **Primary timeout, s** (5–600, default 90) and **Phrases via reserve**
+   (1–10, default 5) as needed.
+
+The fallback timeout runs from the start of the primary provider call until
+the app receives the audio, including any download. A provider may have its
+own timeout for an individual step, such as waiting for a response. If the
+provider returns an error, the app tries the reserve immediately.
 
 The selected radio button identifies the primary provider. Choose a reserve
 of a different type. If the reserve is unset, unavailable or of the same type,
 the collapsed row explains the problem. Click the row or its arrow to open
 the settings. An existing choice stays saved.
 
-If the primary provider fails, the reserve speaks the current phrase. Each
-following phrase counts down once playback starts through the reserve. The
-row shows the reason for switching and the remaining count. At zero, the next
-phrase that needs synthesis tries the primary. Use **Check primary** to bring
-that attempt forward while the count is above zero. The row shows **Checking
-the primary** during the attempt. Success restores the primary. Another
-provider failure restarts the countdown. If the provider rejects a specific
-text, the app tries the reserve for that phrase alone. Cancellation and
-audio-output failures leave the reserve inactive. Voice checks, previews and
+If the primary provider fails, the reserve speaks the current phrase. By
+default, the next five phrases count down when playback starts through the
+reserve. The **Reserve active** indicator shows the remaining count. Hover over
+it for the reason. At zero, the indicator says **Primary check from the next phrase**.
+Use the **Try primary** button (circular arrow) to bring that attempt forward
+while the count is above zero. The row shows **Checking the primary** during
+the attempt. A notification appears when the app switches to the reserve and
+when it returns to the primary. Another provider failure restarts the countdown.
+If the provider rejects a specific text, the app tries the reserve for that
+phrase alone and shows **Phrase via reserve**. Cancellation and audio-output
+failures leave the reserve inactive. Voice checks, previews and
 history replays have no effect on the countdown.
 
 While enabled and ready, the reserve card and the selected Piper or Pocket
 TTS model row show a **Reserve** badge. The card stays visible even if hidden
-through the `⋯` menu. The app highlights the reserve during synthesis and
+through the `⋯` menu. The reserve badge becomes accented during synthesis and
 playback. Disabling or reassigning it reapplies the saved visibility setting.
 
 If both providers fail, the **Playback** window shows both errors and offers

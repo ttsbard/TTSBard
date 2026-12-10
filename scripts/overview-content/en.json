@@ -19,6 +19,7 @@
       "Piper uses ready-made voice models installed on your computer. Each model is a separate voice.",
       "Pocket TTS clones a voice from a WAV clip up to 12 seconds long. It runs offline once installed and works best with short phrases (each model supports only one language, Russian or English).",
       "OpenAI, ElevenLabs, Fish Audio and a local HTTP server compatible with TTS Voice Wizard are also supported.",
+      "Fallback synthesis. If enabled, the app tries the selected reserve provider when the primary fails or times out.",
       "Adjust pitch, tempo and volume; remove noise with DeepFilterNet and process speech with an equalizer, compressor and limiter.",
       "Audio cache retains synthesized phrases: matching repeats need no synthesis wait and consume no additional TTS-service quota."
     ]},
@@ -29,7 +30,7 @@
       "Compact and Mono. Keep a compact editor with tabs or a single text field in Mono. Resize the window; its view and size are remembered.",
       "Fonts. Editor text font and size are independent of the interface.",
       "Quick inserts. Short codes expand into saved phrases and names.",
-      "Text preparation. Russian numbers become words; RUAccent places Russian stress and resolves words whose spelling is identical."
+      "Text preparation. Numbers become words in Russian or English. RUAccent places stress in Russian text."
     ]},
     {"kind":"pagebreak"},
     {"kind":"section","title":"Audio outputs","lead":"You and your conversation partners hear the speech","bullets":[
