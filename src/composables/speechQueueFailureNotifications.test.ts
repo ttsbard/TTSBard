@@ -1,6 +1,13 @@
-import { describe, it, expect } from 'vitest'
-import { collectSpeechQueueFailures } from './speechQueueFailureNotifications'
+import { describe, it, expect, beforeAll } from 'vitest'
+import { collectSpeechQueueFailures, SPEECH_QUEUE_FAILURE_MESSAGE_KEY } from './speechQueueFailureNotifications'
+import { i18n } from '../i18n'
+import ruCatalog from '../../locales/ru.json'
 import type { JobDto } from '../../src-playback/speechQueue'
+
+beforeAll(() => {
+  i18n.global.setLocaleMessage('ru', (ruCatalog as { messages: Record<string, string> }).messages)
+  ;(i18n.global.locale as unknown as { value: string }).value = 'ru'
+})
 
 function makeJob(overrides: Partial<JobDto> = {}): JobDto {
   return {
@@ -26,16 +33,18 @@ function failedJob(job_id = 'job-1', error = 'Ошибка синтеза: boom'
 }
 
 describe('collectSpeechQueueFailures', () => {
-  it('returns a notification for a first failure', () => {
+  it('returns a localized common message for a first failure and keeps the raw error', () => {
     const payload = makeDto([failedJob()])
     const { notifications, currentKeys } = collectSpeechQueueFailures(payload, new Set())
 
     expect(notifications).toHaveLength(1)
+    const localized = i18n.global.t(SPEECH_QUEUE_FAILURE_MESSAGE_KEY)
+    expect(localized).toBe('Не удалось озвучить фразу')
     expect(notifications[0]).toMatchObject({
       job_id: 'job-1',
       attempt: 1,
       error: 'Ошибка синтеза: boom',
-      message: 'Ошибка синтеза: boom',
+      message: 'Не удалось озвучить фразу',
     })
     expect(currentKeys.size).toBe(1)
   })
@@ -83,6 +92,16 @@ describe('collectSpeechQueueFailures', () => {
     const { notifications, currentKeys } = collectSpeechQueueFailures(payload, new Set())
     expect(notifications).toHaveLength(0)
     expect(currentKeys.size).toBe(0)
+  })
+
+  it('notifies again for a different job that fails with the same text', () => {
+    const first = collectSpeechQueueFailures(makeDto([failedJob('job-1', 'Ошибка синтеза: boom', 1)]), new Set())
+    expect(first.notifications).toHaveLength(1)
+
+    // A distinct key never reuses a previous one: the second job toasts too.
+    const second = collectSpeechQueueFailures(makeDto([failedJob('job-2', 'Ошибка синтеза: boom', 1)]), first.currentKeys)
+    expect(second.notifications).toHaveLength(1)
+    expect(second.notifications[0]).toMatchObject({ job_id: 'job-2' })
   })
 
   it('ignores a malformed payload and preserves the previous dedup state', () => {

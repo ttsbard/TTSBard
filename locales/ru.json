@@ -1504,6 +1504,7 @@
     "errors.speech.queue_full": "Очередь заполнена",
     "errors.speech.queue_rejected": "Запрос отклонён очередью",
     "errors.speech.twitch_only_route": "Маршрут доступен только для Twitch",
+    "errors.speech.speak_failed": "Не удалось озвучить фразу",
     "errors.twitch.empty_text": "Сообщение Twitch не должно быть пустым",
     "errors.twitch.unavailable": "Twitch не подключён",
     "errors.twitch.send_failed": "Не удалось отправить сообщение Twitch",

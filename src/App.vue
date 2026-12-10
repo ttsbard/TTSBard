@@ -540,7 +540,10 @@ onMounted(async () => {
       )
       speechQueueFailureKeys = currentKeys
       for (const notification of notifications) {
-        showError(notification.message)
+        // The toast carries the fixed localized phrase; the provider-specific
+        // error goes to the frontend debug log exactly once, here.
+        debugError('[App] Speech job failed:', notification.error)
+        showError(notification.message, { logToConsole: false })
       }
     }),
   ).catch((e) => {
@@ -729,7 +732,7 @@ onUnmounted(() => {
       <MinimalModeButton :minimal="isMinimalMode" :busy="isModeBusy" @toggle="handleToggleMinimalMode" />
 
       <!-- Global error toasts -->
-      <ErrorToasts />
+      <ErrorToasts :compact="isMinimalMode && !isMono" :mono="isMono" />
     </template>
 
     <!-- In-app update install progress (ROADMAP-141, stage 2): rendered at the

@@ -1504,6 +1504,7 @@
     "errors.speech.queue_full": "Queue is full",
     "errors.speech.queue_rejected": "Request rejected by queue",
     "errors.speech.twitch_only_route": "Route available for Twitch only",
+    "errors.speech.speak_failed": "Could not speak the phrase",
     "errors.twitch.empty_text": "Twitch message must not be empty",
     "errors.twitch.unavailable": "Twitch is not connected",
     "errors.twitch.send_failed": "Failed to send Twitch message",

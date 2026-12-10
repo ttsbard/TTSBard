@@ -1,4 +1,13 @@
 import { isSpeechQueueStateDto, type JobDto } from '../../src-playback/speechQueue'
+import { t } from '../i18n'
+
+/**
+ * Fixed locale text for the global toast of a terminally failed speech job.
+ * The provider-specific `job.error` keeps living in the queue DTO and the
+ * diagnostic log; the global notification stays short and localized instead
+ * of surfacing raw provider text from any provider.
+ */
+export const SPEECH_QUEUE_FAILURE_MESSAGE_KEY = 'errors.speech.speak_failed'
 
 export interface SpeechQueueFailureNotification {
   job_id: string
@@ -21,6 +30,11 @@ function buildFailureKey(job: Pick<JobDto, 'job_id' | 'attempt' | 'error'>): Spe
 /**
  * Pure diff of a `speech-queue-changed` payload against the previously seen
  * failure keys. Returns only newly failed jobs with a non-empty error.
+ *
+ * The toast text is the fixed localized phrase, never the raw job error: a
+ * successful fallback attempt after a primary failure never puts the job into
+ * the failed state on the backend, so no extra toast is produced for it, and
+ * deduplication is keyed by `(job_id, attempt, error)`.
  *
  * On a malformed payload no notifications are produced and the previous
  * deduplication state is preserved unchanged.
@@ -45,7 +59,7 @@ export function collectSpeechQueueFailures(
         job_id: job.job_id,
         attempt: job.attempt,
         error: job.error,
-        message: job.error,
+        message: t(SPEECH_QUEUE_FAILURE_MESSAGE_KEY),
       })
     }
   }
