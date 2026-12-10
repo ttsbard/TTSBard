@@ -83,6 +83,17 @@ pub struct UpdateStateRecord {
     /// panel again.
     #[serde(default)]
     pub dismissed_version: Option<String>,
+    /// Confirmed updater-artifact availability for `last_release`, recorded by
+    /// the artifact probe: `Some(true)` — a probe found the matching NSIS
+    /// installer and signature for exactly this release version, `Some(false)`
+    /// — a probe proved them missing, `None` — never confirmed, including
+    /// legacy files written before this field existed (they keep the existing
+    /// probe-on-read behavior). The flag restores the «Обновить» button right
+    /// after a restart, without waiting for a fresh network probe. It is never
+    /// attached to a release other than the stored `last_release`, and a check
+    /// that finds a different release resets it.
+    #[serde(default)]
+    pub install_available: Option<bool>,
 }
 
 /// Persistence owner of [`UpdateStateRecord`].
@@ -302,6 +313,64 @@ mod tests {
             healed.last_check_at.as_deref(),
             Some("2026-11-18T10:00:00Z")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A legacy state file written before the `install_available` field
+    /// existed loads without it: the missing key defaults to `None` (the
+    /// existing probe-on-read behavior), and every other field stays intact.
+    #[test]
+    fn legacy_state_file_without_install_flag_loads_as_none() {
+        let dir = temp_state_dir("legacy-flag");
+        let state_dir = dir.join("updates");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        // The exact shape an older version persisted: no install flag key.
+        std::fs::write(
+            state_dir.join(STATE_FILE_NAME),
+            r#"{
+  "last_release": {
+    "version": "1.9.0",
+    "name": "TTSBard 1.9.0",
+    "notes": "What is new",
+    "url": "https://github.com/ttsbard/TTSBard/releases/tag/v1.9.0",
+    "published_at": "2026-11-16T08:00:00Z"
+  },
+  "last_check_at": "2026-11-18T09:00:00Z",
+  "last_attempt_at": "2026-11-18T09:00:00Z",
+  "last_attempt_error": null,
+  "dismissed_version": null
+}"#,
+        )
+        .unwrap();
+        let store = UpdateStateStore::with_state_dir(state_dir.clone());
+
+        let record = store.load();
+        assert_eq!(
+            record.last_release.as_ref().map(|r| r.version.as_str()),
+            Some("1.9.0"),
+            "the legacy release is intact"
+        );
+        assert_eq!(
+            record.install_available, None,
+            "the missing flag reads as never confirmed"
+        );
+
+        // The next transaction preserves the untouched flag (None) alongside
+        // the mutated fields.
+        store
+            .update(|state| state.last_attempt_at = Some("2026-11-19T10:00:00Z".to_string()))
+            .unwrap();
+        assert_eq!(store.load().install_available, None);
+
+        // The flag survives a roundtrip once written, including across store
+        // instances (the restart seam).
+        let writer = UpdateStateStore::with_state_dir(state_dir);
+        writer
+            .update(|state| state.install_available = Some(true))
+            .unwrap();
+        let reloaded = UpdateStateStore::with_state_dir(writer.resolved_dir().unwrap());
+        assert_eq!(reloaded.load().install_available, Some(true));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

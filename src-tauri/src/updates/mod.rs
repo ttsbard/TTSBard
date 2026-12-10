@@ -136,8 +136,13 @@ pub struct UpdateStatusDto {
     pub check_interval_days: u32,
     /// Version whose update panel the user closed.
     pub dismissed_version: Option<String>,
-    /// The app has an updater public key, runs from its NSIS install directory,
-    /// and the latest release contains the matching installer and signature.
+    /// The app has an updater public key, runs from its NSIS install
+    /// directory, the known release is strictly newer, and the matching
+    /// installer and signature are confirmed available — by a probe of this
+    /// process or by the confirmation persisted next to the release in
+    /// `updates/state.json`, so a restart shows the button before the next
+    /// probe. Installation itself always re-fetches the release, re-downloads
+    /// the installer and re-verifies the signature.
     pub install_available: bool,
 }
 
@@ -433,12 +438,12 @@ pub fn current_version() -> &'static str {
 
 /// Build the full status DTO from the persisted schedule (settings.json) plus
 /// the persisted check state of the current data root (`updates/state.json`:
-/// attempt outcome, check time, the stored release, the dismissed version)
-/// and the install capability. The in-memory attempt record applies only
-/// when it was produced under the current root's state file; the persisted
-/// record of the same file is the fallback, so the card always reflects one
-/// root. `update_available` is derived here so the UI never repeats the
-/// SemVer comparison.
+/// attempt outcome, check time, the stored release, the dismissed version,
+/// the confirmed install availability) and the install capability. The
+/// in-memory attempt record applies only when it was produced under the
+/// current root's state file; the persisted record of the same file is the
+/// fallback, so the card always reflects one root. `update_available` is
+/// derived here so the UI never repeats the SemVer comparison.
 pub fn status_snapshot(
     settings_manager: &SettingsManager,
     state: &UpdatesState,
@@ -466,6 +471,19 @@ pub fn status_snapshot(
         .as_ref()
         .filter(|_| update_available)
         .map(|release| release.version.clone());
+    // The «Обновить» button needs the capability and a strictly newer release
+    // (`latest_version` is `Some` exactly then). The artifact confirmation
+    // comes from this process's probe when one has finished — a confirmed
+    // result here wins even over a stale persisted flag — or from the flag
+    // persisted next to the release by a previous process, so a restart
+    // restores the button right away, before any network probe (a legacy
+    // state file without the flag keeps the existing probe-on-read behavior).
+    let install_available = latest_version.is_some()
+        && install.ready()
+        && match install.confirmed_probe(latest_version.as_deref()) {
+            Some(confirmed) => confirmed,
+            None => persisted.install_available == Some(true),
+        };
     UpdateStatusDto {
         current_version: current_version().to_string(),
         update_available,
@@ -478,7 +496,7 @@ pub fn status_snapshot(
         periodic_check_enabled: updates.periodic_check_enabled,
         check_interval_days: updates.check_interval_days,
         dismissed_version: state.dismissed_version(persisted.dismissed_version),
-        install_available: install.install_available_for(latest_version.as_deref()),
+        install_available,
     }
 }
 
@@ -1500,6 +1518,240 @@ mod tests {
         assert_eq!(
             status.latest.as_ref().map(|r| r.version.as_str()),
             Some(next_version.as_str())
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The targeted regression: a release whose signed installer was
+    /// confirmed keeps the «Обновить» button available right after a restart,
+    /// from the saved status alone — a fresh runtime state plus a reloaded
+    /// manager (no probe, no network) restores `install_available` from the
+    /// flag persisted next to the release. Every guard stays: the updater/NSIS
+    /// capability, the strictly-newer release condition, the panel dismissal
+    /// (independent of the button), and a network failure of a later check
+    /// cannot erase the previously confirmed presence.
+    #[test]
+    fn persisted_install_flag_restores_button_after_restart() {
+        let dir = temp_config_dir("install-flag-restart");
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let current = parse_version(current_version()).expect("current app version is valid");
+        let next_version = semver::Version::new(current.major + 1, 0, 0).to_string();
+
+        // Process 1: a check found the release and the probe confirmed the
+        // signed installer; the confirmation was persisted next to it.
+        manager
+            .set_updates_check_result(
+                "2026-12-10T08:00:00Z".to_string(),
+                sample_release(&next_version),
+            )
+            .unwrap();
+        manager
+            .set_updates_install_available_in(None, &next_version, true)
+            .unwrap();
+
+        // Process 2 (restart): fresh runtime and install state, nothing
+        // in memory, no network access at all.
+        let reloaded = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let fresh_state = UpdatesState::new();
+        let status = status_snapshot(&reloaded, &fresh_state, &install::InstallState::new(true));
+        assert!(
+            status.install_available,
+            "the button is available right after the restart"
+        );
+        assert!(
+            status.update_available,
+            "the newer-version condition is preserved"
+        );
+        assert_eq!(
+            status.latest.as_ref().map(|r| r.version.as_str()),
+            Some(next_version.as_str()),
+            "the release itself is restored as before"
+        );
+
+        // The capability gate is unchanged: without the updater key/NSIS
+        // capability the persisted flag never shows the button.
+        let status = status_snapshot(&reloaded, &fresh_state, &install::InstallState::new(false));
+        assert!(!status.install_available, "no capability, no button");
+
+        // A network failure of a later check must not erase the previously
+        // confirmed presence: the failure path touches only the attempt
+        // record.
+        reloaded
+            .set_updates_attempt_failure_in(None, "2026-12-10T09:00:00Z".to_string(), "network")
+            .unwrap();
+        let status = status_snapshot(&reloaded, &fresh_state, &install::InstallState::new(true));
+        assert!(
+            status.install_available,
+            "a failed check keeps the confirmed presence"
+        );
+        assert_eq!(
+            status.last_attempt_error.as_deref(),
+            Some("network"),
+            "the failure itself is still reported"
+        );
+
+        // The panel dismissal is independent of the button: dismissing hides
+        // the panel for the version, the button stays available.
+        reloaded
+            .set_updates_dismissed_version(Some(next_version.clone()))
+            .unwrap();
+        let status = status_snapshot(&reloaded, &fresh_state, &install::InstallState::new(true));
+        assert_eq!(
+            status.dismissed_version.as_deref(),
+            Some(next_version.as_str())
+        );
+        assert!(
+            status.install_available,
+            "the dismissal must not hide the button"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The persisted confirmation is bound to the stored release version: a
+    /// re-check of the same release keeps it, a check that finds a different
+    /// release resets it (the button waits for a fresh probe confirmation),
+    /// and a release that is not newer hides the button even with a stored
+    /// confirmation. A confirmed in-memory probe shows the button even while
+    /// the persisted flag is unset — the route legacy state files (and reset
+    /// flags) keep using.
+    #[test]
+    fn install_flag_stays_with_its_release_version() {
+        let dir = temp_config_dir("install-flag-version");
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let state = UpdatesState::new();
+        let install = install::InstallState::new(true);
+        let current = parse_version(current_version()).expect("current app version is valid");
+        let v1 = semver::Version::new(current.major + 1, 0, 0).to_string();
+        let v2 = semver::Version::new(current.major + 2, 0, 0).to_string();
+
+        manager
+            .set_updates_check_result("2026-12-10T08:00:00Z".to_string(), sample_release(&v1))
+            .unwrap();
+        manager
+            .set_updates_install_available_in(None, &v1, true)
+            .unwrap();
+
+        // A re-check of the same release keeps the confirmation.
+        manager
+            .set_updates_check_result("2026-12-10T09:00:00Z".to_string(), sample_release(&v1))
+            .unwrap();
+        assert_eq!(
+            manager.get_update_state().install_available,
+            Some(true),
+            "the same release keeps the confirmed availability"
+        );
+
+        // A different found release resets the flag: the confirmation never
+        // carries across versions.
+        manager
+            .set_updates_check_result("2026-12-10T10:00:00Z".to_string(), sample_release(&v2))
+            .unwrap();
+        assert_eq!(
+            manager.get_update_state().install_available,
+            None,
+            "a new release resets the flag"
+        );
+        let status = status_snapshot(&manager, &state, &install);
+        assert!(
+            status.update_available,
+            "the new release is still strictly newer"
+        );
+        assert!(
+            !status.install_available,
+            "the button waits for the fresh release's probe"
+        );
+
+        // A probe confirming the new release restores the button and
+        // persists the flag for it.
+        install.finish_artifact_probe(
+            v2.clone(),
+            manager.update_state_dir(),
+            &manager,
+            &state,
+            install::ArtifactProbe::Available,
+            |_status| {},
+        );
+        assert!(
+            status_snapshot(&manager, &state, &install).install_available,
+            "the fresh confirmation shows the button"
+        );
+        assert_eq!(
+            manager.get_update_state().install_available,
+            Some(true),
+            "the fresh confirmation is persisted"
+        );
+
+        // A confirmation for another version must not attach to the stored
+        // release: a probe completing for a version the state file does not
+        // store leaves the flag untouched.
+        manager
+            .set_updates_check_result("2026-12-10T11:00:00Z".to_string(), sample_release(&v1))
+            .unwrap();
+        assert_eq!(
+            manager.get_update_state().install_available,
+            None,
+            "back to v1, the v2 confirmation does not follow"
+        );
+        install.finish_artifact_probe(
+            v2.clone(),
+            manager.update_state_dir(),
+            &manager,
+            &state,
+            install::ArtifactProbe::Available,
+            |_status| {},
+        );
+        assert_eq!(
+            manager.get_update_state().install_available,
+            None,
+            "a probe for a different release never writes the flag"
+        );
+
+        // The in-memory confirmation still applies: the button shows for the
+        // probed-in-this-process release even with the persisted flag unset —
+        // the route a legacy state file (no flag at all) keeps using. Here
+        // the probe persistence is aimed at a foreign directory, leaving the
+        // real state file's flag unset on purpose.
+        let foreign_dir = dir.join("foreign-root").join("updates");
+        install.finish_artifact_probe(
+            v1.clone(),
+            Some(foreign_dir),
+            &manager,
+            &state,
+            install::ArtifactProbe::Available,
+            |_status| {},
+        );
+        assert_eq!(
+            manager.get_update_state().install_available,
+            None,
+            "the foreign write must not touch this root's file"
+        );
+        let status = status_snapshot(&manager, &state, &install);
+        assert!(
+            status.install_available,
+            "the in-memory confirmation shows the button without the persisted flag"
+        );
+        // ...and the strictly-newer condition gates it: a not-newer stored
+        // release hides the button even with a stored confirmation.
+        manager
+            .set_updates_check_result_in(
+                manager.update_state_dir().as_deref(),
+                "2026-12-10T12:00:00Z".to_string(),
+                sample_release("0.0.1"),
+            )
+            .unwrap();
+        manager
+            .set_updates_install_available_in(manager.update_state_dir().as_deref(), "0.0.1", true)
+            .unwrap();
+        assert_eq!(
+            manager.get_update_state().install_available,
+            Some(true),
+            "the confirmation for the old release is stored"
+        );
+        assert!(
+            !status_snapshot(&manager, &state, &install).install_available,
+            "a release that is not newer never shows the button"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

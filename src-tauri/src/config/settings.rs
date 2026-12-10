@@ -4328,6 +4328,7 @@ impl SettingsManager {
         checked_at: String,
         release: UpdateRelease,
     ) -> Result<()> {
+        let new_version = release.version.clone();
         let store;
         let target = match dir {
             Some(dir) => {
@@ -4337,10 +4338,23 @@ impl SettingsManager {
             None => &*self.update_state,
         };
         target.update(move |state| {
+            // The confirmed-install flag belongs to the stored release only:
+            // a different found release resets it, so the confirmation never
+            // carries across versions. A re-check of the same release keeps
+            // the previous confirmation, and a failed attempt (the other
+            // write path) never touches the flag at all — a network failure
+            // cannot erase the previously confirmed presence.
+            let version_changed = state
+                .last_release
+                .as_ref()
+                .is_none_or(|stored| stored.version != new_version);
             state.last_check_at = Some(checked_at.clone());
             state.last_release = Some(release);
             state.last_attempt_at = Some(checked_at);
             state.last_attempt_error = None;
+            if version_changed {
+                state.install_available = None;
+            }
         })
     }
 
@@ -4382,6 +4396,42 @@ impl SettingsManager {
         target.update(move |state| {
             state.last_attempt_at = Some(attempted_at);
             state.last_attempt_error = Some(code);
+        })
+    }
+
+    /// Persist the confirmed updater-artifact availability (the «Обновить»
+    /// button restored right after a restart, without a fresh network probe)
+    /// next to the stored release, as one atomic read-modify-write of the
+    /// update state file. The write applies only when the stored release is
+    /// exactly `version`: a check completing concurrently with the probe
+    /// stores a different release, and the confirmation must never attach to
+    /// it (or carry across versions). A confirmed `false` is stored too, so a
+    /// proven-missing artifact stays hidden after restarts; a transient
+    /// transport failure is never persisted (the caller skips the write), so
+    /// it cannot erase the previously confirmed presence.
+    pub fn set_updates_install_available_in(
+        &self,
+        dir: Option<&Path>,
+        version: &str,
+        available: bool,
+    ) -> Result<()> {
+        let version = version.to_string();
+        let store;
+        let target = match dir {
+            Some(dir) => {
+                store = crate::updates::state::UpdateStateStore::with_state_dir(dir.to_path_buf());
+                &store
+            }
+            None => &*self.update_state,
+        };
+        target.update(move |state| {
+            if state
+                .last_release
+                .as_ref()
+                .is_some_and(|stored| stored.version == version)
+            {
+                state.install_available = Some(available);
+            }
         })
     }
 

@@ -16,13 +16,20 @@
 //! token under the same lock, making a cancel-vs-finish race deterministic.
 //!
 //! Installing requires a configured updater public key, an NSIS installation,
-//! and a matching installer and signature in the release assets.
+//! and a matching installer and signature in the release assets. A *confirmed*
+//! probe result is persisted next to the stored release in
+//! `updates/state.json` (see [`crate::updates::state::UpdateStateRecord`]), so
+//! after a restart the «Обновить» button is available right away from the
+//! saved status, before the next probe — while the installation itself always
+//! re-fetches the release, re-downloads the installer and re-verifies the
+//! signature.
 //!
 //!
 //! Commands live in [`crate::commands::updates`]; progress travels through
 //! the [`UPDATE_INSTALL_PROGRESS_EVENT`] wire event.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Serialize;
@@ -237,7 +244,9 @@ pub fn nsis_install_detected() -> bool {
 /// Only `Available` enables the «Обновить» button: a transport failure or a
 /// not-yet-probed version leaves the button hidden until the artifact is
 /// confirmed (releases published before the updater need the manual GitHub
-/// route anyway).
+/// route anyway). A confirmed result (`Available`/`Missing`) is also
+/// persisted next to the stored release, so `Available` keeps the button
+/// available right after a restart; `Unknown` is never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArtifactProbe {
     Unknown,
@@ -326,21 +335,24 @@ impl InstallState {
         self.broadcast_order.lock().expect("broadcast order lock")
     }
 
-    /// `true` when the «Обновить» button may be shown for the given release
-    /// version: the capability is present and the updater artifact is
-    /// *confirmed* available (a completed probe returned `Available`). No
-    /// probe yet, a transport failure (`Unknown`) and a proven-missing
-    /// release all keep the button hidden — the manual GitHub route stays
-    /// for those.
-    pub fn install_available_for(&self, version: Option<&str>) -> bool {
-        if !self.ready() {
-            return false;
-        }
-        let Some(version) = version else {
-            return false;
-        };
+    /// The confirmed in-memory probe result for the given release version:
+    /// `Some(true)` — a probe confirmed the signed installer and signature,
+    /// `Some(false)` — a probe proved them missing, `None` — no probe has
+    /// finished for this version yet (including a transport failure, which is
+    /// never recorded). The status snapshot combines this with the
+    /// confirmation persisted next to the stored release (see
+    /// [`crate::updates::state::UpdateStateRecord::install_available`]): a
+    /// finished probe here wins even over a stale persisted flag, and the
+    /// persisted flag fills the gap before this process's first confirmed
+    /// probe.
+    pub(crate) fn confirmed_probe(&self, version: Option<&str>) -> Option<bool> {
+        let version = version?;
         let probes = self.probes.lock().expect("artifact probes lock");
-        probes.get(version) == Some(&ArtifactProbe::Available)
+        match probes.get(version) {
+            Some(ArtifactProbe::Available) => Some(true),
+            Some(ArtifactProbe::Missing) => Some(false),
+            _ => None,
+        }
     }
 
     /// Spawn the signed asset probe for the announced release until a
@@ -349,9 +361,10 @@ impl InstallState {
     /// initiator, so a probe that ended with a transient transport failure
     /// (`Unknown`) is re-requested on the next refresh instead of being
     /// wedged forever. A definitive result (`Available`/`Missing`) is final
-    /// for the version and, on success, re-broadcasts the refreshed status
-    /// snapshot so the card flips the button without waiting for the next
-    /// check.
+    /// for the version, is persisted next to the stored release (so a restart
+    /// restores the button without this probe) and, on success, re-broadcasts
+    /// the refreshed status snapshot so the card flips the button without
+    /// waiting for the next check.
     pub fn ensure_artifact_probe(
         self: &Arc<Self>,
         app: &AppHandle,
@@ -373,11 +386,23 @@ impl InstallState {
         let install = Arc::clone(self);
         let updates = Arc::clone(updates);
         let settings_manager = settings_manager.clone();
+        // Pin the state directory at the probe's start: the confirmed result
+        // is persisted into exactly this root's state file, so a «Данные
+        // программы» switch while the probe runs cannot move the confirmation
+        // into another root (mirroring the pinned `check_dir` of a check).
+        let state_dir = settings_manager.update_state_dir();
         tauri::async_runtime::spawn(async move {
             let probe = probe_signed_installer(&version).await;
-            install.finish_artifact_probe(version, &settings_manager, &updates, probe, |status| {
-                let _ = app.emit(crate::updates::UPDATE_STATUS_CHANGED_EVENT, &status);
-            });
+            install.finish_artifact_probe(
+                version,
+                state_dir,
+                &settings_manager,
+                &updates,
+                probe,
+                |status| {
+                    let _ = app.emit(crate::updates::UPDATE_STATUS_CHANGED_EVENT, &status);
+                },
+            );
         });
     }
 
@@ -401,16 +426,26 @@ impl InstallState {
     }
 
     /// Commit one finished probe. A confirmed result is stored under the
-    /// version and re-broadcast through a fresh status snapshot so the card
-    /// flips the button; the snapshot is built and emitted while holding the
-    /// broadcast-order mutex, so a probe finishing concurrently can never
-    /// publish an early status over this result. A transient `Unknown` is
-    /// neither stored nor broadcast — the button stays hidden (it was hidden
-    /// before) and a fresh request of the same version stays possible for the
-    /// next initiator (explicit check, status read, scheduled loop).
+    /// version, persisted next to the stored release in the pinned state
+    /// directory (`state_dir`, captured at the probe's start — see
+    /// [`Self::ensure_artifact_probe`]), and re-broadcast through a fresh
+    /// status snapshot so the card flips the button; the snapshot is built
+    /// and emitted while holding the broadcast-order mutex, so a probe
+    /// finishing concurrently can never publish an early status over this
+    /// result. The persistence is best effort (a failed write only costs the
+    /// restart shortcut, never this session's button), goes to the pinned
+    /// root only, and applies only when the stored release is exactly this
+    /// version — a check completing concurrently stores a different release
+    /// and the confirmation never attaches to it. A transient `Unknown` is
+    /// neither stored nor broadcast nor persisted — the button stays hidden
+    /// (it was hidden before), a fresh request of the same version stays
+    /// possible for the next initiator (explicit check, status read,
+    /// scheduled loop), and a network failure cannot erase the previously
+    /// confirmed presence.
     pub(crate) fn finish_artifact_probe<E>(
         &self,
         version: String,
+        state_dir: Option<PathBuf>,
         settings_manager: &SettingsManager,
         updates: &crate::updates::UpdatesState,
         probe: ArtifactProbe,
@@ -423,6 +458,17 @@ impl InstallState {
                 .lock()
                 .expect("artifact probes lock")
                 .insert(version.clone(), probe);
+            if let Err(error) = settings_manager.set_updates_install_available_in(
+                state_dir.as_deref(),
+                &version,
+                probe == ArtifactProbe::Available,
+            ) {
+                warn!(
+                    error = %error,
+                    version = %version,
+                    "Failed to persist the confirmed updater artifact availability"
+                );
+            }
         }
         self.probing
             .lock()
@@ -792,41 +838,43 @@ mod tests {
         assert_eq!(updater_public_key(&config), Some("example-key"));
     }
 
-    /// The install button requires a *confirmed* updater artifact: no probe,
-    /// a transport failure (`Unknown`) and a proven-missing release all hide
-    /// it; only an explicit `Available` shows it, and ready=false hides it
-    /// everywhere.
+    /// The in-memory probe record only reflects *confirmed* results: no
+    /// probe yet, a transport failure (`Unknown`) leave it unset; a
+    /// proven-missing release records `false` and a confirmed artifact
+    /// records `true`. The button predicate itself (capability + newer
+    /// version + confirmation) is covered by the status snapshot tests in
+    /// `crate::updates`.
     #[test]
-    fn install_available_requires_confirmed_artifact() {
+    fn confirmed_probe_reflects_only_confirmed_results() {
         let state = InstallState::new(false);
-        assert!(!state.install_available_for(Some("1.9.0")));
-        assert!(!state.install_available_for(None));
+        assert_eq!(state.confirmed_probe(Some("1.9.0")), None);
+        assert_eq!(state.confirmed_probe(None), None);
 
         let ready = InstallState::new(true);
-        // No probe yet: hidden until confirmed.
-        assert!(!ready.install_available_for(Some("1.9.0")));
-        assert!(!ready.install_available_for(None));
-        // Transport failure: still hidden.
+        // No probe yet: unset until confirmed.
+        assert_eq!(ready.confirmed_probe(Some("1.9.0")), None);
+        assert_eq!(ready.confirmed_probe(None), None);
+        // Transport failure: still unset.
         ready
             .probes
             .lock()
             .expect("artifact probes lock")
             .insert("1.8.0".to_string(), ArtifactProbe::Unknown);
-        assert!(!ready.install_available_for(Some("1.8.0")));
-        // Proven missing: hidden.
+        assert_eq!(ready.confirmed_probe(Some("1.8.0")), None);
+        // Proven missing: a confirmed `false`.
         ready
             .probes
             .lock()
             .expect("artifact probes lock")
             .insert("1.7.0".to_string(), ArtifactProbe::Missing);
-        assert!(!ready.install_available_for(Some("1.7.0")));
-        // Confirmed available: the only visible case.
+        assert_eq!(ready.confirmed_probe(Some("1.7.0")), Some(false));
+        // Confirmed available: a confirmed `true`.
         ready
             .probes
             .lock()
             .expect("artifact probes lock")
             .insert("1.9.0".to_string(), ArtifactProbe::Available);
-        assert!(ready.install_available_for(Some("1.9.0")));
+        assert_eq!(ready.confirmed_probe(Some("1.9.0")), Some(true));
     }
 
     /// Single-flight, cancellation and freeze semantics:
@@ -929,6 +977,7 @@ mod tests {
 
     // ============ artifact probe retry and ordering (race fix) ============
 
+    use crate::updates::status_snapshot;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
@@ -962,18 +1011,24 @@ mod tests {
     /// A transient `Unknown` must leave the version re-requestable: the next
     /// initiator (explicit check, status read, scheduled loop) probes the
     /// same version again, a later confirmed result lands and is broadcast,
-    /// and only a *confirmed* result becomes final.
+    /// and only a *confirmed* result becomes final (in memory and in
+    /// `updates/state.json` — so a restart restores the button without a
+    /// fresh probe). A transport failure never touches the persisted flag,
+    /// and a proven-missing artifact persists `false`.
     #[test]
     fn unknown_probe_is_retried_and_a_confirmed_result_is_final() {
         let (manager, dir) = probe_settings_manager("retry");
         let updates = crate::updates::UpdatesState::new();
         let install = InstallState::new(true);
+        let state_dir = manager.update_state_dir();
         let broadcasts = AtomicUsize::new(0);
 
-        // First probe fails transiently: nothing stored, nothing broadcast.
+        // First probe fails transiently: nothing stored, nothing broadcast,
+        // nothing persisted.
         assert!(install.begin_probe("9.9.9"), "the first request starts");
         install.finish_artifact_probe(
             "9.9.9".to_string(),
+            state_dir.clone(),
             &manager,
             &updates,
             ArtifactProbe::Unknown,
@@ -991,8 +1046,13 @@ mod tests {
             "an Unknown is not stored as a confirmed result"
         );
         assert!(
-            !install.install_available_for(Some("9.9.9")),
+            !status_snapshot(&manager, &updates, &install).install_available,
             "the button stays hidden until confirmed"
+        );
+        assert_eq!(
+            manager.get_update_state().install_available,
+            None,
+            "a transport failure is never persisted"
         );
 
         // The next initiator probes the same version again.
@@ -1002,6 +1062,7 @@ mod tests {
         );
         install.finish_artifact_probe(
             "9.9.9".to_string(),
+            state_dir.clone(),
             &manager,
             &updates,
             ArtifactProbe::Available,
@@ -1014,12 +1075,56 @@ mod tests {
             1,
             "the confirmed result is broadcast"
         );
-        assert!(install.install_available_for(Some("9.9.9")));
+        assert!(
+            status_snapshot(&manager, &updates, &install).install_available,
+            "the confirmed result shows the button"
+        );
+        assert_eq!(
+            manager.get_update_state().install_available,
+            Some(true),
+            "the confirmed result is persisted next to the stored release"
+        );
 
         // A confirmed result is final for the version.
         assert!(
             !install.begin_probe("9.9.9"),
             "a confirmed result must not be re-probed"
+        );
+
+        // A restarted process (fresh manager and install state) restores the
+        // button from the saved status alone, before any probe.
+        let reloaded = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let fresh_updates = crate::updates::UpdatesState::new();
+        let fresh_install = InstallState::new(true);
+        let status = status_snapshot(&reloaded, &fresh_updates, &fresh_install);
+        assert!(
+            status.install_available,
+            "the persisted confirmation restores the button after a restart"
+        );
+        assert!(
+            status.update_available,
+            "the newer-version condition is preserved"
+        );
+
+        // A later probe proving the artifacts missing hides the button again
+        // and corrects the persisted flag (confirmed `false`).
+        assert!(fresh_install.begin_probe("9.9.9"), "the re-probe starts");
+        fresh_install.finish_artifact_probe(
+            "9.9.9".to_string(),
+            reloaded.update_state_dir(),
+            &reloaded,
+            &fresh_updates,
+            ArtifactProbe::Missing,
+            |_status| {},
+        );
+        assert!(
+            !status_snapshot(&reloaded, &fresh_updates, &fresh_install).install_available,
+            "a proven-missing artifact hides the button"
+        );
+        assert_eq!(
+            reloaded.get_update_state().install_available,
+            Some(false),
+            "the confirmed missing result is persisted too"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1042,6 +1147,7 @@ mod tests {
 
         install.finish_artifact_probe(
             "9.9.9".to_string(),
+            manager.update_state_dir(),
             &manager,
             &updates,
             ArtifactProbe::Unknown,
@@ -1071,9 +1177,11 @@ mod tests {
         let install_a = std::sync::Arc::clone(&install);
         let manager_a = manager.clone();
         let updates_a = std::sync::Arc::clone(&updates);
+        let state_dir = manager.update_state_dir();
         let probe_a = std::thread::spawn(move || {
             install_a.finish_artifact_probe(
                 "9.9.9".to_string(),
+                state_dir,
                 &manager_a,
                 &updates_a,
                 ArtifactProbe::Available,
@@ -1088,6 +1196,8 @@ mod tests {
             .expect("probe A entered its emit");
 
         // Probe B finishes while A holds the mutex: it must not emit yet.
+        // Its version differs from the stored release, so it must not touch
+        // the persisted flag either.
         let (b_emitted, b_emitted_rx) = std::sync::mpsc::channel();
         let install_b = std::sync::Arc::clone(&install);
         let manager_b = manager.clone();
@@ -1095,6 +1205,7 @@ mod tests {
         let probe_b = std::thread::spawn(move || {
             install_b.finish_artifact_probe(
                 "9.9.8".to_string(),
+                None,
                 &manager_b,
                 &updates_b,
                 ArtifactProbe::Available,
