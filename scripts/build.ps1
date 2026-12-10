@@ -213,43 +213,43 @@ $env:CARGO_TARGET_DIR = $targetDir
 
 # --- Разрешение RustBinDir ---------------------------------------------------
 
-$rustBinDir = $null
+$resolvedRustBinDir = $null
 
 if ($PSBoundParameters.ContainsKey('RustBinDir')) {
     if ([string]::IsNullOrEmpty($RustBinDir)) {
         Write-Err 'RustBinDir parameter is empty.'
         exit 1
     }
-    $rustBinDir = Resolve-Absolute (Expand-EnvRefs $RustBinDir)
+    $resolvedRustBinDir = Resolve-Absolute (Expand-EnvRefs $RustBinDir)
 } elseif (Test-Path 'Env:TTSBARD_RUST_BIN_DIR') {
     $envVal = $env:TTSBARD_RUST_BIN_DIR
     if ([string]::IsNullOrEmpty($envVal)) {
         Write-Err 'TTSBARD_RUST_BIN_DIR environment variable is empty.'
         exit 1
     }
-    $rustBinDir = Resolve-Absolute (Expand-EnvRefs $envVal)
+    $resolvedRustBinDir = Resolve-Absolute (Expand-EnvRefs $envVal)
 } elseif ($configData -and $configData.ContainsKey('RustBinDir') -and $null -ne $configData['RustBinDir']) {
     $cfgVal = $configData['RustBinDir']
     if ([string]::IsNullOrEmpty($cfgVal)) {
         Write-Err 'RustBinDir in config file is empty.'
         exit 1
     }
-    $rustBinDir = Resolve-Absolute (Expand-EnvRefs $cfgVal)
+    $resolvedRustBinDir = Resolve-Absolute (Expand-EnvRefs $cfgVal)
 }
 
-if ($rustBinDir) {
-    if (-not (Test-Path $rustBinDir -PathType Container)) {
-        Write-Err "RustBinDir does not exist or is not a directory: $rustBinDir"
+if ($resolvedRustBinDir) {
+    if (-not (Test-Path $resolvedRustBinDir -PathType Container)) {
+        Write-Err "RustBinDir does not exist or is not a directory: $resolvedRustBinDir"
         exit 1
     }
     $currentPath = $env:PATH
     $pathSeparator = ';'
     $entries = $currentPath -split $pathSeparator
-    $rustBinNormalized = $rustBinDir.TrimEnd('\')
+    $rustBinNormalized = $resolvedRustBinDir.TrimEnd('\')
     $otherEntries = @($entries | Where-Object {
         $_ -and $_.TrimEnd('\') -ne $rustBinNormalized
     })
-    $env:PATH = (@($rustBinDir) + $otherEntries) -join $pathSeparator
+    $env:PATH = (@($resolvedRustBinDir) + $otherEntries) -join $pathSeparator
 }
 
 # --- Информация о конфигурации -----------------------------------------------
@@ -260,7 +260,7 @@ Write-Step "TTSBard build — mode: $modeLabel"
 Write-Step "Repo: $repoRoot"
 if ($configLoaded) { Write-Step "Config file: $configFilePath" }
 Write-Step "Cargo target: $targetDir"
-if ($rustBinDir) { Write-Step "Rust bin: $rustBinDir" }
+if ($resolvedRustBinDir) { Write-Step "Rust bin: $resolvedRustBinDir" }
 
 # --- Проверка окружения ------------------------------------------------------
 Write-Step "Checking toolchain..."
