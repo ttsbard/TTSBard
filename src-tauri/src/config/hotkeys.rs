@@ -2770,8 +2770,10 @@ mod tests {
         );
 
         // Старый профиль с нечитаемым именем: нормализованное сравнение имён.
-        let mut legacy = HotkeySettings::default();
-        legacy.main_window = hotkey(vec![HotkeyModifier::Ctrl], "F15");
+        let legacy = HotkeySettings {
+            main_window: hotkey(vec![HotkeyModifier::Ctrl], "F15"),
+            ..HotkeySettings::default()
+        };
         assert_eq!(
             legacy
                 .find_contract_conflicts(

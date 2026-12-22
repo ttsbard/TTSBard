@@ -23,8 +23,8 @@
 //! worker, never in a keyboard hook or a shortcut callback.
 
 use crate::config::{
-    is_managed_sound_path, managed_sound_file_name, same_combination, EditorHotkeySettings,
-    Hotkey, HotkeySettings, LabSettings, SettingsManager, TurnTakingSettings, VirtualPttSettings,
+    is_managed_sound_path, managed_sound_file_name, same_combination, EditorHotkeySettings, Hotkey,
+    HotkeySettings, LabSettings, SettingsManager, TurnTakingSettings, VirtualPttSettings,
     MANAGED_SOUNDS_DIR,
 };
 use crate::playback::{EnqueueOutcome, PlaybackManager, TURN_TAKING_CLIP_ID_PREFIX};
@@ -1523,29 +1523,25 @@ mod tests {
 
         // Выключенный владелец сочетания не занимает.
         hotkeys.sound_panel.enabled = false;
-        assert!(
-            ptt_output_conflict_error(
-                &hotkeys,
-                &InterceptSettings::default(),
-                &ptt_candidate(
-                    vec![
-                        crate::config::HotkeyModifier::Ctrl,
-                        crate::config::HotkeyModifier::Shift,
-                    ],
-                    "F2",
-                ),
-            )
-            .is_none()
-        );
+        assert!(ptt_output_conflict_error(
+            &hotkeys,
+            &InterceptSettings::default(),
+            &ptt_candidate(
+                vec![
+                    crate::config::HotkeyModifier::Ctrl,
+                    crate::config::HotkeyModifier::Shift,
+                ],
+                "F2",
+            ),
+        )
+        .is_none());
         // Пустая клавиша PTT (не назначено) ни с чем не пересекается.
-        assert!(
-            ptt_output_conflict_error(
-                &hotkeys,
-                &intercept_with_key("F13"),
-                &ptt_candidate(vec![], ""),
-            )
-            .is_none()
-        );
+        assert!(ptt_output_conflict_error(
+            &hotkeys,
+            &intercept_with_key("F13"),
+            &ptt_candidate(vec![], ""),
+        )
+        .is_none());
     }
 
     /// Гейт проверки изменения PTT: выключенная секция и неизменная включённая
@@ -1587,13 +1583,10 @@ mod tests {
             hotkey: stored.hotkey.clone(),
             release_delay_ms: 0,
         };
-        assert!(validate_virtual_ptt_change(
-            &stored_enabled,
-            &incoming_same,
-            &hotkeys,
-            &intercept
-        )
-        .is_ok());
+        assert!(
+            validate_virtual_ptt_change(&stored_enabled, &incoming_same, &hotkeys, &intercept)
+                .is_ok()
+        );
 
         // Выключенная секция ничего не занимает.
         let incoming_disabled = VirtualPttSettings {
@@ -1601,13 +1594,9 @@ mod tests {
             hotkey: stored.hotkey.clone(),
             release_delay_ms: 0,
         };
-        assert!(validate_virtual_ptt_change(
-            &stored,
-            &incoming_disabled,
-            &hotkeys,
-            &intercept
-        )
-        .is_ok());
+        assert!(
+            validate_virtual_ptt_change(&stored, &incoming_disabled, &hotkeys, &intercept).is_ok()
+        );
     }
 
     /// Громкость из payload санитизируется, как и при прямом сохранении.

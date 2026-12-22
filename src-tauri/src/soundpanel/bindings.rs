@@ -619,11 +619,7 @@ pub fn set_intercept_binding(
 }
 
 /// Повторное сохранение той же пары «клавиша → действие» по тому же ключу.
-fn intercept_resaves_same_binding(
-    intercept: &InterceptSettings,
-    key: &str,
-    action: &str,
-) -> bool {
+fn intercept_resaves_same_binding(intercept: &InterceptSettings, key: &str, action: &str) -> bool {
     intercept
         .bindings
         .iter()
@@ -932,8 +928,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        assert!(intercept_resaves_same_binding(&intercept, "NUMPAD1", "action_a"));
-        assert!(!intercept_resaves_same_binding(&intercept, "NUMPAD1", "action_b"));
-        assert!(!intercept_resaves_same_binding(&intercept, "NUMPAD2", "action_a"));
+        assert!(intercept_resaves_same_binding(
+            &intercept, "NUMPAD1", "action_a"
+        ));
+        assert!(!intercept_resaves_same_binding(
+            &intercept, "NUMPAD1", "action_b"
+        ));
+        assert!(!intercept_resaves_same_binding(
+            &intercept, "NUMPAD2", "action_a"
+        ));
     }
 }

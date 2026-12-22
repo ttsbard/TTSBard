@@ -277,9 +277,11 @@ mod win_impl {
         }
         let u16_len = (byte_len as usize) / 2;
         let wide: Vec<u16> = buf
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .take(u16_len)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         let trimmed = wide.split(|&c| c == 0).next().unwrap_or(&[]);
         Ok(Some(String::from_utf16_lossy(trimmed)))

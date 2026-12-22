@@ -715,13 +715,11 @@ impl OcrService {
             return Ok(());
         }
 
-        if let Err(message) = register(new_hotkey) {
-            // The new combination is refused: the old binding stays live and
-            // the owner truth is unchanged. The status is left as it is so a
-            // later rebind attempt stays possible; the caller reports the
-            // failure.
-            return Err(message);
-        }
+        // The new combination is refused: the old binding stays live and
+        // the owner truth is unchanged. The status is left as it is so a
+        // later rebind attempt stays possible; the caller reports the
+        // failure.
+        register(new_hotkey)?;
 
         if let Some(old) = &old_hotkey {
             if let Err(error) = unregister(old) {
@@ -3106,7 +3104,10 @@ mod tests {
         );
         assert_eq!(service.registered_hotkey(), Some(old));
         assert_eq!(service.status(), OcrStatus::Ready);
-        assert!(published.is_empty(), "no status is published: {published:?}");
+        assert!(
+            published.is_empty(),
+            "no status is published: {published:?}"
+        );
     }
 
     /// An `Error` WITH a held binding (a failed rebind that kept the old

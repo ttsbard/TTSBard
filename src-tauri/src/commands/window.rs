@@ -1,6 +1,6 @@
 use crate::config::{
     is_main_window_local_action, same_combination, validate_new_assignment, AssignmentRejection,
-    AssignmentScope, ConflictOwner, ConflictView, CompactView, EditorHotkeySettings, Hotkey,
+    AssignmentScope, CompactView, ConflictOwner, ConflictView, EditorHotkeySettings, Hotkey,
     HotkeySettings, SettingsManager, Theme, WindowsManager,
 };
 use crate::playback_window::update_playback_appearance;
@@ -1702,7 +1702,10 @@ pub async fn reset_editor_hotkey(
                 )
                 .map_or(Ok(()), Err)
             },
-            |_snapshot| mgr.reset_editor_hotkey(&coordinated_action).map_err(|e| e.to_string()),
+            |_snapshot| {
+                mgr.reset_editor_hotkey(&coordinated_action)
+                    .map_err(|e| e.to_string())
+            },
         )
     })
     .await
@@ -3104,10 +3107,7 @@ mod tests {
     #[test]
     fn assignment_rejections_carry_stable_codes() {
         let cases: [(AssignmentRejection, &str); 5] = [
-            (
-                AssignmentRejection::UnknownKey,
-                "hotkey_reject_unknown_key",
-            ),
+            (AssignmentRejection::UnknownKey, "hotkey_reject_unknown_key"),
             (
                 AssignmentRejection::NumLockForbidden,
                 "hotkey_reject_numlock",
@@ -3136,18 +3136,12 @@ mod tests {
     /// сторона модификаторов не важны. Новая комбинация проверяется.
     #[test]
     fn assignment_validation_preserves_legacy_same_combination() {
-        let stored = plain_hotkey(
-            vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
-            "F5",
-        );
+        let stored = plain_hotkey(vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift], "F5");
 
         // Та же комбинация с другим порядком модификаторов — legacy.
         assert!(assignment_validation_error(
             AssignmentScope::Global,
-            &plain_hotkey(
-                vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl],
-                "F5",
-            ),
+            &plain_hotkey(vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl], "F5",),
             Some(&stored),
             "playback_stop",
         )
@@ -3161,7 +3155,10 @@ mod tests {
             "playback_stop",
         )
         .expect("bare F5 is a new assignment now");
-        assert!(error.starts_with("hotkey_reject_bare_function_key|"), "{error}");
+        assert!(
+            error.starts_with("hotkey_reject_bare_function_key|"),
+            "{error}"
+        );
 
         // Без хранимого значения (новый слот) правила применяются всегда.
         assert!(assignment_validation_error(
@@ -3248,10 +3245,12 @@ mod tests {
     #[test]
     fn contract_conflict_error_reports_saved_intercept_binding() {
         let mut intercept = InterceptSettings::default();
-        intercept.bindings.push(crate::soundpanel::intercept::InterceptBinding {
-            key: "F13".to_string(),
-            action: "show_main_window".to_string(),
-        });
+        intercept
+            .bindings
+            .push(crate::soundpanel::intercept::InterceptBinding {
+                key: "F13".to_string(),
+                action: "show_main_window".to_string(),
+            });
 
         let candidate = plain_hotkey(vec![HotkeyModifier::Ctrl, HotkeyModifier::Alt], "F13");
         let error = contract_conflict_error(

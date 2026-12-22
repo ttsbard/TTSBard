@@ -382,9 +382,9 @@ pub(crate) fn find_intercept_global_conflict(
         .iter()
         .copied()
         .find(|&name| {
-            hotkeys.get_global_by_name(name).is_some_and(|binding| {
-                binding.enabled && key_vk_code(&binding.key) == Some(vk)
-            })
+            hotkeys
+                .get_global_by_name(name)
+                .is_some_and(|binding| binding.enabled && key_vk_code(&binding.key) == Some(vk))
         })
 }
 
@@ -1117,10 +1117,12 @@ mod tests {
 
     #[test]
     fn roadmap_152_cross_area_intercept_conflicts_detect_non_numpad_and_vk_aliases() {
-        let mut hotkeys = HotkeySettings::default();
-        hotkeys.main_window = global_hotkey(vec![HotkeyModifier::Ctrl], "F1");
-        hotkeys.ocr_capture = global_hotkey(vec![HotkeyModifier::Alt], "A");
-        hotkeys.sound_panel = global_hotkey(vec![], "F2");
+        let mut hotkeys = HotkeySettings {
+            main_window: global_hotkey(vec![HotkeyModifier::Ctrl], "F1"),
+            ocr_capture: global_hotkey(vec![HotkeyModifier::Alt], "A"),
+            sound_panel: global_hotkey(vec![], "F2"),
+            ..HotkeySettings::default()
+        };
         hotkeys.sound_panel.enabled = false;
 
         // Enabled global F1 conflicts with intercept F1 regardless of modifiers.

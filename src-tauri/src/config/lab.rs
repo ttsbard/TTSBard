@@ -209,7 +209,9 @@ impl VirtualPttSettings {
     /// Defensive clamp for persisted values: a hand-edited profile must not
     /// produce a meaningless release delay.
     pub fn sanitized(mut self) -> Self {
-        self.release_delay_ms = self.release_delay_ms.min(crate::virtual_ptt::RELEASE_DELAY_MS_MAX);
+        self.release_delay_ms = self
+            .release_delay_ms
+            .min(crate::virtual_ptt::RELEASE_DELAY_MS_MAX);
         self
     }
 
@@ -347,10 +349,7 @@ mod tests {
             2000
         );
         settings.virtual_ptt.release_delay_ms = 0;
-        assert_eq!(
-            settings.clone().sanitized().virtual_ptt.release_delay_ms,
-            0
-        );
+        assert_eq!(settings.clone().sanitized().virtual_ptt.release_delay_ms, 0);
         settings.virtual_ptt.release_delay_ms = 123;
         assert_eq!(settings.sanitized().virtual_ptt.release_delay_ms, 123);
     }

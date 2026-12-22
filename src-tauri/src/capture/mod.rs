@@ -196,12 +196,19 @@ impl KeyPairing {
     }
 
     fn observe_armed(&mut self, vk: u32, down: bool) {
-        if down { self.preheld.insert(vk); }
-        else { self.on_up(vk); }
+        if down {
+            self.preheld.insert(vk);
+        } else {
+            self.on_up(vk);
+        }
     }
 
     fn drain(&mut self, vk: u32, down: bool) -> bool {
-        if down { self.swallowed.contains(&vk) } else { self.on_up(vk) }
+        if down {
+            self.swallowed.contains(&vk)
+        } else {
+            self.on_up(vk)
+        }
     }
 
     /// Moves keys whose press the app itself consumed — the game never saw
@@ -279,8 +286,12 @@ impl Session {
 
     fn expiry_reason(&self, now: Instant) -> Option<AbortReason> {
         match self.phase {
-            Phase::Armed if now.duration_since(self.armed_at) >= ACK_TIMEOUT => Some(AbortReason::AckTimeout),
-            Phase::Swallowing if now.duration_since(self.last_heartbeat) >= HEARTBEAT_TIMEOUT => Some(AbortReason::HeartbeatExpired),
+            Phase::Armed if now.duration_since(self.armed_at) >= ACK_TIMEOUT => {
+                Some(AbortReason::AckTimeout)
+            }
+            Phase::Swallowing if now.duration_since(self.last_heartbeat) >= HEARTBEAT_TIMEOUT => {
+                Some(AbortReason::HeartbeatExpired)
+            }
             _ => None,
         }
     }
@@ -365,7 +376,9 @@ pub fn initialize(app_handle: AppHandle) {
                 owner.send_heartbeat_probe();
                 std::thread::sleep(MONITOR_INTERVAL);
             });
-        controller.monitor_ready.store(result.is_ok(), Ordering::Release);
+        controller
+            .monitor_ready
+            .store(result.is_ok(), Ordering::Release);
         if let Err(error) = result {
             warn!(%error, "No-focus watchdog unavailable; capture disabled");
         }
@@ -448,14 +461,25 @@ pub fn arm_for_target(
     }
     let app_state = app_handle.state::<crate::state::AppState>();
     *app_state.previous_foreground_hwnd.lock() = Some(target_hwnd);
-    let cancel_binding = app_state.settings_cache.read().hotkeys.no_focus_capture.clone();
+    let cancel_binding = app_state
+        .settings_cache
+        .read()
+        .hotkeys
+        .no_focus_capture
+        .clone();
     let mut cancel_keys = HashSet::new();
     if let Some(panel) = app_handle.try_state::<crate::soundpanel::SoundPanelState>() {
         let intercept = panel.get_intercept();
         if intercept.enabled {
             for vk in 8..=254 {
-                if let Some(name) = crate::soundpanel::intercept::vk_to_name_for_mode(vk, intercept.allow_any_key) {
-                    if intercept.bindings.iter().any(|b| b.key == name && b.action == "no_focus_capture") {
+                if let Some(name) =
+                    crate::soundpanel::intercept::vk_to_name_for_mode(vk, intercept.allow_any_key)
+                {
+                    if intercept
+                        .bindings
+                        .iter()
+                        .any(|b| b.key == name && b.action == "no_focus_capture")
+                    {
                         cancel_keys.insert(vk);
                     }
                 }
@@ -544,7 +568,10 @@ pub fn arm_for_target(
 
     info!(
         session_id,
-        editor_visible, target_active = platform::is_foreground(target_hwnd), layout_id, "No-focus capture armed (waiting for frontend ACK)"
+        editor_visible,
+        target_active = platform::is_foreground(target_hwnd),
+        layout_id,
+        "No-focus capture armed (waiting for frontend ACK)"
     );
     Ok(session_id)
 }
@@ -645,7 +672,9 @@ pub fn stop(session_id: u64, reason: AbortReason) -> Result<(), String> {
             session.abort_reason = Some(reason);
         }
         Phase::Draining => {
-            if reason == AbortReason::Cancelled && session.abort_reason == Some(AbortReason::ForegroundLost) {
+            if reason == AbortReason::Cancelled
+                && session.abort_reason == Some(AbortReason::ForegroundLost)
+            {
                 session.abort_reason = Some(reason);
             }
         }
@@ -657,8 +686,12 @@ impl CaptureController {
     fn send_heartbeat_probe(&self) {
         let id = {
             let mut inner = self.inner.lock();
-            let Some(session) = inner.session.as_mut() else { return };
-            if session.phase != Phase::Swallowing || session.last_probe.elapsed() < HEARTBEAT_INTERVAL {
+            let Some(session) = inner.session.as_mut() else {
+                return;
+            };
+            if session.phase != Phase::Swallowing
+                || session.last_probe.elapsed() < HEARTBEAT_INTERVAL
+            {
                 return;
             }
             session.last_probe = Instant::now();
@@ -682,19 +715,20 @@ impl CaptureController {
             };
 
             match session.phase {
-                Phase::Armed => {
-                    session.abort_reason.or_else(|| session.expiry_reason(now))
-                }
+                Phase::Armed => session.abort_reason.or_else(|| session.expiry_reason(now)),
                 Phase::Swallowing => {
-                    let reason = session.abort_reason.or_else(|| session.expiry_reason(now)).or_else(|| {
-                        if !platform::is_window_valid(session.target_hwnd) {
-                            Some(AbortReason::TargetClosed)
-                        } else if !platform::is_foreground(session.target_hwnd) {
-                            Some(AbortReason::ForegroundLost)
-                        } else {
-                            None
-                        }
-                    });
+                    let reason = session
+                        .abort_reason
+                        .or_else(|| session.expiry_reason(now))
+                        .or_else(|| {
+                            if !platform::is_window_valid(session.target_hwnd) {
+                                Some(AbortReason::TargetClosed)
+                            } else if !platform::is_foreground(session.target_hwnd) {
+                                Some(AbortReason::ForegroundLost)
+                            } else {
+                                None
+                            }
+                        });
                     if let Some(reason) = reason {
                         session.phase = Phase::Draining;
                         session.draining_since = Some(now);
@@ -711,14 +745,13 @@ impl CaptureController {
                         .map(|started| now.duration_since(started) >= DRAIN_TIMEOUT)
                         .unwrap_or(true);
                     if drained || expired {
-                        session
-                            .abort_reason
-                            .or(Some(AbortReason::Cancelled))
+                        session.abort_reason.or(Some(AbortReason::Cancelled))
                     } else {
                         None
                     }
                 }
-            }.map(|reason| (session.id, reason))
+            }
+            .map(|reason| (session.id, reason))
         };
 
         if let Some((id, reason)) = decision {
@@ -795,16 +828,21 @@ impl CaptureController {
         let (initial_layout, initial_caps, initial_keys, cancel_binding, cancel_keys) = {
             let inner = self.inner.lock();
             match inner.session.as_ref() {
-                Some(session) if session.id == session_id => {
-                    (session.layout_hkl, session.caps_lock, session.pairing.down_keys(),
-                     session.cancel_binding.clone(), session.cancel_keys.clone())
-                }
+                Some(session) if session.id == session_id => (
+                    session.layout_hkl,
+                    session.caps_lock,
+                    session.pairing.down_keys(),
+                    session.cancel_binding.clone(),
+                    session.cancel_keys.clone(),
+                ),
                 _ => return,
             }
         };
 
         let mut translator = Translator::new(initial_layout, initial_caps);
-        for vk in initial_keys { translator.update_modifiers(vk, true); }
+        for vk in initial_keys {
+            translator.update_modifiers(vk, true);
+        }
         while let Ok(event) = receiver.recv() {
             let translated = translator.translate(&event);
             let cancel = cancel_decision(&cancel_binding, &cancel_keys, &event, &translator);
@@ -824,7 +862,11 @@ impl CaptureController {
                     session.layout_hkl = translator.layout_hkl;
                     session.layout_id = translator.layout_id;
                     session.layout_name = translator.layout_name.clone();
-                    debug!(session_id, layout_id = session.layout_id, "No-focus session layout switched");
+                    debug!(
+                        session_id,
+                        layout_id = session.layout_id,
+                        "No-focus session layout switched"
+                    );
                 }
                 if translator.caps_changed {
                     translator.caps_changed = false;
@@ -886,11 +928,18 @@ pub fn handle_keyboard_hook(vk: u32, scan: u32, flags: u32, message: u32) -> boo
     match session.phase {
         Phase::Armed => {
             session.pairing.observe_armed(vk, down);
-            if !session.queue.push(RawKeyEvent { vk, scan, flags, down, repeat: false, forward: false }) {
+            if !session.queue.push(RawKeyEvent {
+                vk,
+                scan,
+                flags,
+                down,
+                repeat: false,
+                forward: false,
+            }) {
                 session.abort_reason = Some(AbortReason::QueueOverflow);
             }
             false
-        },
+        }
         Phase::Draining => {
             // Consume only the tail of keys whose down we swallowed. New
             // presses already belong to the game and must keep their releases.
@@ -905,7 +954,8 @@ pub fn handle_keyboard_hook(vk: u32, scan: u32, flags: u32, message: u32) -> boo
             }
 
             if down {
-                let already_down = session.pairing.swallowed.contains(&vk) || session.pairing.preheld.contains(&vk);
+                let already_down = session.pairing.swallowed.contains(&vk)
+                    || session.pairing.preheld.contains(&vk);
                 let (swallow, newly) = session.pairing.on_down(vk);
                 {
                     let repeat = already_down;
@@ -1003,22 +1053,33 @@ impl Translator {
 
         self.update_modifiers(vk, event.down);
 
-        if event.down && !event.repeat {
-            if vk == platform::VK_CAPITAL {
-                self.caps_lock = !self.caps_lock;
-                self.caps_changed = true;
-                return None;
-            }
+        if event.down && !event.repeat && vk == platform::VK_CAPITAL {
+            self.caps_lock = !self.caps_lock;
+            self.caps_changed = true;
+            return None;
         }
-        if !event.forward && event.down { return None; }
+        if !event.forward && event.down {
+            return None;
+        }
 
         if event.down && !event.repeat {
-            let layout_combo = (((matches!(vk, platform::VK_SHIFT | platform::VK_LSHIFT | platform::VK_RSHIFT) && was_alt)
+            let layout_combo = (((matches!(
+                vk,
+                platform::VK_SHIFT | platform::VK_LSHIFT | platform::VK_RSHIFT
+            ) && was_alt)
                 || (matches!(vk, platform::VK_MENU | platform::VK_LMENU) && was_shift))
-                    && !self.ctrl && !self.right_alt)
-                || (((matches!(vk, platform::VK_SHIFT | platform::VK_LSHIFT | platform::VK_RSHIFT) && was_ctrl)
-                    || (matches!(vk, platform::VK_CONTROL | platform::VK_LCONTROL | platform::VK_RCONTROL) && was_shift))
-                    && !self.alt && !self.win)
+                && !self.ctrl
+                && !self.right_alt)
+                || (((matches!(
+                    vk,
+                    platform::VK_SHIFT | platform::VK_LSHIFT | platform::VK_RSHIFT
+                ) && was_ctrl)
+                    || (matches!(
+                        vk,
+                        platform::VK_CONTROL | platform::VK_LCONTROL | platform::VK_RCONTROL
+                    ) && was_shift))
+                    && !self.alt
+                    && !self.win)
                 || (vk == platform::VK_SPACE && was_win && !self.ctrl && !self.alt);
             if layout_combo && !self.layout_combo_fired {
                 self.layout_combo_fired = true;
@@ -1066,7 +1127,11 @@ impl Translator {
         }
 
         if let Some(command) = plain_command(vk) {
-            let command = if vk == platform::VK_RETURN && self.shift { "newline" } else { command };
+            let command = if vk == platform::VK_RETURN && self.shift {
+                "newline"
+            } else {
+                command
+            };
             return Some(self.command_payload(command, event.repeat));
         }
 
@@ -1075,7 +1140,11 @@ impl Translator {
         }
 
         let state = self.key_state(altgr);
-        let scan = if event.flags & 1 != 0 { event.scan | 0xE000 } else { event.scan };
+        let scan = if event.flags & 1 != 0 {
+            event.scan | 0xE000
+        } else {
+            event.scan
+        };
         let text = platform::to_unicode(vk, scan, self.layout_hkl, &state);
         let text = text?;
         if text.is_empty() {
@@ -1117,13 +1186,30 @@ impl Translator {
     }
 
     fn update_modifiers(&mut self, vk: u32, down: bool) {
-        if !(matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B..=0x5C)) { return; }
-        if down { self.held_modifiers.insert(vk); }
-        else { self.held_modifiers.remove(&vk); }
-        self.shift = [platform::VK_SHIFT, platform::VK_LSHIFT, platform::VK_RSHIFT].iter().any(|v| self.held_modifiers.contains(v));
-        self.ctrl = [platform::VK_CONTROL, platform::VK_LCONTROL, platform::VK_RCONTROL].iter().any(|v| self.held_modifiers.contains(v));
-        self.alt = [platform::VK_MENU, platform::VK_LMENU, platform::VK_RMENU].iter().any(|v| self.held_modifiers.contains(v));
-        self.win = [platform::VK_LWIN, platform::VK_RWIN].iter().any(|v| self.held_modifiers.contains(v));
+        if !(matches!(vk, 0x10..=0x12 | 0xA0..=0xA5 | 0x5B..=0x5C)) {
+            return;
+        }
+        if down {
+            self.held_modifiers.insert(vk);
+        } else {
+            self.held_modifiers.remove(&vk);
+        }
+        self.shift = [platform::VK_SHIFT, platform::VK_LSHIFT, platform::VK_RSHIFT]
+            .iter()
+            .any(|v| self.held_modifiers.contains(v));
+        self.ctrl = [
+            platform::VK_CONTROL,
+            platform::VK_LCONTROL,
+            platform::VK_RCONTROL,
+        ]
+        .iter()
+        .any(|v| self.held_modifiers.contains(v));
+        self.alt = [platform::VK_MENU, platform::VK_LMENU, platform::VK_RMENU]
+            .iter()
+            .any(|v| self.held_modifiers.contains(v));
+        self.win = [platform::VK_LWIN, platform::VK_RWIN]
+            .iter()
+            .any(|v| self.held_modifiers.contains(v));
         self.right_alt = self.held_modifiers.contains(&platform::VK_RMENU);
     }
 
@@ -1222,8 +1308,8 @@ fn resolve_payload(
     cancel: bool,
     translator: &Translator,
 ) -> Option<Translated> {
-    let mut payload =
-        translated.or_else(|| cancel.then(|| translator.command_payload("cancel_capture", false)))?;
+    let mut payload = translated
+        .or_else(|| cancel.then(|| translator.command_payload("cancel_capture", false)))?;
     if cancel {
         payload = translator.command_payload("cancel_capture", false);
     }
@@ -1300,10 +1386,10 @@ mod platform {
         GetAsyncKeyState, GetKeyState, GetKeyboardLayout, GetKeyboardLayoutList, ToUnicodeEx, HKL,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
-        SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+        GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
+        IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+        SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     };
 
     pub const WM_KEYDOWN: u32 = 0x0100;
@@ -1391,9 +1477,7 @@ mod platform {
     pub fn layout_name(hkl: isize) -> String {
         let langid = layout_id(hkl);
         let mut buffer = [0u16; 16];
-        let written = unsafe {
-            GetLocaleInfoW(langid, LOCALE_SISO639LANGNAME, Some(&mut buffer))
-        };
+        let written = unsafe { GetLocaleInfoW(langid, LOCALE_SISO639LANGNAME, Some(&mut buffer)) };
         if written > 0 {
             let len = (written as usize - 1).min(buffer.len());
             return String::from_utf16_lossy(&buffer[..len]);
@@ -1408,7 +1492,9 @@ mod platform {
     pub fn preheld_keys() -> HashSet<u32> {
         let mut preheld = HashSet::new();
         for vk in 0x08u32..=0xFE {
-            if (0x10..=0x12).contains(&vk) { continue; }
+            if (0x10..=0x12).contains(&vk) {
+                continue;
+            }
             if unsafe { GetAsyncKeyState(vk as i32) } < 0 {
                 preheld.insert(vk);
             }
@@ -1453,11 +1539,18 @@ mod platform {
             if saved.was_visible {
                 return Some(saved);
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, saved.ex_style | WS_EX_NOACTIVATE.0 as isize);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_EXSTYLE,
+                saved.ex_style | WS_EX_NOACTIVATE.0 as isize,
+            );
             let result = SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
-                0, 0, 0, 0,
+                0,
+                0,
+                0,
+                0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
             );
             if result.is_err() || !IsWindowVisible(hwnd).as_bool() {
@@ -1481,7 +1574,10 @@ mod platform {
                 if let Err(error) = SetWindowPos(
                     hwnd,
                     HWND_NOTOPMOST,
-                    0, 0, 0, 0,
+                    0,
+                    0,
+                    0,
+                    0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 ) {
                     tracing::warn!(%error, "Failed to restore editor stacking order");
@@ -1501,9 +1597,20 @@ mod platform {
         unsafe {
             // An off-screen tool window exercises native stacking without covering the desktop.
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP,
-                -32000, -32000, 1, 1, None, None, None, None,
-            ).unwrap();
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             let original = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let saved = show_for_capture(hwnd).unwrap();
             let temporary = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1630,10 +1737,19 @@ mod tests {
     fn session_ack_and_heartbeat_deadlines_use_actual_runtime_policy() {
         let mut session = session_for(crate::config::Hotkey::default_no_focus_capture());
         let now = Instant::now();
-        assert_eq!(session.expiry_reason(now + ACK_TIMEOUT), Some(AbortReason::AckTimeout));
+        assert_eq!(
+            session.expiry_reason(now + ACK_TIMEOUT),
+            Some(AbortReason::AckTimeout)
+        );
         session.phase = Phase::Swallowing;
-        assert_eq!(session.expiry_reason(now + Duration::from_millis(100)), None);
-        assert_eq!(session.expiry_reason(now + HEARTBEAT_TIMEOUT), Some(AbortReason::HeartbeatExpired));
+        assert_eq!(
+            session.expiry_reason(now + Duration::from_millis(100)),
+            None
+        );
+        assert_eq!(
+            session.expiry_reason(now + HEARTBEAT_TIMEOUT),
+            Some(AbortReason::HeartbeatExpired)
+        );
     }
 
     #[test]
@@ -1675,7 +1791,13 @@ mod tests {
         let mut translator = Translator::new(0, false);
         translator.layouts = vec![0, 1];
         assert!(translator.translate(&raw(platform::VK_LMENU)).is_none());
-        assert_eq!(translator.translate(&raw(platform::VK_LSHIFT)).unwrap().kind, "layout");
+        assert_eq!(
+            translator
+                .translate(&raw(platform::VK_LSHIFT))
+                .unwrap()
+                .kind,
+            "layout"
+        );
         assert_eq!(translator.layout_hkl, 1);
         let mut repeated = raw(platform::VK_LSHIFT);
         repeated.repeat = true;
@@ -1695,9 +1817,11 @@ mod tests {
 
     #[test]
     fn language_chords_rearm_when_tapped_member_is_released() {
-        for (held, tapped) in [(platform::VK_LMENU, platform::VK_LSHIFT),
-                               (platform::VK_LCONTROL, platform::VK_RSHIFT),
-                               (platform::VK_LWIN, platform::VK_SPACE)] {
+        for (held, tapped) in [
+            (platform::VK_LMENU, platform::VK_LSHIFT),
+            (platform::VK_LCONTROL, platform::VK_RSHIFT),
+            (platform::VK_LWIN, platform::VK_SPACE),
+        ] {
             let mut translator = Translator::new(0, false);
             translator.layouts = vec![0, 1, 2];
             translator.translate(&raw(held));
@@ -1719,7 +1843,13 @@ mod tests {
         let mut translator = Translator::new(0, false);
         translator.layouts = vec![0, 1];
         translator.translate(&raw(platform::VK_LSHIFT));
-        assert_eq!(translator.translate(&raw(platform::VK_RCONTROL)).unwrap().kind, "layout");
+        assert_eq!(
+            translator
+                .translate(&raw(platform::VK_RCONTROL))
+                .unwrap()
+                .kind,
+            "layout"
+        );
         assert_eq!(translator.layout_hkl, 1);
     }
 
@@ -1728,12 +1858,20 @@ mod tests {
         let mut translator = Translator::new(0, false);
         translator.update_modifiers(platform::VK_LCONTROL, true);
         translator.update_modifiers(platform::VK_LSHIFT, true);
-        assert!(hotkey_matches(&crate::config::Hotkey::default_no_focus_capture(), 0x77, &translator));
+        assert!(hotkey_matches(
+            &crate::config::Hotkey::default_no_focus_capture(),
+            0x77,
+            &translator
+        ));
         let mut observed = raw(0x41);
         observed.forward = false;
         assert!(translator.translate(&observed).is_none());
         translator.update_modifiers(platform::VK_LSHIFT, false);
-        assert!(!hotkey_matches(&crate::config::Hotkey::default_no_focus_capture(), 0x77, &translator));
+        assert!(!hotkey_matches(
+            &crate::config::Hotkey::default_no_focus_capture(),
+            0x77,
+            &translator
+        ));
     }
 
     // ── Key ownership and cancellation (ROADMAP-148 stage 1) ────────────
@@ -1754,10 +1892,20 @@ mod tests {
         let now = Instant::now();
         let (sender, _receiver) = mpsc::sync_channel(1);
         Session {
-            id: 1, target_hwnd: 0, layout_hkl: 0, layout_id: 0,
-            layout_name: String::new(), phase: Phase::Armed,
-            queue: KeyQueue { sender }, pairing: KeyPairing::default(), caps_lock: false,
-            seq: 0, armed_at: now, last_heartbeat: now, last_probe: now, draining_since: None,
+            id: 1,
+            target_hwnd: 0,
+            layout_hkl: 0,
+            layout_id: 0,
+            layout_name: String::new(),
+            phase: Phase::Armed,
+            queue: KeyQueue { sender },
+            pairing: KeyPairing::default(),
+            caps_lock: false,
+            seq: 0,
+            armed_at: now,
+            last_heartbeat: now,
+            last_probe: now,
+            draining_since: None,
             abort_reason: None,
             activation_vk: hotkey_vk(&cancel_binding.key),
             activation_released: false,
@@ -2085,5 +2233,4 @@ mod tests {
             forward: true,
         }
     }
-
 }

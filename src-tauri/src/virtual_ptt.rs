@@ -257,7 +257,10 @@ fn key_name_to_vk(name: &str) -> Option<ResolvedKey> {
     }
 
     // F1-F24.
-    if let Some(number) = upper.strip_prefix('F').and_then(|rest| rest.parse::<u32>().ok()) {
+    if let Some(number) = upper
+        .strip_prefix('F')
+        .and_then(|rest| rest.parse::<u32>().ok())
+    {
         if (1..=24).contains(&number) {
             return Some(plain(vk::F1 + number - 1));
         }
@@ -304,8 +307,7 @@ pub fn build_plan(modifiers: &[HotkeyModifier], key: &str) -> Result<PttKeyPlan,
     if key.is_empty() {
         return Ok(PttKeyPlan::default());
     }
-    let main = key_name_to_vk(key)
-        .ok_or_else(|| format!("virtual_ptt_unknown_key: {key}"))?;
+    let main = key_name_to_vk(key).ok_or_else(|| format!("virtual_ptt_unknown_key: {key}"))?;
     let mut down = Vec::with_capacity(modifiers.len() + 1);
     for modifier in modifiers {
         let vk = match modifier {
@@ -363,10 +365,13 @@ struct SendInputSink;
 impl SendInputSink {
     /// Build one `INPUT` for a key event. A scan code of `0` (the key has no
     /// mapping) is still deliverable through the virtual-key code.
-    fn build_input(event: PttKeyEvent, key_up: bool) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
+    fn build_input(
+        event: PttKeyEvent,
+        key_up: bool,
+    ) -> windows::Win32::UI::Input::KeyboardAndMouse::INPUT {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
-            MapVirtualKeyW, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+            MapVirtualKeyW, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+            KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
         };
 
         // SAFETY: pure VK → scan-code translation, no side effects.
@@ -385,9 +390,7 @@ impl SendInputSink {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(event.vk as u16),
                     wScan: scan,
-                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(
-                        flags,
-                    ),
+                    dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(flags),
                     time: 0,
                     dwExtraInfo: PTT_EXTRA_INFO,
                 },
@@ -401,7 +404,7 @@ impl SendInputSink {
     /// [`PttSinkFailure::delivered`] so the controller can track the keys
     /// that may remain down and retry them.
     fn send_batch(events: &[PttKeyEvent], key_up: bool) -> Result<(), PttSinkFailure> {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
 
         if events.is_empty() {
             return Ok(());
@@ -1174,9 +1177,11 @@ mod tests {
             index: usize,
             threshold: &AtomicUsize,
         ) -> bool {
-            script.lock().unwrap().pop_front().unwrap_or_else(|| {
-                index >= threshold.load(Ordering::SeqCst)
-            })
+            script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| index >= threshold.load(Ordering::SeqCst))
         }
 
         fn presses(&self) -> Vec<Vec<u32>> {
@@ -1223,10 +1228,7 @@ mod tests {
         fn release(&self, events: &[PttKeyEvent]) -> Result<(), PttSinkFailure> {
             let vks: Vec<u32> = events.iter().map(|event| event.vk).collect();
             let mut calls = self.calls.lock().unwrap();
-            let index = calls
-                .iter()
-                .filter(|(kind, _)| *kind == "release")
-                .count();
+            let index = calls.iter().filter(|(kind, _)| *kind == "release").count();
             calls.push_back(("release", vks));
             drop(calls);
             if Self::scripted_or(&self.release_script, index, &self.fail_releases_from) {
@@ -1261,11 +1263,7 @@ mod tests {
 
     #[test]
     fn plan_presses_modifiers_first_and_releases_in_reverse() {
-        let plan = build_plan(
-            &[HotkeyModifier::Ctrl, HotkeyModifier::Shift],
-            "F13",
-        )
-        .unwrap();
+        let plan = build_plan(&[HotkeyModifier::Ctrl, HotkeyModifier::Shift], "F13").unwrap();
         assert_eq!(
             plan.down,
             vec![
@@ -1361,10 +1359,25 @@ mod tests {
     #[test]
     fn key_table_covers_chord_names_and_the_unrestricted_extras() {
         // Everything `parse_key_code` accepts…
-        for name in ["F12", "A", "Z", "0", "9", "NUMPAD0", "NUMPAD9", "NUMPAD_ADD", "SPACE", "ENTER", "TAB"] {
+        for name in [
+            "F12",
+            "A",
+            "Z",
+            "0",
+            "9",
+            "NUMPAD0",
+            "NUMPAD9",
+            "NUMPAD_ADD",
+            "SPACE",
+            "ENTER",
+            "TAB",
+        ] {
             assert!(key_name_to_vk(name).is_some(), "{name}");
             let lowered = name.to_lowercase();
-            assert!(key_name_to_vk(&lowered).is_some(), "{name} case-insensitive");
+            assert!(
+                key_name_to_vk(&lowered).is_some(),
+                "{name} case-insensitive"
+            );
         }
         // …plus the keys the research recommends for PTT.
         for number in 13..=24 {
@@ -1463,7 +1476,10 @@ mod tests {
         }
         let state = controller.state_dto();
         assert!(!state.pressed);
-        assert!(!state.release_pending, "fired timer clears the pending flag");
+        assert!(
+            !state.release_pending,
+            "fired timer clears the pending flag"
+        );
     }
 
     #[test]
@@ -1612,7 +1628,10 @@ mod tests {
         controller.set_manual_hold(true).unwrap();
         assert!(controller.begin_recording_suppression(), "a press is busy");
         controller.end_recording_suppression();
-        assert!(controller.state_dto().pressed, "an active press is not disturbed");
+        assert!(
+            controller.state_dto().pressed,
+            "an active press is not disturbed"
+        );
         assert_eq!(sink.presses().len(), 1, "no redundant second press");
         controller.set_manual_hold(false).unwrap();
         assert_eq!(sink.releases().len(), 1);
@@ -1621,7 +1640,10 @@ mod tests {
         let sink = MockSink::new();
         let controller = enabled_with_key(&sink, "F13");
         let lease = controller.acquire();
-        assert!(controller.begin_recording_suppression(), "a combat lease is busy");
+        assert!(
+            controller.begin_recording_suppression(),
+            "a combat lease is busy"
+        );
         controller.end_recording_suppression();
         assert!(controller.state_dto().pressed);
         drop(lease);
@@ -1654,7 +1676,10 @@ mod tests {
         assert_eq!(sink.presses().len(), 0, "the raced press is withheld");
         assert_eq!(controller.state_dto().active_sources, 1);
 
-        assert!(controller.begin_recording_suppression(), "the new hold is busy");
+        assert!(
+            controller.begin_recording_suppression(),
+            "the new hold is busy"
+        );
         controller.end_recording_suppression();
         assert_eq!(sink.presses().len(), 1, "the withheld press is not lost");
         assert!(controller.state_dto().pressed);
@@ -1683,11 +1708,17 @@ mod tests {
 
         let lease = controller.acquire();
         drop(lease);
-        assert!(controller.state_dto().unreleased_keys, "both attempts failed");
+        assert!(
+            controller.state_dto().unreleased_keys,
+            "both attempts failed"
+        );
         assert_eq!(sink.presses().len(), 1);
         assert_eq!(sink.releases().len(), 2, "the release and its retry failed");
 
-        assert!(!controller.begin_recording_suppression(), "a debt is not a hold");
+        assert!(
+            !controller.begin_recording_suppression(),
+            "a debt is not a hold"
+        );
         let second = controller.acquire();
         assert_eq!(
             sink.releases().len(),
@@ -1698,7 +1729,11 @@ mod tests {
         assert!(!controller.state_dto().unreleased_keys);
 
         controller.end_recording_suppression();
-        assert_eq!(sink.presses().len(), 2, "the holder re-presses after the session");
+        assert_eq!(
+            sink.presses().len(),
+            2,
+            "the holder re-presses after the session"
+        );
         drop(second);
     }
 
@@ -1752,7 +1787,11 @@ mod tests {
         let release_vks = calls[1].1.clone();
         assert_eq!(release_vks, vec![0x7C], "old F13 released");
         let press_vks = calls[2].1.clone();
-        assert_eq!(press_vks, vec![0x11, 0x7D], "Ctrl+F14 pressed, modifiers first");
+        assert_eq!(
+            press_vks,
+            vec![0x11, 0x7D],
+            "Ctrl+F14 pressed, modifiers first"
+        );
     }
 
     #[test]
@@ -1768,8 +1807,16 @@ mod tests {
 
         let calls = sink.calls.lock().unwrap();
         let kinds: Vec<&'static str> = calls.iter().map(|(kind, _)| *kind).collect();
-        assert_eq!(kinds, vec!["press", "release"], "disable releases the held key");
-        assert_eq!(calls[1].1.clone(), vec![0x7C], "the old F13 plan is released");
+        assert_eq!(
+            kinds,
+            vec!["press", "release"],
+            "disable releases the held key"
+        );
+        assert_eq!(
+            calls[1].1.clone(),
+            vec![0x7C],
+            "the old F13 plan is released"
+        );
         drop(calls);
 
         let state = controller.state_dto();
@@ -1804,7 +1851,11 @@ mod tests {
             vec!["press", "release"],
             "old plan released before replacement; the new combination stays silent"
         );
-        assert_eq!(calls[1].1.clone(), vec![0x7C], "old F13 released, not the new Ctrl+F14");
+        assert_eq!(
+            calls[1].1.clone(),
+            vec![0x7C],
+            "old F13 released, not the new Ctrl+F14"
+        );
         drop(calls);
 
         let state = controller.state_dto();
@@ -1908,7 +1959,10 @@ mod tests {
             Some("mock press failure"),
             "the UI-facing error must carry the failure"
         );
-        assert!(!state.unreleased_keys, "a fully blocked press leaves no debt");
+        assert!(
+            !state.unreleased_keys,
+            "a fully blocked press leaves no debt"
+        );
         assert_eq!(
             sink.releases().len(),
             1,

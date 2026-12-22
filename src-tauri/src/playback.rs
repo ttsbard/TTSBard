@@ -376,7 +376,6 @@ impl Shared {
         true
     }
 
-
     /// Тестовый помощник: общая постановка речи с записью в `audio_cache`.
     /// Продакшен-пути используют [`Self::enqueue_state_inner`] с явным
     /// признаком кэширования.
@@ -428,7 +427,10 @@ impl Shared {
             if already_current {
                 return EnqueueState::Queued;
             }
-            let already_queued = self.queue.iter().any(|q| q.id == id || (signal && is_turn_taking_clip(&q.id)));
+            let already_queued = self
+                .queue
+                .iter()
+                .any(|q| q.id == id || (signal && is_turn_taking_clip(&q.id)));
             if already_queued {
                 return EnqueueState::Queued;
             }
@@ -971,9 +973,12 @@ impl PlaybackManager {
                         Cmd::Enqueue(p) if !playing => p,
                         Cmd::RestartSignal(id) if playing => {
                             // A late key event must never interrupt the next TTS phrase.
-                            let Some(p) = state.read().current.clone().filter(|p| {
-                                p.id == id && is_turn_taking_clip(&id)
-                            }) else {
+                            let Some(p) = state
+                                .read()
+                                .current
+                                .clone()
+                                .filter(|p| p.id == id && is_turn_taking_clip(&id))
+                            else {
                                 continue;
                             };
                             for h in [&spk_holder, &mic_holder].into_iter().flatten() {
@@ -1056,7 +1061,9 @@ impl PlaybackManager {
                     info!(target: "playback", has_spk=spk_holder.is_some(), has_mic=mic_holder.is_some(), vban=vban_started, "Playback start check");
                     if local_started || vban_started {
                         playing = true;
-                        if ptt_lease.is_none() && mic_holder.as_ref().is_some_and(|h| !h.sink.empty()) {
+                        if ptt_lease.is_none()
+                            && mic_holder.as_ref().is_some_and(|h| !h.sink.empty())
+                        {
                             ptt_lease = Some(crate::virtual_ptt::controller().acquire());
                         }
                         state.write().status = PlaybackStatus::Playing;
@@ -1270,7 +1277,9 @@ impl PlaybackManager {
                         stopped = false;
                         // ROADMAP-153: повтор — боевое воспроизведение; лиза
                         // могла быть снята предшествующей паузой.
-                        if ptt_lease.is_none() && mic_holder.as_ref().is_some_and(|h| !h.sink.empty()) {
+                        if ptt_lease.is_none()
+                            && mic_holder.as_ref().is_some_and(|h| !h.sink.empty())
+                        {
                             ptt_lease = Some(crate::virtual_ptt::controller().acquire());
                         }
                         // ROADMAP-147: the local repeat restarts the audio
@@ -1935,16 +1944,34 @@ mod tests {
     fn signal_precedes_waiting_speech_and_repeated_presses_do_not_stack() {
         let mut s = make_shared_playing();
         for id in ["a", "b"] {
-            s.enqueue_state(id.into(), id.into(), Arc::new(dummy_audio()), None, None, None);
+            s.enqueue_state(
+                id.into(),
+                id.into(),
+                Arc::new(dummy_audio()),
+                None,
+                None,
+                None,
+            );
         }
         assert_eq!(s.request_signal("turn-taking-1"), SignalRequest::Load);
         assert_eq!(s.request_signal("turn-taking-2"), SignalRequest::Pending);
         assert!(s.release_signal("turn-taking-1"));
-        s.enqueue_state_inner("turn-taking-1".into(), "clip".into(), Arc::new(dummy_audio()), None, None, None, false);
+        s.enqueue_state_inner(
+            "turn-taking-1".into(),
+            "clip".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+            false,
+        );
         assert_eq!(s.request_signal("turn-taking-3"), SignalRequest::Pending);
         assert_eq!(s.current.as_ref().unwrap().id, "current");
         assert_eq!(s.finish_inner().unwrap().id, "turn-taking-1");
-        assert_eq!(s.request_signal("turn-taking-4"), SignalRequest::Restart("turn-taking-1".into()));
+        assert_eq!(
+            s.request_signal("turn-taking-4"),
+            SignalRequest::Restart("turn-taking-1".into())
+        );
         assert_eq!(s.finish_inner().unwrap().id, "a");
         assert_eq!(s.finish_inner().unwrap().id, "b");
         assert!(s.finish_inner().is_none());

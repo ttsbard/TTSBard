@@ -9585,7 +9585,7 @@ mod tests {
                 |persisted| {
                     *hook_saw.lock().unwrap() = Some(persisted.clone());
                     // Кэш уже обновлён: after_commit видит свою запись.
-                    assert_eq!(manager.load().unwrap().lab.virtual_ptt.enabled, true);
+                    assert!(manager.load().unwrap().lab.virtual_ptt.enabled);
                 },
             )
             .unwrap();
