@@ -92,6 +92,8 @@ function mockSettings(): AppSettingsDto {
       toggle_minimal_mode: { modifiers: [], key: '' },
       ocr_capture: { modifiers: [], key: '' },
       no_focus_capture: { modifiers: [], key: '' },
+      turn_taking: { modifiers: [], key: '' },
+      turn_taking_local: { modifiers: [], key: '' },
       editor: {
         edit_word: { modifiers: [], key: '' },
         submit_continue: { modifiers: [], key: '' },
@@ -120,7 +122,7 @@ function mockSettings(): AppSettingsDto {
       typingAction: { outputMode: 'Event', parameterName: 'TTSBardTyping', startHotkeyId: '', stopHotkeyId: '', startHotkeyName: '', stopHotkeyName: '', itemFileName: '', itemType: '' },
     },
     vrchat: { enabled: false, start_on_boot: false, host: '127.0.0.1', port: 9000 },
-    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 } },
+    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 }, turn_taking: { enabled: false, path: null, display_name: null } },
   }
 }
 

@@ -225,6 +225,8 @@ pub struct HotkeySettings {
     pub toggle_minimal_mode: Hotkey,
     pub ocr_capture: Hotkey,
     pub no_focus_capture: Hotkey,
+    pub turn_taking: Hotkey,
+    pub turn_taking_local: Hotkey,
     #[serde(default)]
     pub editor: EditorHotkeySettings,
 }
@@ -242,6 +244,8 @@ impl Default for HotkeySettings {
             toggle_minimal_mode: Hotkey::default_toggle_minimal_mode(),
             ocr_capture: Hotkey::default_ocr_capture(),
             no_focus_capture: Hotkey::default_no_focus_capture(),
+            turn_taking: Hotkey::default_turn_taking(),
+            turn_taking_local: Hotkey::default_turn_taking_local(),
             editor: EditorHotkeySettings::default(),
         }
     }
@@ -250,7 +254,7 @@ impl Default for HotkeySettings {
 impl HotkeySettings {
     /// Names accepted by `set_hotkey` / `reset_hotkey_to_default` and by the
     /// per-hotkey enable command.
-    pub const GLOBAL_HOTKEY_NAMES: [&'static str; 10] = [
+    pub const GLOBAL_HOTKEY_NAMES: [&'static str; 12] = [
         "main_window",
         "sound_panel",
         "playback_pause",
@@ -261,6 +265,8 @@ impl HotkeySettings {
         "toggle_minimal_mode",
         "ocr_capture",
         "no_focus_capture",
+        "turn_taking",
+        "turn_taking_local",
     ];
 
     /// Resolve a global/main-window-local hotkey by its settings name.
@@ -276,6 +282,8 @@ impl HotkeySettings {
             "toggle_minimal_mode" => Some(&self.toggle_minimal_mode),
             "ocr_capture" => Some(&self.ocr_capture),
             "no_focus_capture" => Some(&self.no_focus_capture),
+            "turn_taking" => Some(&self.turn_taking),
+            "turn_taking_local" => Some(&self.turn_taking_local),
             _ => None,
         }
     }
@@ -293,6 +301,8 @@ impl HotkeySettings {
             "toggle_minimal_mode" => Some(&mut self.toggle_minimal_mode),
             "ocr_capture" => Some(&mut self.ocr_capture),
             "no_focus_capture" => Some(&mut self.no_focus_capture),
+            "turn_taking" => Some(&mut self.turn_taking),
+            "turn_taking_local" => Some(&mut self.turn_taking_local),
             _ => None,
         }
     }
@@ -423,6 +433,27 @@ impl Hotkey {
             modifiers: vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
             key: "F8".to_string(),
             enabled: true,
+        }
+    }
+
+    /// Create the unassigned turn-taking binding (TASK-131).
+    ///
+    /// Ships without a combination and switched off: the Lab experiment is
+    /// disabled until the user picks a clip and assigns keys deliberately.
+    pub fn default_turn_taking() -> Self {
+        Self {
+            modifiers: Vec::new(),
+            key: String::new(),
+            enabled: false,
+        }
+    }
+
+    /// Create the unassigned main-window-local turn-taking binding (ROADMAP-149, stage 2).
+    pub fn default_turn_taking_local() -> Self {
+        Self {
+            modifiers: Vec::new(),
+            key: String::new(),
+            enabled: false,
         }
     }
 
@@ -1058,6 +1089,30 @@ mod tests {
         assert_eq!(hk.format_display(), "Ctrl+H");
     }
 
+    /// TASK-131: команда «Занять очередь в разговоре» поставляется без
+    /// сочетания и выключенной — старый профиль не получает ни самопроизвольного
+    /// звука, ни занятых по умолчанию клавиш.
+    #[test]
+    fn test_default_turn_taking_ships_unassigned_and_disabled() {
+        let hk = Hotkey::default_turn_taking();
+        assert!(hk.is_empty(), "turn_taking must ship without a combination");
+        assert!(!hk.enabled, "turn_taking must ship switched off");
+        assert!(
+            HotkeySettings::GLOBAL_HOTKEY_NAMES.contains(&"turn_taking"),
+            "the binding participates in global conflict checks"
+        );
+        let settings = HotkeySettings::default();
+        assert_eq!(settings.get_global_by_name("turn_taking"), Some(&hk));
+        // Legacy profile without the field keeps every other binding intact.
+        let legacy: HotkeySettings = serde_json::from_str(
+            r#"{"main_window": { "modifiers": ["ctrl", "shift"], "key": "F3" }}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.turn_taking, hk);
+        assert!(legacy.turn_taking.is_empty());
+        assert!(!legacy.turn_taking.enabled);
+    }
+
     #[test]
     fn test_default_accent_homographs() {
         let hk = Hotkey::default_accent_homographs();
@@ -1366,13 +1421,52 @@ mod tests {
 
     #[test]
     fn legacy_profile_can_toggle_background_input_without_changing_main_binding() {
-        let mut settings: HotkeySettings = serde_json::from_str(r#"{"main_window":{"modifiers":["ctrl"],"key":"F9"}}"#).unwrap();
+        let mut settings: HotkeySettings =
+            serde_json::from_str(r#"{"main_window":{"modifiers":["ctrl"],"key":"F9"}}"#).unwrap();
         let binding = Hotkey::default_no_focus_capture();
-        assert_eq!(settings.get_global_by_name("no_focus_capture"), Some(&binding));
-        assert_eq!(settings.find_global_conflict("", &binding), Some("no_focus_capture"));
-        settings.get_global_by_name_mut("no_focus_capture").unwrap().enabled = false;
+        assert_eq!(
+            settings.get_global_by_name("no_focus_capture"),
+            Some(&binding)
+        );
+        assert_eq!(
+            settings.find_global_conflict("", &binding),
+            Some("no_focus_capture")
+        );
+        settings
+            .get_global_by_name_mut("no_focus_capture")
+            .unwrap()
+            .enabled = false;
         assert_eq!(settings.find_global_conflict("", &binding), None);
         assert_eq!(settings.main_window.key, "F9");
+    }
+
+    #[test]
+    fn turn_taking_local_defaults_empty_and_checks_conflicts() {
+        let legacy: HotkeySettings = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.turn_taking_local.enabled);
+        assert!(legacy.turn_taking_local.key.is_empty());
+        assert!(legacy.turn_taking_local.modifiers.is_empty());
+        assert_eq!(
+            legacy.get_global_by_name("turn_taking_local"),
+            Some(&Hotkey::default_turn_taking_local())
+        );
+
+        let mut settings = HotkeySettings::default();
+        let combo = Hotkey {
+            modifiers: vec![HotkeyModifier::Alt],
+            key: "T".to_string(),
+            enabled: true,
+        };
+        settings.turn_taking_local = combo.clone();
+        assert_eq!(
+            settings.find_global_conflict("turn_taking", &combo),
+            Some("turn_taking_local")
+        );
+        assert_eq!(
+            settings.find_global_conflict("turn_taking_local", &combo),
+            None
+        );
+        assert!(combo.conflicts_with_global(&settings));
     }
 
     #[test]

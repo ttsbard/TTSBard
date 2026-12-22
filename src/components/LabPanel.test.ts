@@ -21,19 +21,31 @@ import {
   LAB_RESET_SOUND_COMMAND,
   LAB_SOUND_FAILED_EVENT,
   LAB_STOP_PREVIEW_COMMAND,
+  LAB_TURN_TAKING_PICK_SOUND_COMMAND,
+  LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND,
+  LAB_TURN_TAKING_RESET_SOUND_COMMAND,
   SAVE_LAB_SETTINGS_COMMAND,
 } from '../ipc/lab'
 
 const mounted: Array<{ unmount(): void }> = []
 const listeners = new Map<string, (event: { payload: unknown }) => void>()
 
-function labSettings(overrides: Partial<LabSettingsDto['background_input']> = {}): LabSettingsDto {
+function labSettings(
+  overrides: Partial<LabSettingsDto['background_input']> = {},
+  turnTaking: Partial<LabSettingsDto['turn_taking']> = {},
+): LabSettingsDto {
   return {
     background_input: {
       ready: { enabled: false, path: null, display_name: null },
       done: { enabled: false, path: null, display_name: null },
       volume_percent: 100,
       ...overrides,
+    },
+    turn_taking: {
+      enabled: false,
+      path: null,
+      display_name: null,
+      ...turnTaking,
     },
   }
 }
@@ -70,6 +82,7 @@ async function mountPanel(
     onNavigate?: (panel: string) => void
     intercept?: ReturnType<typeof interceptSettings> | null
     hotkeys?: AppSettingsDto['hotkeys']
+    audio?: AppSettingsDto['audio']
   } = {},
 ) {
   const active = ref(true)
@@ -78,6 +91,7 @@ async function mountPanel(
   const settings = ref({
     lab,
     hotkeys: options.hotkeys ?? hotkeySettings({ modifiers: ['ctrl', 'shift'], key: 'F8', enabled: true }),
+    audio: options.audio ?? null,
   } as unknown as AppSettingsDto)
   const context: AppSettingsContext = {
     settings,
@@ -663,5 +677,204 @@ describe('LabPanel', () => {
     for (const app of mounted.splice(0)) app.unmount()
     await flush()
     expect(invokeMock).toHaveBeenCalledWith(LAB_STOP_PREVIEW_COMMAND)
+  })
+
+  // ── Занять очередь в разговоре (TASK-131) ──
+
+  function turnTakingRoot(host: HTMLElement): HTMLElement {
+    const root = host.querySelector<HTMLElement>('[data-lab-section="turn-taking"]')
+    expect(root, 'turn-taking section').not.toBeNull()
+    return root as HTMLElement
+  }
+
+  it('renders the turn-taking section disabled and without a file by default', async () => {
+    const { host } = await mountPanel(labSettings())
+    const root = turnTakingRoot(host)
+    expect(root.querySelector<HTMLInputElement>('.ui-choice-input')?.checked).toBe(false)
+    expect(root.querySelector<HTMLElement>('.lab-cue-file-name')?.textContent).toBe('No file selected')
+    // Без файла недоступны и прослушивание, и сброс: встроенного звука нет.
+    expect(root.querySelector<HTMLButtonElement>('button[aria-label="Preview"]')?.disabled).toBe(true)
+    expect(root.querySelector<HTMLButtonElement>('button[aria-label="Remove the file"]')?.disabled).toBe(true)
+    expect(saveCalls()).toHaveLength(0)
+  })
+
+  it('shows the actual turn-taking assignments as keys', async () => {
+    const { host } = await mountPanel(labSettings(), {
+      hotkeys: {
+        no_focus_capture: { modifiers: ['ctrl', 'shift'], key: 'F8', enabled: true },
+        turn_taking: { modifiers: ['ctrl', 'shift'], key: 'F9', enabled: true },
+        turn_taking_local: { modifiers: ['alt'], key: 'T', enabled: true },
+      } as AppSettingsDto['hotkeys'],
+      intercept: interceptSettings({
+        bindings: [
+          { key: 'NUMPAD0', action: 'no_focus_capture' },
+          { key: 'NUMPAD5', action: 'turn_taking' },
+        ],
+      }),
+    })
+    const hotkeys = turnTakingRoot(host).querySelector<HTMLElement>(
+      '[data-lab-assignment="turn-taking-hotkeys"]',
+    )
+    expect([...hotkeys!.querySelectorAll<HTMLElement>('.lab-key')].map(el => el.textContent)).toEqual([
+      'Ctrl',
+      'Shift',
+      'F9',
+    ])
+    const interceptGroup = turnTakingRoot(host).querySelector<HTMLElement>(
+      '[data-lab-assignment="turn-taking-intercept"]',
+    )
+    expect([...interceptGroup!.querySelectorAll<HTMLElement>('.lab-key')].map(el => el.textContent)).toEqual([
+      'NUMPAD5',
+    ])
+    const localHotkeys = turnTakingRoot(host).querySelector<HTMLElement>(
+      '[data-lab-assignment="turn-taking-local-hotkeys"]',
+    )
+    expect([...localHotkeys!.querySelectorAll<HTMLElement>('.lab-key')].map(el => el.textContent)).toEqual([
+      'Alt',
+      'T',
+    ])
+  })
+
+  it('saves the turn-taking switch without touching the cue section', async () => {
+    const { host } = await mountPanel(labSettings())
+    turnTakingRoot(host).querySelector<HTMLInputElement>('input[type=checkbox]')?.click()
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.turn_taking.enabled).toBe(true)
+    // Сигналы фонового ввода правкой не затрагиваются.
+    expect(saveCalls()[0][1].settings.background_input).toEqual(labSettings().background_input)
+  })
+
+  it('picks the turn-taking clip through the dedicated command and shows the original name', async () => {
+    openMock.mockResolvedValue('C:\\Sounds\\one-sec.mp3')
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === LAB_TURN_TAKING_PICK_SOUND_COMMAND)
+        return 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.mp3'
+      if (command === 'get_intercept_settings') return interceptSettings()
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings())
+    turnTakingRoot(host).querySelector<HTMLButtonElement>('.lab-cue-file')?.click()
+    await flush()
+    expect(openMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith(LAB_TURN_TAKING_PICK_SOUND_COMMAND, {
+      path: 'C:\\Sounds\\one-sec.mp3',
+    })
+    expect(saveCalls()).toHaveLength(0)
+    const field = turnTakingRoot(host).querySelector<HTMLElement>('.lab-cue-file')
+    expect(field?.querySelector<HTMLElement>('.lab-cue-file-name')?.textContent).toBe('one-sec.mp3')
+    expect(field?.getAttribute('title')).toContain('sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.mp3')
+    expect(turnTakingRoot(host).querySelector<HTMLButtonElement>('button[aria-label="Remove the file"]')?.disabled).toBe(false)
+    expect(turnTakingRoot(host).querySelector<HTMLButtonElement>('button[aria-label="Preview"]')?.disabled).toBe(false)
+  })
+
+  it('keeps the previous turn-taking clip when the pick fails and reports the error', async () => {
+    openMock.mockResolvedValue('C:\\Sounds\\broken.wav')
+    const { host, settings } = await mountPanel(labSettings({}, {
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav',
+      display_name: 'one-sec.mp3',
+    }))
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === LAB_TURN_TAKING_PICK_SOUND_COMMAND) throw 'lab_sound_file_unreadable'
+      if (command === 'get_intercept_settings') return interceptSettings()
+      return undefined
+    })
+    turnTakingRoot(host).querySelector<HTMLButtonElement>('.lab-cue-file')?.click()
+    await flush()
+    const notice = host.querySelector<HTMLElement>('.ui-notice')
+    expect(notice?.textContent).toContain('Failed to pick the clip')
+    expect(notice?.textContent).toContain('the file cannot be read')
+    expect(notice?.textContent).not.toContain('lab_sound_file_unreadable')
+    // Предыдущий выбор остаётся подтверждённым состоянием панели.
+    expect(settings.value.lab?.turn_taking.display_name).toBe('one-sec.mp3')
+  })
+
+  it('removes the turn-taking clip through the dedicated command and stops the preview', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND) await new Promise(() => {})
+      if (command === 'get_intercept_settings') return interceptSettings()
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings({}, {
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav',
+      display_name: 'one-sec.mp3',
+    }))
+    turnTakingRoot(host).querySelector<HTMLButtonElement>('button[aria-label="Preview"]')?.click()
+    await flush()
+    expect(stopCalls()).toBe(0)
+
+    turnTakingRoot(host).querySelector<HTMLButtonElement>('button[aria-label="Remove the file"]')?.click()
+    await flush()
+    expect(stopCalls()).toBe(1)
+    expect(invokeMock).toHaveBeenCalledWith(LAB_TURN_TAKING_RESET_SOUND_COMMAND)
+    expect(turnTakingRoot(host).querySelector<HTMLElement>('.lab-cue-file-name')?.textContent).toBe('No file selected')
+  })
+
+  it('previews the turn-taking clip only after a file is picked and reports a localized failure', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND) throw 'lab_sound_virtual_mic_conflict'
+      if (command === 'get_intercept_settings') return interceptSettings()
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings({}, {
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav',
+      display_name: 'one-sec.mp3',
+    }))
+    const preview = turnTakingRoot(host).querySelector<HTMLButtonElement>('button[aria-label="Preview"]')
+    expect(preview?.disabled).toBe(false)
+    preview?.click()
+    await flush()
+    const notice = host.querySelector<HTMLElement>('.ui-notice')
+    expect(notice?.textContent).toContain('Failed to play the sound')
+    expect(notice?.textContent).toContain('the local output matches the virtual microphone')
+    expect(notice?.textContent).not.toContain('lab_sound_virtual_mic_conflict')
+  })
+
+  it('carries the turn-taking selection into the next regular save', async () => {
+    // После выбора клипа правка переключателя сигнала уходит с фактическим
+    // состоянием turn_taking, а не с устаревшим пустым.
+    openMock.mockResolvedValue('C:\\Sounds\\one-sec.mp3')
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === LAB_TURN_TAKING_PICK_SOUND_COMMAND)
+        return 'sounds/background-input/turn-taking-9c8d7e6f5a4b3c2d.wav'
+      if (command === 'get_intercept_settings') return interceptSettings()
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings({}, {
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav',
+      display_name: 'one-sec.mp3',
+    }))
+    turnTakingRoot(host).querySelector<HTMLButtonElement>('.lab-cue-file')?.click()
+    await flush()
+    cueRoot(host, 'ready').querySelector<HTMLInputElement>('input[type=checkbox]')?.click()
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    const payload = saveCalls()[0][1].settings
+    expect(payload.background_input.ready.enabled).toBe(true)
+    expect(payload.turn_taking).toEqual({
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-9c8d7e6f5a4b3c2d.wav',
+      display_name: 'one-sec.mp3',
+    })
+  })
+
+  it.each([
+    [true, false, false],
+    [true, true, true],
+    [false, false, false],
+  ])('keeps the speech route hint independent of output switches (%s, %s, %s)', async (speaker, mic, vban) => {
+    const { host } = await mountPanel(labSettings(), {
+      audio: {
+        speaker_enabled: speaker,
+        virtual_mic_enabled: mic,
+        vban: { enabled: vban },
+      } as AppSettingsDto['audio'],
+    })
+    const route = turnTakingRoot(host).querySelector<HTMLElement>('[data-lab-route="turn-taking"]')
+    expect(route?.textContent?.trim()).toBe('The signal uses the same audio outputs as speech.')
   })
 })

@@ -13,17 +13,20 @@ import {
   LAB_RESET_SOUND_COMMAND,
   LAB_SOUND_FAILED_EVENT,
   LAB_STOP_PREVIEW_COMMAND,
+  LAB_TURN_TAKING_PICK_SOUND_COMMAND,
+  LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND,
+  LAB_TURN_TAKING_RESET_SOUND_COMMAND,
   SAVE_LAB_SETTINGS_COMMAND,
   convertLabSoundCueFailure,
   labPreviewErrorKey,
   type LabCueKind,
 } from '../ipc/lab'
-import type { LabSettingsDto, LabSoundCueDto } from '../types/settings'
+import type { LabSettingsDto, LabSoundCueDto, LabTurnTakingSettingsDto } from '../types/settings'
 import { useAppSettings } from '../composables/useAppSettings'
 import { formatInterceptKey, formatNumpadKeyLabel } from '../utils/interceptKeys'
 import { t } from '../i18n'
 import { debugError } from '../utils/debug'
-import { FlaskConical, FolderOpen, Play, RotateCcw, Square } from 'lucide-vue-next'
+import { FlaskConical, FolderOpen, Hand, Play, RotateCcw, Square } from 'lucide-vue-next'
 
 /**
  * Панель Lab (TASK-130): самостоятельная секция на каждую экспериментальную
@@ -33,6 +36,13 @@ import { FlaskConical, FolderOpen, Play, RotateCcw, Square } from 'lucide-vue-ne
  * ввода» в двух колонках со встроенным звуком по умолчанию, общей громкостью
  * и одним подписом маршрута. Редактирование назначений остаётся в исходных
  * панелях «Горячие клавиши» и «Перехват клавиш».
+ *
+ * Раздел «Занять очередь в разговоре» (TASK-131): один локальный клип на
+ * профиль, локальное предпрослушивание, сброс и фактические назначения
+ * запуска; маршрут боевого вызова перечисляет включённые аудиовыходы речи
+ * из общих настроек звука и предупреждает, если включены только динамики.
+ * Предпрослушивание клипа идёт только в локальные динамики и делит слот
+ * остановки с предпрослушиванием сигналов.
  *
  * Правки сохраняются поверх локального подтверждённого состояния
  * (`committed`) через сериализованную очередь. `confirmed` хранит последнее
@@ -86,6 +96,10 @@ watch(
 const sections = computed(() => [
   {
     id: 'background-input',
+    visible: lab.value !== null,
+  },
+  {
+    id: 'turn-taking',
     visible: lab.value !== null,
   },
 ])
@@ -168,7 +182,7 @@ function showMessage(msg: string, type: 'error' | 'success' | 'warning') {
 
 // --- предпрослушивание ------------------------------------------------------
 
-const previewing = ref<LabCueKind | null>(null)
+const previewing = ref<LabCueKind | 'turn-taking' | null>(null)
 // Остановка (а также сброс, смена файла и уход из Lab) не считается успешной
 // проверкой: только полное проигрывание убирает сохранённую ошибку сигнала.
 let previewWasStopped = false
@@ -196,6 +210,7 @@ function applyCue(kind: LabCueKind, next: LabSoundCueDto) {
       ready: kind === 'ready' ? { ...next } : { ...current.background_input.ready },
       done: kind === 'done' ? { ...next } : { ...current.background_input.done },
     },
+    turn_taking: current.turn_taking,
   }
   // Правка сигнала считается исправлением его сохранённой ошибки.
   if (stickyError.value?.cue === kind) stickyError.value = null
@@ -212,6 +227,7 @@ function applyVolume(percent: number) {
       ...current.background_input,
       volume_percent: clamped,
     },
+    turn_taking: current.turn_taking,
   }
   queueSave()
 }
@@ -268,6 +284,7 @@ function applyCueSelection(kind: LabCueKind, next: LabSoundCueDto) {
       ready: kind === 'ready' ? { ...next } : { ...current.background_input.ready },
       done: kind === 'done' ? { ...next } : { ...current.background_input.done },
     },
+    turn_taking: current.turn_taking,
   }
   committed.value = updated
   confirmed.value = cloneLab(updated)
@@ -379,6 +396,152 @@ async function previewCue(kind: LabCueKind) {
   }
 }
 
+// --- занять очередь в разговоре (TASK-131) -----------------------------------
+
+function turnTakingOf(): LabTurnTakingSettingsDto {
+  return lab.value?.turn_taking ?? { enabled: false, path: null, display_name: null }
+}
+
+/** Текст поля файла: имя выбранного файла либо приглашение выбора. */
+const ttFileLabel = computed(() => {
+  const turn = turnTakingOf()
+  if (!turn.path) return t('lab.turn_taking.file_missing')
+  return turn.display_name || fileNameOf(turn.path)
+})
+
+/** Подсказка поля файла: имя и путь управляемой копии. */
+const ttFileTitle = computed(() => {
+  const turn = turnTakingOf()
+  if (!turn.path) return t('lab.turn_taking.file_missing')
+  return turn.display_name ? `${turn.display_name}\n${turn.path}` : turn.path
+})
+
+/** Применить правку секции turn_taking к подтверждённому состоянию и сохранить. */
+function applyTurnTaking(next: LabTurnTakingSettingsDto) {
+  const current = committed.value
+  if (!current || !props.active) return
+  committed.value = {
+    background_input: current.background_input,
+    turn_taking: { ...next },
+  }
+  queueSave()
+}
+
+/** Перенести фактический результат pick/reset в подтверждённое состояние. */
+function applyTurnTakingSelection(next: LabTurnTakingSettingsDto) {
+  const current = committed.value
+  if (!current) return
+  const updated = {
+    background_input: current.background_input,
+    turn_taking: { ...next },
+  }
+  committed.value = updated
+  confirmed.value = cloneLab(updated)
+}
+
+function toggleTurnTaking(event: Event) {
+  const input = event.target as HTMLInputElement
+  const current = turnTakingOf()
+  if (!committed.value || saving.value || !props.active) {
+    input.checked = current.enabled
+    return
+  }
+  input.checked = current.enabled
+  applyTurnTaking({ ...current, enabled: !current.enabled })
+}
+
+function pickTurnTakingFile() {
+  if (!props.active || saving.value) return
+  void (async () => {
+    let picked: string
+    try {
+      const result = await open({
+        filters: [{ name: t('audio.files.dialog_filter'), extensions: ['wav', 'mp3', 'ogg', 'flac'] }],
+        multiple: false,
+      })
+      // Отмена диалога ничего не меняет: предыдущий выбор остаётся.
+      if (!result || typeof result !== 'string') return
+      picked = result
+    } catch (e) {
+      showMessage(t('lab.error.dialog', { detail: normalizeCommandError(e).message }), 'error')
+      return
+    }
+    // Смена файла не должна оставлять звучащее предпрослушивание.
+    void stopPreview()
+    runExclusive(async () => {
+      try {
+        const managedPath = await invoke<string>(LAB_TURN_TAKING_PICK_SOUND_COMMAND, { path: picked })
+        applyTurnTakingSelection({
+          enabled: turnTakingOf().enabled,
+          path: managedPath || null,
+          display_name: fileNameOf(picked),
+        })
+      } catch (e) {
+        // Ошибка копирования/сохранения сохраняет предыдущий выбор.
+        showMessage(t('lab.error.pick_turn_taking', { detail: t(labPreviewErrorKey(e)) }), 'error')
+      }
+    })
+  })()
+}
+
+function resetTurnTaking() {
+  if (!props.active || saving.value) return
+  if (turnTakingOf().path === null) return
+  // Сброс выбора останавливает предпрослушивание.
+  void stopPreview()
+  runExclusive(async () => {
+    try {
+      await invoke(LAB_TURN_TAKING_RESET_SOUND_COMMAND)
+      applyTurnTakingSelection({
+        enabled: turnTakingOf().enabled,
+        path: null,
+        display_name: null,
+      })
+    } catch (e) {
+      showMessage(t('lab.error.reset_turn_taking', { detail: normalizeCommandError(e).message }), 'error')
+    }
+  })
+}
+
+async function previewTurnTaking() {
+  if (!props.active || previewing.value) return
+  previewWasStopped = false
+  previewing.value = 'turn-taking'
+  try {
+    await invoke(LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND)
+  } catch (e) {
+    // Локализованная категория ошибки; raw-текст backend'а не показывается.
+    showMessage(t('lab.error.preview', { detail: t(labPreviewErrorKey(e)) }), 'error')
+  } finally {
+    if (previewing.value === 'turn-taking') previewing.value = null
+  }
+}
+
+// Назначения запуска turn-taking: фактические клавиши из исходных панелей.
+const turnTakingHotkeyChips = computed<string[]>(() => {
+  const binding = settings.value?.hotkeys?.turn_taking
+  if (!binding || !binding.key.trim()) return []
+  return [...binding.modifiers.map((m) => MODIFIER_LABELS[m] ?? m), hotkeyKeyLabel(binding.key)]
+})
+
+const turnTakingHotkeyOff = computed(() => settings.value?.hotkeys?.turn_taking?.enabled === false)
+
+const turnTakingLocalHotkeyChips = computed<string[]>(() => {
+  const binding = settings.value?.hotkeys?.turn_taking_local
+  if (!binding || !binding.key.trim()) return []
+  return [...binding.modifiers.map((m) => MODIFIER_LABELS[m] ?? m), hotkeyKeyLabel(binding.key)]
+})
+
+const turnTakingLocalHotkeyOff = computed(
+  () => settings.value?.hotkeys?.turn_taking_local?.enabled === false,
+)
+
+const turnTakingInterceptChips = computed<string[]>(() =>
+  (intercept.value?.bindings ?? [])
+    .filter((binding) => binding.action === 'turn_taking')
+    .map((binding) => formatInterceptKey(binding.key)),
+)
+
 /**
  * Черновик громкости на время перетаскивания/клавиатурного ввода:
  * `input` обновляет только его (без IPC, ползунок остаётся активным),
@@ -471,6 +634,7 @@ onUnmounted(() => {
 
     <template v-for="section in sections" :key="section.id">
       <section v-if="section.visible" class="ui-section lab-section" :data-lab-section="section.id">
+        <template v-if="section.id === 'background-input'">
         <div class="lab-section-header">
           <FlaskConical :size="18" aria-hidden="true" />
           <h2 class="ui-section-title">{{ t('lab.background_input.title') }}</h2>
@@ -524,7 +688,6 @@ onUnmounted(() => {
               />
               <span>{{ t(`lab.background_input.${kind}.column`) }}</span>
             </label>
-            <p class="ui-hint ui-hint--choice">{{ t(`lab.background_input.${kind}.hint`) }}</p>
 
             <div class="ui-composite lab-cue-controls">
               <button
@@ -540,7 +703,7 @@ onUnmounted(() => {
               </button>
               <button
                 type="button"
-                class="ui-icon-button ui-composite-action"
+                class="ui-icon-button ui-icon-button--adjacent ui-composite-action"
                 :title="t('lab.background_input.preview')"
                 :aria-label="t('lab.background_input.preview')"
                 :disabled="previewing !== null || saving || !active"
@@ -551,7 +714,7 @@ onUnmounted(() => {
               <button
                 v-if="previewing === kind"
                 type="button"
-                class="ui-icon-button ui-composite-action ui-action--stop"
+                class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--stop"
                 :title="t('lab.background_input.stop')"
                 :aria-label="t('lab.background_input.stop')"
                 @click="stopPreview"
@@ -560,7 +723,7 @@ onUnmounted(() => {
               </button>
               <button
                 type="button"
-                class="ui-icon-button ui-composite-action ui-action--danger"
+                class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--danger"
                 :title="t('lab.background_input.reset')"
                 :aria-label="t('lab.background_input.reset')"
                 :disabled="!cueOf(kind).path || saving || !active"
@@ -593,6 +756,118 @@ onUnmounted(() => {
           </div>
         </div>
         <p class="ui-hint">{{ t('lab.background_input.output_hint') }}</p>
+        </template>
+
+        <template v-else-if="section.id === 'turn-taking'">
+        <div class="lab-section-header">
+          <Hand :size="18" aria-hidden="true" />
+          <h2 class="ui-section-title">{{ t('lab.turn_taking.title') }}</h2>
+        </div>
+
+        <p class="ui-description">{{ t('lab.turn_taking.description') }}</p>
+
+        <!-- Фактические назначения запуска; редактирование остаётся в исходных
+             панелях. -->
+        <div class="lab-assignments">
+          <div class="lab-assignment" data-lab-assignment="turn-taking-hotkeys">
+            <span class="ui-label ui-label--secondary">{{ t('lab.assignments.hotkeys') }}</span>
+            <div class="lab-keys" :class="{ 'lab-keys--disabled': turnTakingHotkeyOff }">
+              <template v-if="turnTakingHotkeyChips.length">
+                <span v-for="chip in turnTakingHotkeyChips" :key="chip" class="lab-key">{{ chip }}</span>
+              </template>
+              <span v-else class="lab-unassigned">{{ t('lab.assignments.unassigned') }}</span>
+            </div>
+            <span v-if="turnTakingHotkeyOff" class="lab-assignment-note">{{ t('lab.assignments.disabled') }}</span>
+          </div>
+          <div class="lab-assignment" data-lab-assignment="turn-taking-local-hotkeys">
+            <span class="ui-label ui-label--secondary">{{ t('lab.assignments.local_hotkeys') }}</span>
+            <div class="lab-keys" :class="{ 'lab-keys--disabled': turnTakingLocalHotkeyOff }">
+              <template v-if="turnTakingLocalHotkeyChips.length">
+                <span v-for="chip in turnTakingLocalHotkeyChips" :key="chip" class="lab-key">{{ chip }}</span>
+              </template>
+              <span v-else class="lab-unassigned">{{ t('lab.assignments.unassigned') }}</span>
+            </div>
+            <span v-if="turnTakingLocalHotkeyOff" class="lab-assignment-note">{{ t('lab.assignments.disabled') }}</span>
+          </div>
+          <div class="lab-assignment" data-lab-assignment="turn-taking-intercept">
+            <span class="ui-label ui-label--secondary">{{ t('lab.assignments.intercept') }}</span>
+            <div class="lab-keys">
+              <template v-if="turnTakingInterceptChips.length">
+                <span v-for="chip in turnTakingInterceptChips" :key="chip" class="lab-key">{{ chip }}</span>
+              </template>
+              <span v-else class="lab-unassigned">{{ t('lab.assignments.unassigned') }}</span>
+            </div>
+            <span v-if="interceptOff" class="lab-assignment-note">{{ t('lab.assignments.intercept_disabled') }}</span>
+          </div>
+        </div>
+
+        <!-- Переключатель команды и файл клипа: локальное предпрослушивание
+             всегда играет только в локальные динамики. -->
+        <div class="lab-turn-taking-controls" data-lab-turn-taking-controls>
+          <label class="ui-choice-label">
+            <input
+              type="checkbox"
+              class="ui-choice-input"
+              :checked="turnTakingOf().enabled"
+              :disabled="saving || !active"
+              @change="toggleTurnTaking"
+            />
+            <span>{{ t('lab.turn_taking.enable') }}</span>
+          </label>
+
+          <div class="ui-composite lab-turn-taking-file">
+            <button
+              type="button"
+              class="ui-input ui-composite-field lab-cue-file"
+              :title="ttFileTitle"
+              :aria-label="t('lab.turn_taking.file_aria')"
+              :disabled="saving || !active"
+              @click="pickTurnTakingFile"
+            >
+              <span class="lab-cue-file-name">{{ ttFileLabel }}</span>
+              <FolderOpen class="lab-cue-file-icon" :size="18" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="ui-icon-button ui-icon-button--adjacent ui-composite-action"
+              :title="t('lab.turn_taking.preview')"
+              :aria-label="t('lab.turn_taking.preview')"
+              :disabled="previewing !== null || !turnTakingOf().path || saving || !active"
+              @click="previewTurnTaking"
+            >
+              <Play :size="18" />
+            </button>
+            <button
+              v-if="previewing === 'turn-taking'"
+              type="button"
+              class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--stop"
+              :title="t('lab.turn_taking.stop')"
+              :aria-label="t('lab.turn_taking.stop')"
+              @click="stopPreview"
+            >
+              <Square :size="18" />
+            </button>
+            <button
+              type="button"
+              class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--danger"
+              :title="t('lab.turn_taking.reset')"
+              :aria-label="t('lab.turn_taking.reset')"
+              :disabled="!turnTakingOf().path || saving || !active"
+              @click="resetTurnTaking"
+            >
+              <RotateCcw :size="18" />
+            </button>
+          </div>
+        </div>
+
+        <p
+          class="ui-hint"
+          data-lab-route="turn-taking"
+          :title="t('lab.turn_taking.hint')"
+        >
+          {{ t('lab.turn_taking.route') }}
+        </p>
+        </template>
       </section>
     </template>
   </div>
@@ -678,17 +953,20 @@ onUnmounted(() => {
 
 .lab-cues {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
-  gap: var(--ui-row-gap);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr));
+  gap: var(--ui-field-group-gap);
   margin-top: var(--ui-row-gap);
 }
 
 .lab-cue {
   min-width: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .lab-cue-controls {
-  margin-top: var(--ui-hint-gap);
+  margin-top: auto;
+  padding-top: var(--ui-hint-gap);
 }
 
 /* Поле выбора — кнопка в форме поля: вся область открывает диалог, справа
@@ -702,6 +980,10 @@ onUnmounted(() => {
   text-align: left;
   cursor: pointer;
   color: var(--color-text-primary);
+}
+
+.lab-cues .lab-cue-file {
+  padding-inline: var(--ui-field-group-gap);
 }
 
 .lab-cue-file:disabled {
@@ -724,6 +1006,23 @@ onUnmounted(() => {
 .lab-cue-file-icon {
   flex-shrink: 0;
   color: var(--color-text-secondary);
+}
+
+/* --- занять очередь в разговоре --- */
+
+/* Переключатель команды и файл клипа в одну строку; на узкой ширине файл
+   переносится под переключатель без горизонтального переполнения. */
+.lab-turn-taking-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ui-row-gap);
+  margin-top: var(--ui-row-gap);
+}
+
+.lab-turn-taking-file {
+  flex: 1;
+  min-width: min(100%, 18rem);
 }
 
 /* --- громкость --- */

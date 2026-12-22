@@ -16,6 +16,15 @@ export const LAB_STOP_PREVIEW_COMMAND = 'lab_stop_preview'
 export const LAB_PICK_SOUND_COMMAND = 'lab_pick_sound'
 export const LAB_RESET_SOUND_COMMAND = 'lab_reset_sound'
 
+/** «Занять очередь в разговоре» (TASK-131): выбор, сброс, прослушивание и локальный вызов клипа. */
+export const LAB_TURN_TAKING_PICK_SOUND_COMMAND = 'lab_turn_taking_pick_sound'
+export const LAB_TURN_TAKING_RESET_SOUND_COMMAND = 'lab_turn_taking_reset_sound'
+export const LAB_TURN_TAKING_PREVIEW_SOUND_COMMAND = 'lab_turn_taking_preview_sound'
+export const LAB_TURN_TAKING_TRIGGER_LOCAL_COMMAND = 'lab_turn_taking_trigger_local'
+
+/** Идентификатор команды turn-taking в списке действий «Перехвата». */
+export const TURN_TAKING_ACTION_ID = 'turn_taking'
+
 /** Backend → frontend: настроенный сигнал сеанса не смог проиграть. */
 export const LAB_SOUND_FAILED_EVENT = 'lab-sound-cue-failed'
 
@@ -83,10 +92,18 @@ export const LAB_FAILURE_LOCALE_KEYS: Record<LabSoundFailureCode, string> = {
 
 export const LAB_FAILURE_UNKNOWN_KEY = 'lab.error.generic'
 
+/** Коды отказа, специфичные для команды turn-taking (зеркало backend'а). */
+export type TurnTakingFailureCode = 'no_clip'
+
+const TURN_TAKING_FAILURE_KEYS: Record<TurnTakingFailureCode, string> = {
+  no_clip: 'lab.turn_taking.error.no_clip',
+}
+
 /**
- * Ключ локали для строки ошибки команды `lab_preview_sound`: она несёт код
- * вида `lab_sound_<category>`. Незнакомые и пустые строки получают общий
- * ключ — raw-текст не показывается.
+ * Ключ локали для строки ошибки команды предпрослушивания: она несёт код
+ * вида `lab_sound_<category>` (общие категории локального звука) либо
+ * `turn_taking_<category>` (специфика turn-taking). Незнакомые и пустые
+ * строки получают общий ключ — raw-текст не показывается.
  */
 export function labPreviewErrorKey(error: unknown): string {
   const message = typeof error === 'string'
@@ -94,6 +111,11 @@ export function labPreviewErrorKey(error: unknown): string {
     : error instanceof Error
       ? error.message
       : ''
+  const turnTakingMatch = /^turn_taking_([a-z_]+)/.exec(message)
+  if (turnTakingMatch) {
+    const code = turnTakingMatch[1] as TurnTakingFailureCode
+    return TURN_TAKING_FAILURE_KEYS[code] ?? LAB_FAILURE_UNKNOWN_KEY
+  }
   const match = /^lab_sound_([a-z_]+)/.exec(message)
   if (!match) return LAB_FAILURE_UNKNOWN_KEY
   return isLabSoundFailureCode(match[1])

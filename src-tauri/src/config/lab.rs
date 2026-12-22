@@ -128,12 +128,40 @@ impl BackgroundInputSoundSettings {
     }
 }
 
+/// «Занять очередь в разговоре» (TASK-131 / ROADMAP-149): один локальный
+/// аудиоклип на профиль, который по требованию уходит в штатный тракт речи.
+/// По умолчанию функция выключена и файла нет; встроенного звука нет —
+/// клип всегда выбирает пользователь. Предпрослушивание идёт только в
+/// локальные динамики, боевой вызов — через `PlaybackManager`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct TurnTakingSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute legacy path or a relative managed copy inside the data root.
+    /// `None` / empty means the command has no clip and stays silent.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Original file name of a managed pick, shown in the interface. `None`
+    /// for legacy selections.
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl TurnTakingSettings {
+    /// The command can fire: enabled and pointing at a non-empty path.
+    pub fn is_configured(&self) -> bool {
+        self.enabled && self.path.as_deref().is_some_and(|p| !p.trim().is_empty())
+    }
+}
+
 /// Root of the Lab panel settings. Future experiments add their own field
 /// next to `background_input`, never inside it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct LabSettings {
     #[serde(default)]
     pub background_input: BackgroundInputSoundSettings,
+    #[serde(default)]
+    pub turn_taking: TurnTakingSettings,
 }
 
 impl LabSettings {
@@ -165,6 +193,24 @@ mod tests {
         assert!(!partial.background_input.done.enabled);
     }
 
+    /// TASK-131: профиль без секции turn_taking (и без полей внутри неё)
+    /// загружается выключенной командой без файла — никакого самопроизвольного
+    /// звука и никаких занятых клавиш.
+    #[test]
+    fn legacy_deserialize_defaults_turn_taking_to_disabled_unassigned() {
+        let empty: LabSettings = serde_json::from_str("{}").unwrap();
+        assert!(!empty.turn_taking.enabled);
+        assert_eq!(empty.turn_taking.path, None);
+        assert_eq!(empty.turn_taking.display_name, None);
+        assert!(!empty.turn_taking.is_configured());
+
+        let partial: LabSettings =
+            serde_json::from_str(r#"{"turn_taking":{"enabled":true}}"#).unwrap();
+        assert!(partial.turn_taking.enabled);
+        assert_eq!(partial.turn_taking.path, None);
+        assert!(!partial.turn_taking.is_configured());
+    }
+
     #[test]
     fn settings_roundtrip_preserves_both_cues() {
         let settings = LabSettings {
@@ -180,6 +226,11 @@ mod tests {
                     display_name: Some("done.mp3".to_string()),
                 },
                 volume_percent: 60,
+            },
+            turn_taking: TurnTakingSettings {
+                enabled: true,
+                path: Some("sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav".to_string()),
+                display_name: Some("one-sec.mp3".to_string()),
             },
         };
         let json = serde_json::to_string(&settings).unwrap();

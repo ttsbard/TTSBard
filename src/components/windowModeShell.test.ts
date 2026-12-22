@@ -213,6 +213,8 @@ function makeSettingsDto(overrides: {
     hotkeys: {
       toggle_minimal_mode: { modifiers: ['ctrl'], key: 'M' },
       return_previous_window: { modifiers: [], key: '' },
+      turn_taking: { modifiers: [], key: '', enabled: false },
+      turn_taking_local: { modifiers: [], key: '', enabled: false },
       sound_panel: { modifiers: [], key: '' },
       playback_control_window: { modifiers: [], key: '' },
       // Mirror the real dto: the editor hotkey section always defines the
@@ -883,5 +885,91 @@ describe('output controls placement and shortcut lifetime (ROADMAP-143)', () => 
     await flushPromises()
     expect(pressed.defaultPrevented).toBe(false)
     expect(countInvokes('set_virtual_mic_enabled')).toBe(0)
+  })
+})
+
+describe('turn_taking_local main-window hotkey', () => {
+  it('fires inside CodeMirror contentEditable without leaking keystrokes or repeats, and skips guards', async () => {
+    tauri.invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'get_all_app_settings') {
+        const dto = makeSettingsDto()
+        ;(dto.hotkeys as Record<string, unknown>).turn_taking_local = {
+          modifiers: ['alt'],
+          key: 'T',
+          enabled: true,
+        }
+        return Promise.resolve(dto)
+      }
+      return defaultInvoke(cmd)
+    })
+    await mountShell()
+    await flushPromises()
+
+    const cmEditor = document.createElement('div')
+    cmEditor.className = 'cm-editor'
+    const cmContent = document.createElement('div')
+    cmContent.className = 'cm-content'
+    cmContent.setAttribute('contenteditable', 'true')
+    Object.defineProperty(cmContent, 'isContentEditable', { value: true, configurable: true })
+    cmEditor.appendChild(cmContent)
+    document.body.appendChild(cmEditor)
+
+    const fireOn = (
+      target: EventTarget,
+      opts: Partial<KeyboardEventInit> = {},
+    ): KeyboardEvent => {
+      const ev = new KeyboardEvent('keydown', {
+        code: 'KeyT',
+        altKey: true,
+        bubbles: true,
+        cancelable: true,
+        ...opts,
+      })
+      target.dispatchEvent(ev)
+      return ev
+    }
+
+    // 1. Inside CodeMirror: fires once, prevented so no character/submit leaks.
+    const cmEv = fireOn(cmContent)
+    await flushPromises()
+    expect(cmEv.defaultPrevented).toBe(true)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    // 2. Auto-repeat while held: prevented, but does not re-trigger.
+    const repeatEv = fireOn(cmContent, { repeat: true })
+    await flushPromises()
+    expect(repeatEv.defaultPrevented).toBe(true)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    // 3. IME composition: not intercepted.
+    const imeEv = fireOn(cmContent, { isComposing: true })
+    expect(imeEv.defaultPrevented).toBe(false)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    // 4. Recording a hotkey: not intercepted.
+    setMainWindowOutputControlsRecording('hotkeys-panel', true)
+    const recEv = fireOn(cmContent)
+    setMainWindowOutputControlsRecording('hotkeys-panel', false)
+    expect(recEv.defaultPrevented).toBe(false)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    // 5. Unrelated form input: not intercepted.
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    const inputEv = fireOn(input)
+    input.remove()
+    expect(inputEv.defaultPrevented).toBe(false)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    // 6. Modal dialog open: not intercepted.
+    const modal = document.createElement('div')
+    modal.setAttribute('aria-modal', 'true')
+    document.body.appendChild(modal)
+    const modalEv = fireOn(cmContent)
+    modal.remove()
+    expect(modalEv.defaultPrevented).toBe(false)
+    expect(countInvokes('lab_turn_taking_trigger_local')).toBe(1)
+
+    cmEditor.remove()
   })
 })

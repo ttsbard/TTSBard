@@ -840,6 +840,11 @@ pub fn run() {
             // Managed lab sound storage (ROADMAP-148)
             commands::lab::lab_pick_sound,
             commands::lab::lab_reset_sound,
+            // Занять очередь в разговоре (TASK-131)
+            commands::lab::lab_turn_taking_pick_sound,
+            commands::lab::lab_turn_taking_reset_sound,
+            commands::lab::lab_turn_taking_preview_sound,
+            commands::lab::lab_turn_taking_trigger_local,
             toggle_playback_control_window,
             close_playback_control_window,
             toggle_soundpanel_window,

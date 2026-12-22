@@ -22,8 +22,9 @@ To type a message while the game stays active, try [background input on Windows]
 ## Configure shortcuts
 
 Open **Hotkeys** in the sidebar, choose a function, click record, press a
-combination and save. Sound panel, main window, playback actions/control and
-return-focus bindings can be customized.
+combination and save. Sound panel, main window, playback actions/control,
+return-focus and the main-window local “Claim your turn in the conversation”
+bindings can be customized.
 
 You can assign NumPad keys to global shortcuts, local main-window actions and
 editor actions. Turn on Num Lock for global shortcuts that use NumPad

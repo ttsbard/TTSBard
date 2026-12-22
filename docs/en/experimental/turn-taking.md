@@ -6,19 +6,32 @@ Someone in voice chat asks which way to approach. You start typing, but
 your team has already moved on to the next decision. A quick **“One sec,
 I'm typing”** could get their attention and give you time to finish.
 
-## How the experiment would work
+## How it works
 
-1. Choose a short sound or a phrase recorded in advance on the
-   [sound panel](../user/soundpanel.md). Assign a global hotkey or a
-   single intercepted key to it.
-2. When you want to speak, press the key once. Your teammates hear the
-   cue in voice chat right away. The panel stays closed.
-3. Type your reply in your usual editor and press Enter. Your team hears
-   the full message, such as “Let's go left. There's cover there.”
+The “Claim your turn in the conversation” command lives in the Lab panel.
 
-You decide when to ask for a turn. Opening the editor stays silent.
-With regular teammates, you could agree that a familiar sound means
-“I'm typing.” A short phrase may be clearer to people you've just met.
+1. Turn the command on and pick one sound file (wav, mp3, ogg, flac).
+   “Preview” plays the clip through your local speakers only. If the local
+   output matches the virtual microphone, playback is refused: the check
+   never leaks the clip to the broadcast.
+2. Choose one of three ways to trigger it (no keys are taken by default):
+   - **Global hotkey** in “Hotkeys” (“Claim your turn in the conversation”, right after background input) — works from a game or any other window;
+   - **Key interception** in “Key interception” — a single key intercepted outside TTSBard;
+   - **Main-window local hotkey** in the “Main window” group of “Hotkeys” — works only while the main TTSBard window is active, including the editor in normal and compact modes, leaving the key free in games.
+3. One press — one run. Holding the key longer than the clip does not
+   repeat the signal; releasing it allows the next press. No windows open
+   and the focus stays where it was.
+
+The clip goes through the regular speech tract: speakers, the virtual
+microphone and VBAN play it when those outputs are enabled, at their own
+volumes. Outputs are never turned on automatically. The “Sound output”
+hint in Lab lists the enabled outputs and warns you when only speakers are
+on — then your teammates will not hear the signal. If another message is
+already playing, the clip joins the regular speech queue. No text is sent
+anywhere: not to chat, not to history, not to speech synthesis.
+
+During background input the command stays silent: text capture keeps
+priority. Lab does not need to be open for the command to work.
 
 ## Why it might help
 

@@ -236,6 +236,11 @@
         "display_name": null
       },
       "volume_percent": 100
+    },
+    "turn_taking": {
+      "enabled": false,
+      "path": null,
+      "display_name": null
     }
   },
   "logging": {
@@ -323,6 +328,14 @@
       "key": ""
     },
     "no_focus_capture": {
+      "modifiers": [],
+      "key": ""
+    },
+    "turn_taking": {
+      "modifiers": [],
+      "key": ""
+    },
+    "turn_taking_local": {
       "modifiers": [],
       "key": ""
     },

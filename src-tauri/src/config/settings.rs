@@ -4220,6 +4220,8 @@ impl SettingsManager {
             "toggle_minimal_mode" => super::hotkeys::Hotkey::default_toggle_minimal_mode(),
             "ocr_capture" => super::hotkeys::Hotkey::default_ocr_capture(),
             "no_focus_capture" => super::hotkeys::Hotkey::default_no_focus_capture(),
+            "turn_taking" => super::hotkeys::Hotkey::default_turn_taking(),
+            "turn_taking_local" => super::hotkeys::Hotkey::default_turn_taking_local(),
             _ => return Err(anyhow::anyhow!("Invalid hotkey name: {}", name)),
         };
         self.update_settings_atomically(|settings| {
@@ -9409,6 +9411,11 @@ mod tests {
                     display_name: None,
                 },
                 volume_percent: 70,
+            },
+            turn_taking: crate::config::lab::TurnTakingSettings {
+                enabled: true,
+                path: Some("sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav".to_string()),
+                display_name: Some("one-sec.mp3".to_string()),
             },
         };
         manager.set_lab_settings(desired.clone()).unwrap();

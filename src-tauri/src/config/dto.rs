@@ -1509,6 +1509,8 @@ pub struct HotkeySettingsDto {
     pub toggle_minimal_mode: HotkeyDto,
     pub ocr_capture: HotkeyDto,
     pub no_focus_capture: HotkeyDto,
+    pub turn_taking: HotkeyDto,
+    pub turn_taking_local: HotkeyDto,
     pub editor: EditorHotkeySettingsDto,
 }
 
@@ -1525,6 +1527,8 @@ impl From<HotkeySettings> for HotkeySettingsDto {
             toggle_minimal_mode: h.toggle_minimal_mode.into(),
             ocr_capture: h.ocr_capture.into(),
             no_focus_capture: h.no_focus_capture.into(),
+            turn_taking: h.turn_taking.into(),
+            turn_taking_local: h.turn_taking_local.into(),
             editor: h.editor.into(),
         }
     }
@@ -1543,6 +1547,8 @@ impl From<HotkeySettingsDto> for HotkeySettings {
             toggle_minimal_mode: dto.toggle_minimal_mode.into(),
             ocr_capture: dto.ocr_capture.into(),
             no_focus_capture: dto.no_focus_capture.into(),
+            turn_taking: dto.turn_taking.into(),
+            turn_taking_local: dto.turn_taking_local.into(),
             editor: dto.editor.into(),
         }
     }
@@ -2057,6 +2063,7 @@ mod tests {
                 },
                 volume_percent: 80,
             },
+            turn_taking: crate::config::lab::TurnTakingSettings::default(),
         };
 
         let logging = LoggingSettingsDto {
@@ -2158,6 +2165,16 @@ mod tests {
                 modifiers: vec![HotkeyModifierDto::Ctrl, HotkeyModifierDto::Shift],
                 key: "F8".into(),
                 enabled: true,
+            },
+            turn_taking: HotkeyDto {
+                modifiers: vec![],
+                key: String::new(),
+                enabled: false,
+            },
+            turn_taking_local: HotkeyDto {
+                modifiers: vec![],
+                key: String::new(),
+                enabled: false,
             },
             editor: EditorHotkeySettingsDto {
                 edit_word: HotkeyDto {
@@ -2600,6 +2617,16 @@ mod tests {
                 key: String::new(),
                 enabled: true,
             },
+            turn_taking: HotkeyDto {
+                modifiers: vec![],
+                key: String::new(),
+                enabled: true,
+            },
+            turn_taking_local: HotkeyDto {
+                modifiers: vec![],
+                key: String::new(),
+                enabled: true,
+            },
             editor: EditorHotkeySettingsDto {
                 edit_word: HotkeyDto {
                     modifiers: vec![],
@@ -2720,6 +2747,7 @@ mod tests {
                 },
                 volume_percent: 100,
             },
+            turn_taking: crate::config::lab::TurnTakingSettings::default(),
         };
 
         AppSettingsDto {

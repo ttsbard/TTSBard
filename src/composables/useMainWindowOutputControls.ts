@@ -215,7 +215,8 @@ export function getMainWindowOutputControls(context: AppSettingsContext): MainWi
     if (!hotkeys) return false
     return (
       matchesLocalHotkey(hotkeys.return_previous_window, event) ||
-      matchesLocalHotkey(hotkeys.toggle_minimal_mode, event)
+      matchesLocalHotkey(hotkeys.toggle_minimal_mode, event) ||
+      matchesLocalHotkey(hotkeys.turn_taking_local, event)
     )
   }
 

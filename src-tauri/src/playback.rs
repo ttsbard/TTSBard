@@ -312,7 +312,43 @@ enum EnqueueState {
     Rejected,
 }
 
+/// TASK-131: префикс идентификаторов клипа «Занять очередь в разговоре».
+/// Общий с `commands/lab.rs`, который назначает идентификаторы. Клип — не
+/// речь TTS: повтор транспорта его не перезапускает (ревью 002), а
+/// старт-диагностика аудиопотока узнаёт клип по этому префиксу.
+pub const TURN_TAKING_CLIP_ID_PREFIX: &str = "turn-taking-";
+
+/// TASK-131: принадлежность идентификатора клипу «Занять очередь».
+fn is_turn_taking_clip(id: &str) -> bool {
+    id.starts_with(TURN_TAKING_CLIP_ID_PREFIX)
+}
+
+/// TASK-131: результат постановки клипа «Занять очередь в разговоре» —
+/// диагностика свободного и занятого тракта в логе `turn_taking`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueOutcome {
+    /// Фраза стала текущей немедленно (свободный тракт).
+    Started,
+    /// Фраза ушла в общую очередь (тракт занят речью).
+    Queued,
+    /// Очередь переполнена, клип отброшен.
+    Rejected,
+}
+
+/// Отобразить внутреннее состояние постановки на исход для диагностики.
+fn enqueue_outcome(state: &EnqueueState) -> EnqueueOutcome {
+    match state {
+        EnqueueState::SendToThread(_) => EnqueueOutcome::Started,
+        EnqueueState::Queued => EnqueueOutcome::Queued,
+        EnqueueState::Rejected => EnqueueOutcome::Rejected,
+    }
+}
+
 impl Shared {
+    /// Тестовый помощник: общая постановка речи с записью в `audio_cache`.
+    /// Продакшен-пути используют [`Self::enqueue_state_inner`] с явным
+    /// признаком кэширования.
+    #[cfg(test)]
     fn enqueue_state(
         &mut self,
         id: String,
@@ -322,16 +358,35 @@ impl Shared {
         mic: Option<OutputConfig>,
         vban_gain: Option<f32>,
     ) -> EnqueueState {
-        let ts = Utc::now().timestamp_millis();
-        self.audio_cache.retain(|c| c.id != id);
-        self.audio_cache.push_back(CachedPhrase {
-            id: id.clone(),
-            text: text.clone(),
-            audio: Arc::clone(&audio),
-            timestamp: ts,
-        });
-        if self.audio_cache.len() > AUDIO_CACHE_SIZE {
-            self.audio_cache.pop_front();
+        self.enqueue_state_inner(id, text, audio, speaker, mic, vban_gain, true)
+    }
+
+    /// TASK-131 (`cache_audio = false`): поставить фразу без записи в
+    /// `audio_cache` — недавние и повтор остаются только у речи TTS, при этом
+    /// обычные очередь, пауза/стоп и порядок воспроизведения сохраняются.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_state_inner(
+        &mut self,
+        id: String,
+        text: String,
+        audio: Arc<AudioPcm>,
+        speaker: Option<OutputConfig>,
+        mic: Option<OutputConfig>,
+        vban_gain: Option<f32>,
+        cache_audio: bool,
+    ) -> EnqueueState {
+        if cache_audio {
+            let ts = Utc::now().timestamp_millis();
+            self.audio_cache.retain(|c| c.id != id);
+            self.audio_cache.push_back(CachedPhrase {
+                id: id.clone(),
+                text: text.clone(),
+                audio: Arc::clone(&audio),
+                timestamp: ts,
+            });
+            if self.audio_cache.len() > AUDIO_CACHE_SIZE {
+                self.audio_cache.pop_front();
+            }
         }
 
         if self.current.is_some()
@@ -384,7 +439,13 @@ impl Shared {
     }
 
     fn can_repeat(&self) -> bool {
-        self.current.is_some()
+        // TASK-131 (ревью 002): клип «Занять очередь» — разовый сигнал, он не
+        // «последняя фраза»: повтор транспорта его не перезапускает и пока
+        // клип текущий, действие недоступно. Смену current между запросом и
+        // обработкой команды дополнительно отсекает проверка в thread_loop.
+        self.current
+            .as_ref()
+            .is_some_and(|p| !is_turn_taking_clip(&p.id))
     }
 
     fn finish_inner(&mut self) -> Option<QueuedPhrase> {
@@ -596,7 +657,10 @@ fn live_mic_enabled(settings_cache: &RwLock<crate::config::AppSettings>) -> bool
 /// стороны, чтобы не допустить даже короткой подачи после выключения.
 /// `None` — кандидата нет (устройство не настроено или тип воспроизведения
 /// сознательно без mic): конфигурация не появляется из ниоткуда.
-fn mic_start_allowed(
+/// `pub(crate)`: тесты commands/lab.rs проверяют этой же функцией, что
+/// принятый клип «Занять очередь» получает микрофон после включения
+/// переключателя при ожидании в очереди.
+pub(crate) fn mic_start_allowed(
     captured_mic: Option<&OutputConfig>,
     settings_cache: &RwLock<crate::config::AppSettings>,
 ) -> bool {
@@ -868,6 +932,17 @@ impl PlaybackManager {
                     }
                     stopped = false;
 
+                    // Диагностика «Занять очередь» (ревью 002): интервал от
+                    // передачи фразы аудиопотоку до фактического старта
+                    // первого выхода. Для занятого тракта команда приходит
+                    // только при продвижении очереди, поэтому интервал
+                    // измеряет старт, а не ожидание в очереди; полный
+                    // интервал нажатия до звука складывается из
+                    // enqueue_latency_ms (commands/lab.rs) и этого значения
+                    // по одному id.
+                    let turn_taking_handoff =
+                        is_turn_taking_clip(&phrase.id).then(std::time::Instant::now);
+
                     let spk_cfg = phrase.speaker.clone();
                     let mic_cfg = phrase.mic.clone();
                     let audio = phrase.audio.clone();
@@ -924,6 +999,22 @@ impl PlaybackManager {
                     if local_started || vban_started {
                         playing = true;
                         state.write().status = PlaybackStatus::Playing;
+                        // Старт первого выхода клипа «Занять очередь» — это
+                        // программный старт (открытый sink или отправленная
+                        // сетевая дорожка); слышимость на устройстве/у
+                        // слушателя он не подтверждает (ревью 002).
+                        if let Some(handoff) = turn_taking_handoff {
+                            let start_latency_ms =
+                                u64::try_from(handoff.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            let outputs = if local_started && vban_started {
+                                "local+network"
+                            } else if local_started {
+                                "local"
+                            } else {
+                                "network-only (software start: no local device)"
+                            };
+                            info!(target: "turn_taking", id = %phrase.id, start_latency_ms, outputs, "Turn-taking clip output started");
+                        }
                         let _ = internal_ev.send(crate::events::AppEvent::PlaybackStarted {
                             text_id: phrase.id.clone(),
                             text: phrase.text.clone(),
@@ -939,6 +1030,12 @@ impl PlaybackManager {
                     } else {
                         vban_speech = None;
                         warn!(target: "playback", "No output — playback NOT started (speaker, mic and VBAN all failed)");
+                        // Ревью 002: без устройства старт не состоялся —
+                        // честно фиксируем, что измерить задержку до звука
+                        // невозможно.
+                        if is_turn_taking_clip(&phrase.id) {
+                            warn!(target: "turn_taking", id = %phrase.id, "Turn-taking clip start failed: no output could be opened, the start latency is not measurable");
+                        }
                         let failed_id = phrase.id.clone();
                         let _ = internal_ev.send(crate::events::AppEvent::PlaybackFailed {
                             text_id: failed_id.clone(),
@@ -1009,6 +1106,21 @@ impl PlaybackManager {
                 Ok(Cmd::Repeat) => {
                     if !playing {
                         warn!("Repeat: nothing playing");
+                        continue;
+                    }
+                    // TASK-131 (ревью 002): клип «Занять очередь» — разовый
+                    // сигнал; «Повтор последней фразы» (транспортный повтор)
+                    // не перезапускает его. Проверка именно на момент
+                    // обработки команды: между запросом repeat() и этим
+                    // местом current мог смениться (клип закончился —
+                    // началась речь, или наоборот).
+                    if state
+                        .read()
+                        .current
+                        .as_ref()
+                        .is_some_and(|p| is_turn_taking_clip(&p.id))
+                    {
+                        debug!(target: "turn_taking", "Repeat ignored: the turn-taking clip is a one-shot signal, not the last TTS phrase");
                         continue;
                     }
                     let vban_paused_before = matches!(
@@ -1230,9 +1342,28 @@ impl PlaybackManager {
         mic: Option<OutputConfig>,
         vban_gain: Option<f32>,
     ) -> bool {
-        self.enqueue_inner(id, text, audio, speaker, mic, vban_gain)
+        self.enqueue_inner(id, text, audio, speaker, mic, vban_gain, true)
+            != EnqueueOutcome::Rejected
     }
 
+    /// TASK-131: поставить клип «Занять очередь в разговоре» в штатную очередь
+    /// без записи в `audio_cache`: недавние фразы (`recent`) и повтор
+    /// (`can_replay`/`replay_from_cache`) остаются только у речи TTS, а обычные
+    /// очередь, пауза/стоп и порядок воспроизведения сохраняются. Возврат
+    /// различает свободный и занятый тракт для диагностики постановки.
+    pub fn enqueue_without_cache(
+        &self,
+        id: String,
+        text: String,
+        audio: AudioPcm,
+        speaker: Option<OutputConfig>,
+        mic: Option<OutputConfig>,
+        vban_gain: Option<f32>,
+    ) -> EnqueueOutcome {
+        self.enqueue_inner(id, text, audio, speaker, mic, vban_gain, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_inner(
         &self,
         id: String,
@@ -1241,25 +1372,41 @@ impl PlaybackManager {
         speaker: Option<OutputConfig>,
         mic: Option<OutputConfig>,
         vban_gain: Option<f32>,
-    ) -> bool {
+        cache_audio: bool,
+    ) -> EnqueueOutcome {
         let arc_audio = Arc::new(audio);
         let mut s = self.state.write();
-        match s.enqueue_state(id, text, arc_audio, speaker, mic, vban_gain) {
-            EnqueueState::SendToThread(phrase) => {
+        let outcome = enqueue_outcome(&s.enqueue_state_inner(
+            id,
+            text,
+            arc_audio,
+            speaker,
+            mic,
+            vban_gain,
+            cache_audio,
+        ));
+        match outcome {
+            EnqueueOutcome::Started => {
+                let phrase_state = {
+                    let phrase = s
+                        .current
+                        .as_ref()
+                        .expect("Started implies a current phrase");
+                    Cmd::Enqueue(phrase.clone())
+                };
                 drop(s);
-                let _ = self.cmd_tx.send(Cmd::Enqueue(phrase));
+                let _ = self.cmd_tx.send(phrase_state);
                 let _ = self.app_handle.emit("queue-changed", ());
-                true
             }
-            EnqueueState::Queued => {
+            EnqueueOutcome::Queued => {
                 let _ = self.app_handle.emit("queue-changed", ());
-                true
             }
-            EnqueueState::Rejected => {
+            EnqueueOutcome::Rejected => {
+                drop(s);
                 warn!("Playback queue full ({MAX_QUEUE}), phrase dropped");
-                false
             }
         }
+        outcome
     }
 
     pub fn pause(&self) -> bool {
@@ -1599,6 +1746,264 @@ mod tests {
             _ => panic!("expected SendToThread"),
         }
         assert_eq!(s.current.as_ref().unwrap().id, "id1");
+    }
+
+    // ── enqueue без записи в audio_cache (TASK-131, «Занять очередь») ──
+
+    /// Отображение постановки на диагностический исход различает свободный и
+    /// занятый тракт, но не переворачиваетRejected в успех.
+    #[test]
+    fn enqueue_outcome_maps_state_for_diagnostics() {
+        let audio = Arc::new(dummy_audio());
+        let mut s = make_shared();
+        let state = s.enqueue_state_inner(
+            "tt".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::clone(&audio),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(enqueue_outcome(&state), EnqueueOutcome::Started);
+
+        let mut busy = make_shared_playing();
+        let queued = busy.enqueue_state_inner(
+            "tt".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::clone(&audio),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(enqueue_outcome(&queued), EnqueueOutcome::Queued);
+
+        let mut full = make_shared_playing();
+        for i in 0..MAX_QUEUE {
+            full.enqueue_state_inner(
+                format!("filler-{i}"),
+                "f".into(),
+                Arc::clone(&audio),
+                None,
+                None,
+                None,
+                false,
+            );
+        }
+        let rejected = full.enqueue_state_inner(
+            "tt".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::clone(&audio),
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(enqueue_outcome(&rejected), EnqueueOutcome::Rejected);
+    }
+
+    /// Свободный тракт: клип становится текущим, но не попадает в audio_cache —
+    /// недавние (`recent`) и повтор остаются только у речи TTS.
+    #[test]
+    fn enqueue_without_cache_skips_audio_cache_when_idle() {
+        let mut s = make_shared();
+        match s.enqueue_state_inner(
+            "turn-taking-1".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+            false,
+        ) {
+            EnqueueState::SendToThread(p) => assert_eq!(p.id, "turn-taking-1"),
+            _ => panic!("expected SendToThread"),
+        }
+        assert_eq!(s.current.as_ref().unwrap().id, "turn-taking-1");
+        assert!(
+            s.audio_cache.is_empty(),
+            "uncached enqueue must not write audio_cache"
+        );
+        assert!(s.find_in_cache("turn-taking-1").is_none());
+    }
+
+    /// Занятый тракт: клип встаёт в общую очередь (обычный порядок, без
+    /// отдельной очереди и приоритета) и тоже не пишет audio_cache.
+    #[test]
+    fn enqueue_without_cache_queues_normally_when_busy() {
+        let mut s = make_shared_playing();
+        match s.enqueue_state_inner(
+            "turn-taking-1".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+            false,
+        ) {
+            EnqueueState::Queued => {}
+            _ => panic!("expected Queued"),
+        }
+        assert_eq!(s.queue.len(), 1);
+        assert_eq!(s.queue[0].id, "turn-taking-1");
+        assert!(
+            !s.audio_cache.iter().any(|c| c.id == "turn-taking-1"),
+            "uncached enqueue must not write audio_cache"
+        );
+        // DTO недавних не содержит клип.
+        let dto = s.get_state_dto();
+        assert!(dto.recent.iter().all(|r| r.id != "turn-taking-1"));
+        assert_eq!(dto.queue, vec!["Занять очередь в разговоре".to_string()]);
+        // Кэш-повтор для клипа недоступен.
+        assert!(s.find_in_cache("turn-taking-1").is_none());
+    }
+
+    /// Клип без кэша завершается штатно: очередь двигается, состояние уходит в
+    /// Idle, никаких следов в audio_cache.
+    #[test]
+    fn enqueue_without_cache_finish_advances_like_speech() {
+        let mut s = make_shared();
+        match s.enqueue_state_inner(
+            "turn-taking-1".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+            false,
+        ) {
+            EnqueueState::SendToThread(_) => {}
+            _ => panic!("expected SendToThread"),
+        }
+        let next = s.finish_inner();
+        assert!(next.is_none());
+        assert_eq!(s.status, PlaybackStatus::Idle);
+        assert!(s.current.is_none());
+        assert!(s.audio_cache.is_empty());
+    }
+
+    /// Кэшированная речь через общий путь сохраняет прежнее поведение: запись
+    /// в audio_cache не потеряна после рефакторинга enqueue_state.
+    #[test]
+    fn enqueue_state_still_caches_audio() {
+        let mut s = make_shared();
+        match s.enqueue_state(
+            "id1".into(),
+            "hello".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+        ) {
+            EnqueueState::SendToThread(_) => {}
+            _ => panic!("expected SendToThread"),
+        }
+        assert!(s.find_in_cache("id1").is_some());
+    }
+
+    // ── повтор транспорта и клип «Занять очередь» (TASK-131, ревью 002) ──
+
+    /// Префикс узнаёт только клипы: у обычной речи и у голого слова
+    /// «turn-taking» совпадения нет.
+    #[test]
+    fn turn_taking_clip_prefix_recognizes_only_clip_ids() {
+        assert!(is_turn_taking_clip("turn-taking-0"));
+        assert!(is_turn_taking_clip("turn-taking-42"));
+        assert!(!is_turn_taking_clip("id1"));
+        assert!(!is_turn_taking_clip("current"));
+        assert!(!is_turn_taking_clip("turn-taking"));
+        assert!(!is_turn_taking_clip(""));
+    }
+
+    /// Гейт запроса повтора: пока клип — текущая фраза, «Повтор последней
+    /// фразы» недоступен; обычная речь повторяется как раньше (включая
+    /// паузу — can_repeat не смотрит на статус).
+    #[test]
+    fn can_repeat_excludes_the_turn_taking_clip() {
+        let mut s = make_shared();
+        s.current = Some(QueuedPhrase {
+            id: "turn-taking-7".into(),
+            text: TURN_TAKING_CLIP_ID_PREFIX.into(),
+            audio: Arc::new(dummy_audio()),
+            speaker: None,
+            mic: None,
+            vban_gain: None,
+        });
+        s.status = PlaybackStatus::Playing;
+        assert!(
+            !s.can_repeat(),
+            "the clip must not be repeatable as the last phrase"
+        );
+        s.current = Some(QueuedPhrase {
+            id: "tts-b".into(),
+            text: "speech".into(),
+            audio: Arc::new(dummy_audio()),
+            speaker: None,
+            mic: None,
+            vban_gain: None,
+        });
+        assert!(s.can_repeat(), "speech keeps the ordinary repeat");
+    }
+
+    /// TTS A → сигнал → TTS B (ревью 002): клип встаёт между A и B в общую
+    /// очередь, не вытесняет A из недавних, не попадает в audio_cache (не
+    /// становится последней фразой TTS) и не повторяется из истории; после
+    /// завершения клипа очередь двигается к B в штатном порядке.
+    #[test]
+    fn clip_between_two_phrases_keeps_speech_cache_and_order() {
+        // A — текущая речь (в кэше), сигнал встаёт сразу за ней.
+        let mut s = make_shared_playing();
+        match s.enqueue_state_inner(
+            "turn-taking-1".into(),
+            "Занять очередь в разговоре".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+            false,
+        ) {
+            EnqueueState::Queued => {}
+            _ => panic!("expected Queued"),
+        }
+        // Обычная речь B встаёт после сигнала: отдельной очереди и
+        // приоритета нет, порядок общий.
+        match s.enqueue_state(
+            "tts-b".into(),
+            "speech B".into(),
+            Arc::new(dummy_audio()),
+            None,
+            None,
+            None,
+        ) {
+            EnqueueState::Queued => {}
+            _ => panic!("expected Queued"),
+        }
+        assert_eq!(
+            s.queue[0].id, "turn-taking-1",
+            "the clip plays between A and B"
+        );
+        assert_eq!(s.queue[1].id, "tts-b");
+        // Недавние — только речь TTS: клип не вытеснил A и сам не попал.
+        let dto = s.get_state_dto();
+        assert!(
+            dto.recent.iter().any(|r| r.id == "current"),
+            "A stays in recent"
+        );
+        assert!(dto.recent.iter().all(|r| !is_turn_taking_clip(&r.id)));
+        // Клип не стал последней фразой: кэш-повтор для него невозможен.
+        assert!(s.find_in_cache("turn-taking-1").is_none());
+        assert!(!s.has_cached_audio("turn-taking-1"));
+        // Завершение A двигает очередь штатно: клип, затем B, затем Idle.
+        let next = s.finish_inner().expect("the clip is next");
+        assert_eq!(next.id, "turn-taking-1");
+        let after = s.finish_inner().expect("speech B follows the clip");
+        assert_eq!(after.id, "tts-b");
+        let drained = s.finish_inner();
+        assert!(drained.is_none());
+        assert_eq!(s.status, PlaybackStatus::Idle);
+        // Речь A осталась в кэше, клип следов не оставил.
+        assert!(s.audio_cache.iter().all(|c| !is_turn_taking_clip(&c.id)));
     }
 
     #[test]

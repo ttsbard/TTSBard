@@ -28,7 +28,9 @@ import {
   disposeMainWindowOutputControls,
   getMainWindowOutputControls,
   getOutputControlsPlacement,
+  isMainWindowOutputControlsRecording,
 } from './composables/useMainWindowOutputControls'
+import { LAB_TURN_TAKING_TRIGGER_LOCAL_COMMAND } from './ipc/lab'
 import UpdateInstallModal from './components/settings/UpdateInstallModal.vue'
 import { t } from './i18n'
 import { interfaceFontCssStack, parseInterfaceFontSize, toInterfaceFontFamily, INTERFACE_FONT_SIZE_DEFAULT } from './utils/interfaceFont'
@@ -493,6 +495,33 @@ function handleToggleMinimalKeydown(event: KeyboardEvent) {
   void handleToggleMinimalMode()
 }
 
+// Main-window-local turn-taking hotkey (ROADMAP-149, stage 2): capture-phase
+// listener so CodeMirror (.cm-content) and normal mode both work without
+// inserting characters, submitting text, or firing a second command.
+function handleTurnTakingLocalKeydown(event: KeyboardEvent) {
+  if (event.defaultPrevented || event.isComposing) return
+  if (isMainWindowOutputControlsRecording() || isNoFocusCaptureActive()) return
+  const target = event.target instanceof Element ? (event.target as HTMLElement) : null
+  if (
+    document.querySelector('[aria-modal="true"]') ||
+    target?.closest('[aria-modal="true"], [role="dialog"]')
+  ) {
+    return
+  }
+  if (
+    ['INPUT', 'TEXTAREA', 'SELECT'].includes(target?.tagName ?? '') ||
+    (target?.isContentEditable && !target.closest('.cm-editor'))
+  ) {
+    return
+  }
+  const hotkey = appSettings.settings.value?.hotkeys?.turn_taking_local
+  if (!matchesLocalHotkey(hotkey, event)) return
+  event.preventDefault()
+  event.stopImmediatePropagation()
+  if (event.repeat) return
+  void invoke(LAB_TURN_TAKING_TRIGGER_LOCAL_COMMAND).catch(() => {})
+}
+
 // Initialize Telegram session on app start
 onMounted(async () => {
   debugLog('[App] 🚀 App mounted')
@@ -505,6 +534,7 @@ onMounted(async () => {
     savedThemeInSettings: appSettings.settings.value?.general?.theme
   })
 
+  document.addEventListener('keydown', handleTurnTakingLocalKeydown, true)
   document.addEventListener('keydown', handleReturnFocusKeydown)
   document.addEventListener('keydown', handleToggleMinimalKeydown)
   mainWindowOutputControls.attachListener()
@@ -638,6 +668,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  document.removeEventListener('keydown', handleTurnTakingLocalKeydown, true)
   document.removeEventListener('keydown', handleReturnFocusKeydown)
   document.removeEventListener('keydown', handleToggleMinimalKeydown)
   disposeMainWindowOutputControls()

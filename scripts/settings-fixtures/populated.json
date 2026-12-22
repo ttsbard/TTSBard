@@ -268,6 +268,11 @@
         "display_name": null
       },
       "volume_percent": 80
+    },
+    "turn_taking": {
+      "enabled": false,
+      "path": null,
+      "display_name": null
     }
   },
   "logging": {
@@ -373,6 +378,16 @@
         "shift"
       ],
       "key": "F8"
+    },
+    "turn_taking": {
+      "modifiers": [],
+      "key": "",
+      "enabled": false
+    },
+    "turn_taking_local": {
+      "modifiers": [],
+      "key": "",
+      "enabled": false
     },
     "editor": {
       "edit_word": {

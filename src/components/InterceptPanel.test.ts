@@ -619,3 +619,43 @@ describe('InterceptPanel binding save error reporting', () => {
     expect(message).toContain('Пауза воспроизведения')
   })
 })
+
+describe('InterceptPanel turn-taking action (TASK-131)', () => {
+  it('offers the turn-taking action and saves a binding with it', async () => {
+    const { getRecordBtn, getNewBindingRow, mockedInvoke, defaultHandler } = await mountPanel()
+
+    getRecordBtn()!.click()
+    await flushAsync()
+    dispatchKeyEvent({ code: 'Numpad5', key: '5', keyCode: 101 })
+    await flushAsync()
+    const row = getNewBindingRow()
+    expect(row).not.toBeNull()
+
+    // Действие «Занять очередь в разговоре» есть в списке доступных действий
+    // с локализованной подписью из каталога intercept.actions (в тестовой
+    // среде активна EN-локаль).
+    const select = row!.querySelector<HTMLSelectElement>('.action-select')
+    expect(select).not.toBeNull()
+    const option = [...select!.options].find(o => o.value === 'turn_taking')
+    expect(option, 'turn_taking option must be offered').toBeTruthy()
+    expect(option!.textContent).toBe('Claim your turn in the conversation')
+
+    select!.value = 'turn_taking'
+    select!.dispatchEvent(new Event('change'))
+    await flushAsync()
+
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'set_intercept_binding') return undefined
+      return defaultHandler(cmd)
+    })
+    const confirmBtn = row!.querySelector('button') as HTMLButtonElement | null
+    expect(confirmBtn).not.toBeNull()
+    confirmBtn!.click()
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('set_intercept_binding', {
+      key: 'NUMPAD5',
+      action: 'turn_taking',
+    })
+  })
+})

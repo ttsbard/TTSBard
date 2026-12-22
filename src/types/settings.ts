@@ -55,6 +55,8 @@ export interface HotkeySettingsDto {
   toggle_minimal_mode: HotkeyDto
   ocr_capture: HotkeyDto
   no_focus_capture: HotkeyDto
+  turn_taking: HotkeyDto
+  turn_taking_local: HotkeyDto
   editor: EditorHotkeySettingsDto
 }
 
@@ -687,11 +689,28 @@ export interface LabBackgroundInputSettingsDto {
 }
 
 /**
+ * «Занять очередь в разговоре» (TASK-131): one user-picked clip per profile,
+ * played through the regular speech tract on demand. No built-in sound —
+ * `null`/empty path means the command stays silent.
+ */
+export interface LabTurnTakingSettingsDto {
+  enabled: boolean
+  /**
+   * Managed copy path relative to the data root (`sounds/background-input/…`)
+   * or a legacy absolute path of a local audio file.
+   */
+  path: string | null
+  /** Original file name of a managed pick, shown in the interface. */
+  display_name: string | null
+}
+
+/**
  * Lab panel settings (TASK-130). Modular by design: future experiments add
  * their own subsection next to `background_input` without touching it.
  */
 export interface LabSettingsDto {
   background_input: LabBackgroundInputSettingsDto
+  turn_taking: LabTurnTakingSettingsDto
 }
 
 // ============================================================================

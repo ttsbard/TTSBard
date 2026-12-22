@@ -13,4 +13,6 @@ decision или профильной документации. Каталог н
 
 ## Текущие задачи
 
+- [TASK-131 — Сигнал «Я отвечу» в Lab](131-turn-taking.md) — `planned`, [ROADMAP-149](../roadmap/active/149-turn-taking.md).
+
 - [TASK-130 — Панель Lab и звуки фонового ввода](130-lab-background-input.md) — `planned`, [ROADMAP-148](../roadmap/active/148-no-focus-editor.md).

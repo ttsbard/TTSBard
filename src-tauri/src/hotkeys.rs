@@ -7,6 +7,178 @@ use tauri::{AppHandle, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use tracing::{debug, error, info, warn};
 
+/// One-press latch for the turn-taking action (TASK-131, «Занять очередь в
+/// разговоре»): одно физическое нажатие даёт один запуск, даже пока клавиша
+/// удержана дольше звучания клипа. Два независимых защёлкивания — по одному
+/// на каждый путь вызова, потому что события отпускания приходят из разных
+/// источников:
+/// - глобальное сочетание: плагин `global-shortcut` сообщает `Released`
+///   отдельно, поэтому достаточно одного флага;
+/// - «Перехват»: низкоуровневый хук видит только raw VK, поэтому защёлкивается
+///   конкретная клавиша и снимается по её `WM_KEYUP` — в том числе пока активен
+///   захват текста, который глотает клавиатуру.
+pub mod turn_taking {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    /// Global-shortcut path: armed while the chord is held.
+    static PRESSED: AtomicBool = AtomicBool::new(false);
+
+    /// Intercept path: the VKs whose keydown armed the latch and whose keyup
+    /// has not been seen yet.
+    fn held_keys() -> &'static Mutex<HashSet<u32>> {
+        static HELD: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+        HELD.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    /// Acquire on a press event. `true` — первое нажатие (разрешить запуск),
+    /// `false` — авто-повтор или удержание (заглушить).
+    pub fn acquire_press() -> bool {
+        !PRESSED.swap(true, Ordering::SeqCst)
+    }
+
+    /// Release of the global chord: следующее нажатие снова сработает.
+    pub fn release_press() {
+        PRESSED.store(false, Ordering::SeqCst);
+    }
+
+    /// Ревью 002: сброс защёлки при (пере)регистрации привязки. Привязка
+    /// могла быть снята, пока аккорд был зажат, — плагин тогда не доставит
+    /// `Released`, и залипшая защёлка заглушила бы первое нажатие новой
+    /// привязки. Свежая регистрация всегда стартует с чистой защёлкой.
+    pub fn reset_press() {
+        PRESSED.store(false, Ordering::SeqCst);
+    }
+
+    /// Acquire one VK on a low-level keydown. `true` — клавиша только что
+    /// зажата (разрешить запуск), `false` — повтор `WM_KEYDOWN` удерживаемой
+    /// клавиши (заглушить запуск, клавиша всё равно проглатывается).
+    pub(crate) fn acquire_key(vk: u32) -> bool {
+        held_keys()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(vk)
+    }
+
+    /// Release one VK on a low-level keyup.
+    pub(crate) fn release_key(vk: u32) {
+        held_keys()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&vk);
+    }
+
+    /// Ревью 002: очистка набора зажатых VK при инициализации хука.
+    /// Предыдущий хук мог быть остановлен, пока клавиша была зажата, — её
+    /// `WM_KEYUP` тогда никто не увидел, и набор наследовал залипший VK.
+    pub(crate) fn reset_keys() {
+        held_keys()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Ревью 002: тесты меняют общие статические защёлки (PRESSED и
+        /// набор VK), а Rust гоняет тесты параллельно в одном процессе —
+        /// без сериализации они глушат нажатия друг друга. Каждый тест
+        /// берёт этот мьютекс на время работы с защёлками.
+        fn latch_lock() -> std::sync::MutexGuard<'static, ()> {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        #[test]
+        fn press_latch_fires_once_per_hold() {
+            let _latch = latch_lock();
+            release_press();
+            assert!(acquire_press(), "the first press must fire");
+            assert!(!acquire_press(), "a repeat must be swallowed");
+            assert!(!acquire_press(), "a longer hold stays swallowed");
+            release_press();
+            assert!(acquire_press(), "release must allow the next press");
+            release_press();
+        }
+
+        /// Сценарий ревью 002: Pressed → привязку сняли до Released → новая
+        /// привязка → первое нажатие. Снятая привязка не доставит Released,
+        /// поэтому (пере)регистрация сбрасывает защёлку: залипание PRESSED
+        /// исключено, дубли первый запуск не создаёт.
+        #[test]
+        fn re_registration_clears_a_stuck_press_latch() {
+            let _latch = latch_lock();
+            // Нажатие без отпускания: защёлка «залипла».
+            assert!(acquire_press());
+            assert!(!acquire_press(), "a held chord must not re-fire");
+            // Новая регистрация сбрасывает защёлку…
+            reset_press();
+            // …и первое нажатие срабатывает ровно один раз.
+            assert!(
+                acquire_press(),
+                "a fresh binding must not inherit a stuck latch"
+            );
+            assert!(
+                !acquire_press(),
+                "a duplicate of the same press stays swallowed"
+            );
+            reset_press();
+        }
+
+        #[test]
+        fn key_latch_is_per_vk_and_cleared_by_keyup() {
+            let _latch = latch_lock();
+            release_key(0x61);
+            release_key(0x62);
+            assert!(acquire_key(0x61), "a fresh key must fire");
+            assert!(!acquire_key(0x61), "the same held key must not fire again");
+            assert!(
+                acquire_key(0x62),
+                "another key bound to the same action fires independently"
+            );
+            release_key(0x61);
+            assert!(acquire_key(0x61), "keyup must allow the next press");
+            release_key(0x61);
+            release_key(0x62);
+        }
+
+        /// Хук перезапущен, пока клавиша была зажата: WM_KEYUP не пришёл,
+        /// reset_keys очищает залипший VK, первое нажатие срабатывает,
+        /// остальные клавиши не затронуты.
+        #[test]
+        fn key_latch_reset_clears_stuck_vks() {
+            let _latch = latch_lock();
+            assert!(acquire_key(0x63));
+            assert!(
+                !acquire_key(0x63),
+                "the held key must be latched before reset"
+            );
+            reset_keys();
+            assert!(acquire_key(0x63), "a reset must release the stuck key");
+            assert!(
+                acquire_key(0x64),
+                "a reset must not touch keys held elsewhere"
+            );
+            release_key(0x63);
+            release_key(0x64);
+        }
+
+        #[test]
+        fn releasing_an_unheld_key_is_a_no_op() {
+            let _latch = latch_lock();
+            release_key(0x77);
+            release_press();
+            assert!(acquire_press());
+            release_press();
+        }
+    }
+}
+
 /// Shortcuts registered by this module (not by `OcrService`).
 ///
 /// `tauri-plugin-global-shortcut` keeps a process-wide registry with no
@@ -62,8 +234,9 @@ fn should_register(hotkey: &Hotkey) -> bool {
 /// `toggle_minimal_mode` are main-window-local keymap bindings, so none of them
 /// belongs here.
 #[cfg(target_os = "windows")]
-const OS_REGISTERED_GLOBAL_NAMES: [&str; 7] = [
+const OS_REGISTERED_GLOBAL_NAMES: [&str; 8] = [
     "no_focus_capture",
+    "turn_taking",
     "sound_panel",
     "main_window",
     "playback_pause",
@@ -300,6 +473,14 @@ pub fn run_action(app_handle: &AppHandle, action: &str) {
                 crate::commands::ocr::handle_ocr_capture(app_handle, app_state.inner());
             }
         }
+        // TASK-131: «Занять очередь в разговоре». Один запуск на нажатие
+        // гарантирует защёлкивание в источнике события: перехват защёлкивает
+        // VK в hook.rs, глобальное сочетание — в собственном обработчике ниже.
+        // Файловых операций здесь нет: fire_turn_taking уводит чтение и
+        // декодирование клипа на фоновый поток.
+        "turn_taking" => {
+            crate::commands::lab::fire_turn_taking(app_handle);
+        }
         other => {
             tracing::warn!(action = other, "Unknown intercept action");
         }
@@ -330,8 +511,58 @@ fn register_hotkey_internal(
         if event.state != ShortcutState::Pressed {
             return;
         }
-        if crate::capture::is_active() && !capture_shortcut { return; }
+        if crate::capture::is_active() && !capture_shortcut {
+            return;
+        }
         handler(app_handle_clone.clone());
+    })?;
+    track_shortcut(shortcut);
+
+    debug!(hotkey = name, shortcut = ?shortcut, "Hotkey registered successfully");
+    Ok(())
+}
+
+/// Register the turn-taking global binding (TASK-131).
+///
+/// Unlike every other module binding the handler also receives `Released`:
+/// the plugin's release event clears the one-press latch
+/// ([`turn_taking::release_press`]), so a chord held longer than the clip
+/// sounds it exactly once and the next press after release fires again.
+/// While a text-capture session owns the keyboard the press stays suppressed
+/// (the same rule as the other actions); the release bookkeeping still runs.
+#[cfg(target_os = "windows")]
+fn register_turn_taking_binding(
+    app_handle: &AppHandle,
+    _app_state: &AppState,
+    name: &str,
+    shortcut: Shortcut,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let global_shortcut = app_handle.global_shortcut();
+
+    // Unregister if already registered
+    if global_shortcut.is_registered(shortcut) {
+        debug!(hotkey = name, shortcut = ?shortcut, action = "unregistering_existing", "Shortcut already registered, unregistering first");
+        let _ = global_shortcut.unregister(shortcut);
+        untrack_shortcut(shortcut);
+    }
+
+    let app_handle_clone = app_handle.clone();
+    // Ревью 002: предыдущая привязка могла быть снята, пока аккорд был
+    // зажат (Pressed без Released) — свежая регистрация не наследует
+    // залипшую защёлку, первое нажатие новой привязки срабатывает.
+    turn_taking::reset_press();
+    global_shortcut.on_shortcut(shortcut, move |_app, _shortcut, event| match event.state {
+        ShortcutState::Pressed => {
+            if crate::capture::is_active() {
+                return;
+            }
+            if turn_taking::acquire_press() {
+                crate::commands::lab::fire_turn_taking(&app_handle_clone);
+            }
+        }
+        ShortcutState::Released => {
+            turn_taking::release_press();
+        }
     })?;
     track_shortcut(shortcut);
 
@@ -398,6 +629,7 @@ fn register_binding_by_name(
             shortcut,
             handle_playback_control_window,
         ),
+        "turn_taking" => register_turn_taking_binding(app_handle, app_state, name, shortcut),
         other => Err(format!("Hotkey '{}' is not registered globally", other).into()),
     }
 }
@@ -825,7 +1057,7 @@ mod tests {
         assert!(register_all_listed_bindings(|_| Ok(())).is_ok());
     }
 
-    /// Only the seven module-owned global shortcuts are registered with the OS;
+    /// Only the eight module-owned global shortcuts are registered with the OS;
     /// OCR and the main-window-local bindings must never be released by a
     /// per-binding toggle.
     #[cfg(target_os = "windows")]
@@ -837,6 +1069,7 @@ mod tests {
         assert!(!os_registered_binding("ocr_capture"));
         assert!(!os_registered_binding("return_previous_window"));
         assert!(!os_registered_binding("toggle_minimal_mode"));
+        assert!(!os_registered_binding("turn_taking_local"));
         assert!(!os_registered_binding("bogus"));
     }
 }

@@ -21,6 +21,8 @@ fn global_hotkey_label(name: &str) -> &'static str {
         "return_previous_window" => "возврата в предыдущее окно",
         "toggle_minimal_mode" => "переключения компактного режима",
         "no_focus_capture" => "Фоновый ввод",
+        "turn_taking" => "сигнала «Занять очередь в разговоре»",
+        "turn_taking_local" => "локального сигнала «Занять очередь в разговоре»",
         "ocr_capture" => "OCR: захвата области",
         _ => "другого хоткея",
     }

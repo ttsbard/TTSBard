@@ -174,6 +174,7 @@ pub(crate) fn intercept_action_label(action: &str) -> String {
         "playback_repeat" => "Повторить",
         "ocr_capture" => "OCR: захват области",
         "no_focus_capture" => "Захват текста без фокуса",
+        "turn_taking" => "Занять очередь в разговоре",
         other => other,
     }
     .to_string()
@@ -194,6 +195,7 @@ pub(crate) fn global_binding_label(name: &str) -> &'static str {
         "toggle_minimal_mode" => "Компактный режим",
         "ocr_capture" => "OCR: захват области",
         "no_focus_capture" => "Захват текста без фокуса",
+        "turn_taking" => "Занять очередь в разговоре",
         _ => "другой глобальный хоткей",
     }
 }

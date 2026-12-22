@@ -100,6 +100,15 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
     if n_code >= 0 {
         let kb_struct = *(l_param.0 as *const KBDLLHOOKSTRUCT);
         let vk_code = kb_struct.vkCode;
+        let message = w_param.0 as u32;
+
+        // TASK-131: release bookkeeping for the turn-taking one-press latch.
+        // Cheap in-memory work with no dispatch — and it must run even while a
+        // capture session swallows the key below, so the next press after the
+        // session ends fires again.
+        if message == WM_KEYUP || message == WM_SYSKEYUP {
+            crate::hotkeys::turn_taking::release_key(vk_code);
+        }
 
         // Experimental no-focus capture owns the keyboard while a session is
         // swallowing. This check stays ahead of intercept dispatch so bound
@@ -108,7 +117,7 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
             vk_code,
             kb_struct.scanCode,
             kb_struct.flags.0,
-            w_param.0 as u32,
+            message,
         ) {
             return LRESULT(1);
         }
@@ -118,7 +127,7 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
             return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
         }
 
-        match w_param.0 as u32 {
+        match message {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if let Some(state) = SP_HOOK_STATE.get() {
                     if should_bypass_intercept(
@@ -136,6 +145,19 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
 
                     if let Some((key_name, action)) = intercept_binding_for_key(&intercept, vk_code)
                     {
+                        // TASK-131: a held turn-taking key repeats WM_KEYDOWN;
+                        // only the first keydown dispatches the action, the key
+                        // is still swallowed either way.
+                        if action == "turn_taking"
+                            && !crate::hotkeys::turn_taking::acquire_key(vk_code)
+                        {
+                            debug!(
+                                vk_code,
+                                key = key_name,
+                                "Intercept: turn-taking repeat swallowed"
+                            );
+                            return LRESULT(1);
+                        }
                         let action = action.to_string();
                         if enqueue_intercept_action(action.clone()) {
                             debug!(vk_code, key = key_name, action, "Intercept: queued action");
@@ -256,6 +278,11 @@ pub fn initialize_soundpanel_hook(state: SoundPanelState, app_handle: AppHandle)
 
     #[cfg(target_os = "windows")]
     {
+        // Ревью 002: предыдущий хук мог быть остановлен, пока клавиша
+        // turn-taking была зажата — её WM_KEYUP тогда никто не увидел.
+        // Чистый старт хука не наследует залипшие VK, первое нажатие после
+        // перезапуска срабатывает.
+        crate::hotkeys::turn_taking::reset_keys();
         let (dispatch_tx, dispatch_rx) = mpsc::sync_channel(ACTION_DISPATCH_CAPACITY);
         if let Ok(mut guard) = action_dispatcher().lock() {
             *guard = Some(dispatch_tx);

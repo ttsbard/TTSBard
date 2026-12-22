@@ -69,6 +69,8 @@ function createInitialSettings(hotkeysOverrides?: Record<string, unknown>): AppS
       toggle_minimal_mode: { key: 'N', modifiers: ['ctrl'] },
       ocr_capture: { key: 'O', modifiers: ['ctrl'] },
       no_focus_capture: { key: 'F8', modifiers: ['ctrl', 'shift'] },
+      turn_taking: { key: '', modifiers: [], enabled: false },
+      turn_taking_local: { key: '', modifiers: [], enabled: false },
       editor: {
         edit_word: { key: 'E', modifiers: ['ctrl'] },
         submit_continue: { key: 'J', modifiers: ['ctrl'] },
@@ -357,12 +359,29 @@ describe('HotkeysPanel per-hotkey enable switch', () => {
     expect(capture.classList.contains('hotkey-subgroup')).toBe(true)
   })
 
+  it('places the turn-taking row right after background capture under one subgroup separator', async () => {
+    const { getRow } = await mountHotkeysPanel()
+    const capture = getRow('no_focus_capture')!
+    const turnTaking = getRow('turn_taking')!
+    // Порядок: сразу после фонового ввода.
+    expect(turnTaking.previousElementSibling).toBe(capture)
+    // Общий разделитель обеих экспериментальных команд остаётся на строке
+    // фонового ввода; своя строка turn_taking его не дублирует.
+    expect(capture.classList.contains('hotkey-subgroup')).toBe(true)
+    expect(turnTaking.classList.contains('hotkey-subgroup')).toBe(false)
+    expect(capture.parentElement!.querySelectorAll('.hotkey-subgroup')).toHaveLength(1)
+    // Команда поставляется без сочетания и выключенной.
+    expect(turnTaking.querySelector('.hotkey-value')?.classList.contains('disabled')).toBe(true)
+  })
+
   it('renders one accessible toggle per hotkey row', async () => {
     const { container } = await mountHotkeysPanel()
     const toggles = container.querySelectorAll('.toggle-switch input')
 
-    expect(toggles).toHaveLength(24)
+    expect(toggles).toHaveLength(26)
     expect(container.querySelectorAll('input[data-hotkey="no_focus_capture"]')).toHaveLength(1)
+    expect(container.querySelectorAll('input[data-hotkey="turn_taking"]')).toHaveLength(1)
+    expect(container.querySelectorAll('input[data-hotkey="turn_taking_local"]')).toHaveLength(1)
     for (const toggle of Array.from(toggles)) {
       expect(toggle.getAttribute('aria-label')).toBeTruthy()
     }
@@ -913,5 +932,12 @@ describe('main output recording guard lifecycle (ROADMAP-142 move)', () => {
     ;(document.querySelector<HTMLButtonElement>('.cancel-btn')!).click()
     await flushAsync()
     expect(isMainWindowOutputControlsRecording()).toBe(false)
+  })
+
+  it('places turn_taking_local in the Main Window group with toggle, record, and reset', async () => {
+    mountHotkeysPanel()
+    const row = document.querySelector<HTMLInputElement>('input[data-hotkey="turn_taking_local"]')
+    expect(row).toBeTruthy()
+    expect(row!.checked).toBe(false)
   })
 })

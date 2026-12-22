@@ -53,6 +53,7 @@ const ACTION_IDS = [
   'playback_repeat',
   'ocr_capture',
   'no_focus_capture',
+  'turn_taking',
 ] as const
 
 const ACTIONS = computed<{ value: string; label: string }[]>(() =>
