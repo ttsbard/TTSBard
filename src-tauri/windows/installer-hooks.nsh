@@ -1,4 +1,51 @@
 !include "LogicLib.nsh"
+!include "WordFunc.nsh"
+
+; Release toolchain's Microsoft.VCRedistVersion.default.txt
+!define TTSBARD_MIN_VC "14.50.35710"
+!define TTSBARD_VC_SCRIPT "${__FILEDIR__}\install-vcredist.ps1"
+
+!macro TTSBARD_OFFER_VC
+  Push $R0
+  Push $R1
+  ; Tauri's SetContext already selects the x64 registry view.
+  ReadRegDWORD $R0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+  ${If} $R0 = 1
+    ReadRegStr $R0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Version"
+    StrCpy $R1 $R0 1
+    ${If} $R1 == "v"
+      StrCpy $R0 $R0 "" 1
+    ${EndIf}
+    ${VersionCompare} "$R0" "${TTSBARD_MIN_VC}" $R1
+    ${If} $R1 != 2
+      IfFileExists "$WINDIR\Sysnative\msvcp140.dll" ttsbard_vc_done
+    ${EndIf}
+  ${EndIf}
+
+  MessageBox MB_YESNO|MB_ICONQUESTION "TTSBard requires Microsoft Visual C++ Redistributable (x64). A compatible version was not detected.$\r$\n$\r$\nDownload and install it from Microsoft now? Windows may ask for administrator permission." /SD IDNO IDNO ttsbard_vc_skip
+  ttsbard_vc_download:
+  DetailPrint "Downloading and verifying Microsoft Visual C++ Redistributable (x64)..."
+  InitPluginsDir
+  File "/oname=$PLUGINSDIR\install-vcredist.ps1" "${TTSBARD_VC_SCRIPT}"
+  nsExec::ExecToStack '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "$PLUGINSDIR\install-vcredist.ps1"'
+  Pop $R0
+  Pop $R1
+  ${If} $R0 == "0"
+    Goto ttsbard_vc_done
+  ${ElseIf} $R0 == "3010"
+    SetRebootFlag true
+    MessageBox MB_OK|MB_ICONINFORMATION "Restart Windows before launching TTSBard to finish installing Microsoft Visual C++." /SD IDOK
+    Goto ttsbard_vc_done
+  ${EndIf}
+  DetailPrint "Microsoft Visual C++ setup failed ($R0): $R1"
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Microsoft Visual C++ setup failed or was cancelled. Retry, or click Cancel to continue without it." /SD IDCANCEL IDRETRY ttsbard_vc_download
+  ttsbard_vc_skip:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "TTSBard may not start until you install Microsoft Visual C++ Redistributable (x64) from https://aka.ms/vc14/vc_redist.x64.exe" /SD IDOK
+  ttsbard_vc_done:
+    ClearErrors
+    Pop $R1
+    Pop $R0
+!macroend
 
 ; The template checks the same executable name immediately after this hook.
 ; Give an in-app update time to shut down before that check can force a close.
@@ -33,6 +80,11 @@
     ttsbard_update_ready:
       Pop $R1
       Pop $R0
+  ${ElseIf} $PassiveMode <> 1
+  ${AndIfNot} ${Silent}
+    !if "${ARCH}" == "x64"
+      !insertmacro TTSBARD_OFFER_VC
+    !endif
   ${EndIf}
 !macroend
 
