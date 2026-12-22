@@ -161,6 +161,53 @@ pub(crate) fn numpad_vk_code(key: &str) -> Option<u32> {
     }
 }
 
+/// Windows VK code behind any key name used in either `intercept.json` or
+/// `settings.json` (`F1`–`F24`, `A`–`Z`, `0`–`9`, `SPACE`, `ENTER`, `TAB`,
+/// `PAGEUP`/`PAGEDOWN`/`END`/`HOME`/`INSERT`, NumPad, and `VK_XX`).
+///
+/// Used by ROADMAP-152 cross-area conflict checks so a saved intercept
+/// binding (e.g. `F5` or `VK_41` for `A`) is matched against global/editor
+/// bindings regardless of modifiers or mode state.
+pub(crate) fn key_vk_code(key: &str) -> Option<u32> {
+    if let Some(vk) = numpad_vk_code(key) {
+        return Some(vk);
+    }
+    let upper = key.to_uppercase();
+    if let Some(rest) = upper.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x6F + n);
+            }
+        }
+    }
+    if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Some(ch as u32);
+        }
+    }
+    if let Some(hex) = upper.strip_prefix("VK_") {
+        if hex.len() == 2 {
+            if let Ok(vk) = u32::from_str_radix(hex, 16) {
+                if (0x08..=0xFE).contains(&vk) {
+                    return Some(vk);
+                }
+            }
+        }
+    }
+    match upper.as_str() {
+        "SPACE" => Some(0x20),
+        "ENTER" => Some(0x0D),
+        "TAB" => Some(0x09),
+        "PAGEUP" => Some(0x21),
+        "PAGEDOWN" => Some(0x22),
+        "END" => Some(0x23),
+        "HOME" => Some(0x24),
+        "INSERT" => Some(0x2D),
+        _ => None,
+    }
+}
+
 /// Russian label for an intercept action id, mirroring the UI catalog
 /// (`intercept.actions.*` in `locales/ru.json`). Unknown action ids are
 /// shown verbatim so hand-edited `intercept.json` entries stay identifiable.
@@ -214,6 +261,7 @@ pub(crate) fn global_binding_label(name: &str) -> &'static str {
 /// F-key and navigation overlaps predate ROADMAP-140 and stay out of its
 /// scope. Keys that do not resolve to a NumPad code (the top digit row,
 /// F-keys, hand-edited `VK_XX` names, an empty key) never conflict here.
+#[cfg(test)]
 pub(crate) fn find_numpad_binding_conflict<'a>(
     settings: &'a InterceptSettings,
     hotkey: &Hotkey,
@@ -303,6 +351,77 @@ pub(crate) fn numpad_editor_conflict_message(key: &str, action_id: &str) -> Stri
         key,
         EditorHotkeySettings::action_label(action_id),
     )
+}
+
+/// ROADMAP-152: find a stored intercept binding that occupies the same physical
+/// VK code as `hotkey` (covers NumPad and all other keys, regardless of
+/// modifiers, `hotkey.enabled`, or `settings.enabled`).
+pub(crate) fn find_intercept_binding_conflict<'a>(
+    settings: &'a InterceptSettings,
+    hotkey: &Hotkey,
+) -> Option<&'a InterceptBinding> {
+    let vk = key_vk_code(&hotkey.key)?;
+    settings
+        .bindings
+        .iter()
+        .find(|binding| key_vk_code(&binding.key) == Some(vk))
+}
+
+/// ROADMAP-152: find a global hotkey that conflicts with an intercept `key`.
+/// NumPad conflicts even when disabled (ROADMAP-140); other keys conflict
+/// when enabled.
+pub(crate) fn find_intercept_global_conflict(
+    hotkeys: &HotkeySettings,
+    key: &str,
+) -> Option<&'static str> {
+    if let Some(name) = find_numpad_global_conflict(hotkeys, key) {
+        return Some(name);
+    }
+    let vk = key_vk_code(key)?;
+    HotkeySettings::GLOBAL_HOTKEY_NAMES
+        .iter()
+        .copied()
+        .find(|&name| {
+            hotkeys.get_global_by_name(name).is_some_and(|binding| {
+                binding.enabled && key_vk_code(&binding.key) == Some(vk)
+            })
+        })
+}
+
+/// ROADMAP-152: find an editor hotkey that conflicts with an intercept `key`.
+/// NumPad conflicts even when disabled (ROADMAP-140); other keys conflict
+/// when enabled.
+pub(crate) fn find_intercept_editor_conflict(
+    hotkeys: &HotkeySettings,
+    key: &str,
+) -> Option<&'static str> {
+    if let Some(action_id) = find_numpad_editor_conflict(hotkeys, key) {
+        return Some(action_id);
+    }
+    let vk = key_vk_code(key)?;
+    hotkeys
+        .editor
+        .iter()
+        .find(|(_, binding)| binding.enabled && key_vk_code(&binding.key) == Some(vk))
+        .map(|(action_id, _)| action_id)
+}
+
+/// ROADMAP-152: check all stored intercept bindings against `hotkeys` when
+/// enabling intercept mode, returning a user-facing conflict message if any
+/// binding overlaps a global or editor hotkey.
+pub(crate) fn find_any_intercept_conflict(
+    settings: &InterceptSettings,
+    hotkeys: &HotkeySettings,
+) -> Option<String> {
+    for binding in &settings.bindings {
+        if let Some(name) = find_intercept_global_conflict(hotkeys, &binding.key) {
+            return Some(numpad_global_conflict_message(&binding.key, name));
+        }
+        if let Some(action_id) = find_intercept_editor_conflict(hotkeys, &binding.key) {
+            return Some(numpad_editor_conflict_message(&binding.key, action_id));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -994,5 +1113,47 @@ mod tests {
         assert_eq!(intercept_action_label("show_main_window"), "Главное окно");
         assert_eq!(intercept_action_label("ocr_capture"), "OCR: захват области");
         assert_eq!(intercept_action_label("play_sound"), "play_sound");
+    }
+
+    #[test]
+    fn roadmap_152_cross_area_intercept_conflicts_detect_non_numpad_and_vk_aliases() {
+        let mut hotkeys = HotkeySettings::default();
+        hotkeys.main_window = global_hotkey(vec![HotkeyModifier::Ctrl], "F1");
+        hotkeys.ocr_capture = global_hotkey(vec![HotkeyModifier::Alt], "A");
+        hotkeys.sound_panel = global_hotkey(vec![], "F2");
+        hotkeys.sound_panel.enabled = false;
+
+        // Enabled global F1 conflicts with intercept F1 regardless of modifiers.
+        assert_eq!(
+            find_intercept_global_conflict(&hotkeys, "F1"),
+            Some("main_window")
+        );
+        // Unrestricted intercept VK_41 ('A') conflicts with global 'A'.
+        assert_eq!(
+            find_intercept_global_conflict(&hotkeys, "VK_41"),
+            Some("ocr_capture")
+        );
+        // Disabled non-NumPad global F2 does not reserve F2.
+        assert_eq!(find_intercept_global_conflict(&hotkeys, "F2"), None);
+
+        // Reverse check: saved intercept F1 blocks global F1 even when intercept is disabled.
+        let intercept = InterceptSettings {
+            enabled: false,
+            allow_any_key: true,
+            bindings: vec![InterceptBinding {
+                key: "VK_41".to_string(),
+                action: "show_main_window".to_string(),
+            }],
+        };
+        assert!(find_intercept_binding_conflict(&intercept, &hotkeys.ocr_capture).is_some());
+        assert!(find_any_intercept_conflict(&intercept, &hotkeys).is_some());
+
+        // Clearing the conflicting binding resolves the conflict before enabling intercept.
+        let cleared = InterceptSettings {
+            enabled: false,
+            allow_any_key: true,
+            bindings: vec![],
+        };
+        assert_eq!(find_any_intercept_conflict(&cleared, &hotkeys), None);
     }
 }

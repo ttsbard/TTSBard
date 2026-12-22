@@ -6458,7 +6458,10 @@ mod tests {
         let mut legacy = serde_json::to_value(&defaults).unwrap();
         let obj = legacy.as_object_mut().unwrap();
         obj.insert("launch_at_startup".into(), serde_json::Value::Bool(true));
-        obj.insert("start_minimized_to_tray".into(), serde_json::Value::Bool(true));
+        obj.insert(
+            "start_minimized_to_tray".into(),
+            serde_json::Value::Bool(true),
+        );
         obj.insert("close_to_tray".into(), serde_json::Value::Bool(false));
         let loaded: AppSettings =
             serde_json::from_value(legacy).expect("profile with the legacy key must deserialize");

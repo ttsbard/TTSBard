@@ -16,8 +16,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{debug, info, warn};
 
 pub mod ai;
-pub mod editor_submit_diagnostics;
 pub mod capture;
+pub mod editor_submit_diagnostics;
 pub mod history;
 pub mod input_server;
 pub mod lab;

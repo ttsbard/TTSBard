@@ -18,7 +18,10 @@ pub use dto::{
     AllSourcesParams, AppSettingsDto, TtsProviderInfoDto, VTubeStudioSettingsDto,
     VrchatSettingsDto, VtsHotkeyInfoDto,
 };
-pub use hotkeys::{EditorHotkeySettings, Hotkey, HotkeyModifier, HotkeySettings};
+pub use hotkeys::{
+    is_main_window_local_action, validate_main_window_local_hotkey, EditorHotkeySettings, Hotkey,
+    HotkeyModifier, HotkeySettings,
+};
 pub use lab::{
     is_managed_sound_path, managed_sound_file_name, LabSettings, LabSoundCue, TurnTakingSettings,
     MANAGED_SOUNDS_DIR,

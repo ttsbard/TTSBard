@@ -110,6 +110,22 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
             crate::hotkeys::turn_taking::release_key(vk_code);
         }
 
+        // ROADMAP-151: the native hotkey recording session observes every key
+        // the already-installed hook reports. The feed runs after the
+        // turn-taking release bookkeeping (its ordering rule) and never
+        // swallows anything: a recording and a capture session never own the
+        // keyboard at the same time, so the capture path below is untouched —
+        // the recorder only observes.
+        let recorder_down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+        if recorder_down || message == WM_KEYUP || message == WM_SYSKEYUP {
+            crate::hotkey_recorder::runtime::feed_from_hook(
+                vk_code,
+                kb_struct.scanCode,
+                (kb_struct.flags.0 & LLKHF_EXTENDED.0 as u32) != 0,
+                recorder_down,
+            );
+        }
+
         // Experimental no-focus capture owns the keyboard while a session is
         // swallowing. This check stays ahead of intercept dispatch so bound
         // actions cannot fire from captured text.
@@ -135,6 +151,15 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
                         state.is_window_focused(),
                         vk_code,
                     ) {
+                        return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
+                    }
+
+                    // ROADMAP-151: while a recording session runs (and until
+                    // its keys are released), none of the app's own commands
+                    // fire — intercept bindings included. The keys themselves
+                    // pass through untouched: foreign programs keep working,
+                    // the recorder observes them through the feed above.
+                    if crate::hotkey_recorder::runtime::own_commands_blocked() {
                         return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
                     }
 
@@ -342,6 +367,11 @@ pub fn initialize_soundpanel_hook(state: SoundPanelState, app_handle: AppHandle)
             let hook = match hook_result {
                 Ok(h) => {
                     info!("SetWindowsHookExW SUCCESS");
+                    // ROADMAP-151: the recorder starts sessions only when the
+                    // hook is really installed — published here by the thread
+                    // that owns it, and withdrawn when the hook is removed.
+                    crate::hotkey_recorder::runtime::HOOK_INSTALLED
+                        .store(true, std::sync::atomic::Ordering::Release);
                     h
                 }
                 Err(e) => {
@@ -375,6 +405,10 @@ pub fn initialize_soundpanel_hook(state: SoundPanelState, app_handle: AppHandle)
                 Ok(_) => info!("Keyboard hook uninstalled"),
                 Err(e) => error!(error = %e, "Failed to unhook keyboard hook"),
             }
+            // The hook is gone either way: an open recording session learns
+            // this from its worker tick and cancels itself.
+            crate::hotkey_recorder::runtime::HOOK_INSTALLED
+                .store(false, std::sync::atomic::Ordering::Release);
         });
 
         // Block until the hook thread creates its message queue and sends

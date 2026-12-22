@@ -10,6 +10,7 @@ mod error;
 mod event_loop;
 mod events;
 mod history;
+mod hotkey_recorder;
 mod hotkeys;
 mod input_server;
 pub mod ipc;
@@ -497,6 +498,9 @@ pub fn run() {
             // Global settings commands
             get_global_exclude_from_capture,
             set_global_exclude_from_capture,
+            // Native hotkey recording (ROADMAP-151)
+            commands::window::start_hotkey_recording,
+            commands::window::cancel_hotkey_recording,
             // Editor commands
             get_editor_quick,
             set_editor_quick,

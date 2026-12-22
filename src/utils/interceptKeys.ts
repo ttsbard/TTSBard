@@ -327,3 +327,18 @@ export function formatInterceptKey(key: string): string {
   const vk = Number.parseInt(hex, 16)
   return VK_LABELS[vk] ?? key
 }
+
+const KNOWN_INTERCEPT_NAV_KEYS = new Set(['PAGEUP', 'PAGEDOWN', 'END', 'HOME', 'INSERT'])
+
+export function isKnownInterceptKey(key: string): boolean {
+  if (!key) return false
+  const upper = key.toUpperCase()
+  if (numpadCodeFromKeyName(upper) !== null) return true
+  if (/^F([1-9]|1\d|2[0-4])$/.test(upper)) return true
+  if (KNOWN_INTERCEPT_NAV_KEYS.has(upper)) return true
+  if (/^VK_[0-9A-F]{2}$/.test(upper)) {
+    const vk = Number.parseInt(upper.slice(3), 16)
+    return vk >= 0x08 && vk <= 0xfe
+  }
+  return false
+}

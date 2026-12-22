@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import InterceptPanel from './InterceptPanel.vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import {
   disposeMainWindowOutputControls,
   getMainWindowOutputControls,
@@ -37,16 +38,26 @@ async function flushAsync() {
 }
 
 function dispatchKeyEvent(eventInit: { code: string; key: string; keyCode?: number }) {
-  const event = new KeyboardEvent('keydown', {
+  return dispatchKey('keydown', eventInit)
+}
+
+function dispatchKey(
+  type: 'keydown' | 'keyup',
+  eventInit: { code: string; key: string; keyCode?: number; repeat?: boolean },
+  target: EventTarget = document,
+) {
+  const event = new KeyboardEvent(type, {
     code: eventInit.code,
     key: eventInit.key,
+    repeat: eventInit.repeat ?? false,
     bubbles: true,
     cancelable: true,
   })
   if (eventInit.keyCode !== undefined) {
     Object.defineProperty(event, 'keyCode', { value: eventInit.keyCode })
   }
-  document.dispatchEvent(event)
+  target.dispatchEvent(event)
+  return event
 }
 
 let appInstance: ReturnType<typeof createApp> | null = null
@@ -265,7 +276,7 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
       })
 
       getRecordBtn()!.click()
-      await nextTick()
+      await flushAsync()
 
       if (reason === 'cancel') {
         getCancelBtn()!.click()
@@ -620,6 +631,157 @@ describe('InterceptPanel binding save error reporting', () => {
   })
 })
 
+describe('InterceptPanel recording input isolation', () => {
+  // Window-level consumers registered AFTER the session listeners — the same
+  // order any real Escape/keyup consumer has relative to a live recording.
+  function addWindowConsumers() {
+    const keydown = vi.fn()
+    const keyup = vi.fn()
+    document.addEventListener('keydown', keydown)
+    document.addEventListener('keyup', keyup)
+    return {
+      keydown,
+      keyup,
+      release() {
+        document.removeEventListener('keydown', keydown)
+        document.removeEventListener('keyup', keyup)
+      },
+    }
+  }
+
+  it('swallows keydown and keyup while recording and drains the assigned key release', async () => {
+    const panel = await mountPanel({ bindings: [] })
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      const down = dispatchKey('keydown', { code: 'Numpad2', key: '2', keyCode: 98 })
+      await flushAsync()
+      expect(down.defaultPrevented).toBe(true)
+      expect(panel.getNewBindingRow()).not.toBeNull()
+      // The capture ended the session: the guard is down...
+      expect(isMainWindowOutputControlsRecording()).toBe(false)
+      // ...yet the held key is still drained: its release and repeats leak nowhere.
+      const repeat = dispatchKey('keydown', { code: 'Numpad2', key: '2', keyCode: 98, repeat: true })
+      expect(repeat.defaultPrevented).toBe(true)
+      const up = dispatchKey('keyup', { code: 'Numpad2', key: '2', keyCode: 98 })
+      expect(up.defaultPrevented).toBe(true)
+      expect(consumers.keydown).not.toHaveBeenCalled()
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      // After the key is physically released the window sees keys again.
+      const later = dispatchKey('keydown', { code: 'Numpad5', key: '5', keyCode: 101 })
+      expect(later.defaultPrevented).toBe(false)
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+    } finally {
+      consumers.release()
+      await panel.unmount()
+    }
+  })
+
+  it('drains the Escape release and repeats after cancelling; the next separate Escape passes', async () => {
+    const panel = await mountPanel()
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      const down = dispatchKey('keydown', { code: 'Escape', key: 'Escape', keyCode: 27 })
+      await flushAsync()
+      expect(panel.getRecordingIndicator()).toBeNull()
+      expect(down.defaultPrevented).toBe(true)
+
+      // Held Escape: repeats and the release stay swallowed after the cancel.
+      const repeat = dispatchKey('keydown', { code: 'Escape', key: 'Escape', keyCode: 27, repeat: true })
+      const up = dispatchKey('keyup', { code: 'Escape', key: 'Escape', keyCode: 27 })
+      expect(repeat.defaultPrevented).toBe(true)
+      expect(up.defaultPrevented).toBe(true)
+      expect(consumers.keydown).not.toHaveBeenCalled()
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      // The drain ended: the next separate Escape reaches the window again.
+      const next = dispatchKey('keydown', { code: 'Escape', key: 'Escape', keyCode: 27 })
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+      expect(next.defaultPrevented).toBe(false)
+    } finally {
+      consumers.release()
+      await panel.unmount()
+    }
+  })
+
+  it('records Escape with allow_any_key and still drains its release', async () => {
+    const panel = await mountPanel({ allowAnyKey: true, bindings: [] })
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      const down = dispatchKey('keydown', { code: 'Escape', key: 'Escape', keyCode: 27 })
+      await flushAsync()
+      // With unrestricted mode the Escape is assigned, not a cancel.
+      expect(panel.getNewBindingRow()).not.toBeNull()
+      expect(panel.getNewBindingRow()!.textContent).toContain('Escape')
+      expect(down.defaultPrevented).toBe(true)
+
+      // The assigned key's release is swallowed before the window sees it.
+      const up = dispatchKey('keyup', { code: 'Escape', key: 'Escape', keyCode: 27 })
+      expect(up.defaultPrevented).toBe(true)
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      const later = dispatchKey('keydown', { code: 'Numpad5', key: '5', keyCode: 101 })
+      expect(later.defaultPrevented).toBe(false)
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+    } finally {
+      consumers.release()
+      await panel.unmount()
+    }
+  })
+
+  it('cancels the session on window blur and restores registrations', async () => {
+    const panel = await mountPanel()
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      window.dispatchEvent(new Event('blur'))
+      await flushAsync()
+
+      expect(panel.getRecordingIndicator()).toBeNull()
+      expect(panel.mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+      expect(panel.mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+
+      // No stuck listeners and no recording: the next key is not swallowed
+      // and not captured.
+      const after = dispatchKey('keydown', { code: 'Numpad2', key: '2', keyCode: 98 })
+      expect(after.defaultPrevented).toBe(false)
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+      expect(panel.mockedInvoke).not.toHaveBeenCalledWith('set_intercept_binding', expect.anything())
+    } finally {
+      consumers.release()
+      await panel.unmount()
+    }
+  })
+
+  it('rolls a deferred start back when the window loses focus before the IPC answers', async () => {
+    const panel = await mountPanel()
+    const gate = deferred()
+    panel.mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'set_hotkey_recording') return gate.promise
+      return panel.defaultHandler(cmd)
+    })
+
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+
+    gate.resolve()
+    await flushAsync()
+
+    expect(panel.getRecordingIndicator() ?? null).toBeNull()
+    expect(panel.mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+  })
+})
+
 describe('InterceptPanel turn-taking action (TASK-131)', () => {
   it('offers the turn-taking action and saves a binding with it', async () => {
     const { getRecordBtn, getNewBindingRow, mockedInvoke, defaultHandler } = await mountPanel()
@@ -657,5 +819,142 @@ describe('InterceptPanel turn-taking action (TASK-131)', () => {
       key: 'NUMPAD5',
       action: 'turn_taking',
     })
+  })
+})
+
+describe('InterceptPanel native Rust recorder (ROADMAP-151.4)', () => {
+  function setupNativeRecorderMock() {
+    let emitEvent: ((payload: unknown) => void) | null = null
+    vi.mocked(listen).mockImplementation(async (eventName, cb) => {
+      if (eventName === 'hotkey-recorder-event') {
+        emitEvent = (payload) => cb({ event: eventName, id: 1, payload } as never)
+      }
+      return () => {}
+    })
+    return {
+      emit(payload: unknown) {
+        emitEvent?.(payload)
+      },
+    }
+  }
+
+  it('records NumPad key via native events without DOM fallback IPC and detects occupied keys', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    let nextId = 200
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
+      return defaultHandler(cmd)
+    })
+
+    getRecordBtn()!.click()
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('start_hotkey_recording', {
+      mode: { mode: 'intercept', allow_any_key: false },
+    })
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', expect.anything())
+    expect(mockedInvoke).not.toHaveBeenCalledWith('unregister_hotkeys')
+    expect(getRecordingIndicator()).not.toBeNull()
+
+    // NUMPAD1 is already bound in defaultHandler -> warns and closes recording
+    bus.emit({
+      kind: 'completed',
+      session: 201,
+      combo: {
+        modifiers: { ctrl: false, alt: false, shift: false, win: false },
+        key: { name: 'NUMPAD1', vk: 97, extended: false },
+      },
+    })
+    await flushAsync()
+    expect(getRecordingIndicator()).toBeNull()
+    expect(getNewBindingRow()).toBeNull()
+    expect(getErrorMessage()?.classList.contains('warning')).toBe(true)
+
+    // Retry with unoccupied NUMPAD5 -> opens confirmation row
+    getRecordBtn()!.click()
+    await flushAsync()
+    bus.emit({
+      kind: 'completed',
+      session: 202,
+      combo: {
+        modifiers: { ctrl: false, alt: false, shift: false, win: false },
+        key: { name: 'NUMPAD5', vk: 101, extended: false },
+      },
+    })
+    await flushAsync()
+    expect(getNewBindingRow()?.querySelector('.key-badge')?.textContent).toBe('NUMPAD5')
+  })
+
+  it('cancels native session on Escape event, blur, panel leave, and unmount', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getRecordBtn, getRecordingIndicator, activeRef, unmount, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    let nextId = 300
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
+      return defaultHandler(cmd)
+    })
+
+    // 1. Rust cancelled (Escape)
+    getRecordBtn()!.click()
+    await flushAsync()
+    const esc = dispatchKeyEvent({ key: 'Escape', code: 'Escape' })
+    expect(esc.defaultPrevented).toBe(true)
+    bus.emit({ kind: 'cancelled', session: 301 })
+    await flushAsync()
+    expect(getRecordingIndicator()).toBeNull()
+
+    // 2. Blur
+    getRecordBtn()!.click()
+    await flushAsync()
+    window.dispatchEvent(new Event('blur'))
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 302 })
+
+    // 3. Panel leave
+    getRecordBtn()!.click()
+    await flushAsync()
+    activeRef.value = false
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 303 })
+
+    // 4. Unmount
+    activeRef.value = true
+    await nextTick()
+    getRecordBtn()!.click()
+    await flushAsync()
+    await unmount()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 304 })
+  })
+})
+
+describe('InterceptPanel ROADMAP-152 legacy keys and enable conflict check', () => {
+  it('marks unknown legacy intercept keys as inactive without removing them', async () => {
+    const { container } = await mountPanel({
+      bindings: [{ key: 'LEGACY_KEY', action: 'show_main_window' }],
+    })
+    const badge = container?.querySelector('.binding-row .key-badge')
+    expect(badge?.classList.contains('unknown-key')).toBe(true)
+    expect(badge?.textContent).toContain('LEGACY_KEY')
+    expect(badge?.querySelector('.hotkey-unknown-badge')).not.toBeNull()
+  })
+
+  it('shows conflict error when enabling intercept is rejected by backend', async () => {
+    const { container, getErrorMessage, mockedInvoke, defaultHandler } = await mountPanel()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'set_intercept_enabled') {
+        throw new Error('Клавиша F1 уже назначена в разделе «Глобальные»')
+      }
+      return defaultHandler(cmd)
+    })
+
+    const toggle = container?.querySelector('.toggle-row input[type="checkbox"]') as HTMLInputElement
+    toggle.click()
+    await flushAsync()
+
+    expect(getErrorMessage()?.classList.contains('error')).toBe(true)
+    expect(getErrorMessage()?.textContent).toContain('Клавиша F1')
   })
 })

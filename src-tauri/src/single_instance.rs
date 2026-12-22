@@ -164,23 +164,25 @@ impl std::fmt::Display for ReceiverError {
 /// native error dialog when the first copy cannot be contacted; an autostart
 /// duplicate never does.
 pub fn acquire_lock_or_exit() {
-    acquire_lock_or_exit_with(&InstanceIdentity::production(), crate::autostart::is_autostart_launch());
+    acquire_lock_or_exit_with(
+        &InstanceIdentity::production(),
+        crate::autostart::is_autostart_launch(),
+    );
 }
 
 /// [`acquire_lock_or_exit`] with injected identity and launch kind, so the
 /// isolated process tests exercise the exact production branch without the
 /// production mutex and window names.
 fn acquire_lock_or_exit_with(identity: &InstanceIdentity, is_autostart_launch: bool) {
-    let mutex = match unsafe {
-        CreateMutexW(None, true, PCWSTR(mutf16(&identity.mutex_name).as_ptr()))
-    } {
-        Ok(handle) => handle,
-        Err(err) => {
-            eprintln!("TTSBard: не удалось создать single-instance mutex: {err}");
-            show_message_box(MSG_CANNOT_INIT);
-            std::process::exit(1);
-        }
-    };
+    let mutex =
+        match unsafe { CreateMutexW(None, true, PCWSTR(mutf16(&identity.mutex_name).as_ptr())) } {
+            Ok(handle) => handle,
+            Err(err) => {
+                eprintln!("TTSBard: не удалось создать single-instance mutex: {err}");
+                show_message_box(MSG_CANNOT_INIT);
+                std::process::exit(1);
+            }
+        };
 
     let last_error = unsafe { GetLastError() };
     if last_error == ERROR_ALREADY_EXISTS {
@@ -200,9 +202,7 @@ fn acquire_lock_or_exit_with(identity: &InstanceIdentity, is_autostart_launch: b
                 ) {
                     Ok(()) => std::process::exit(0),
                     Err(err) => {
-                        eprintln!(
-                            "TTSBard: не удалось связаться с уже запущенной копией: {err}"
-                        );
+                        eprintln!("TTSBard: не удалось связаться с уже запущенной копией: {err}");
                         show_message_box(MSG_CANNOT_CONTACT);
                         std::process::exit(1);
                     }
@@ -406,13 +406,13 @@ mod tests {
         duplicate_launch_policy, mutf16, register_show_callback, DeliveryError, DeliveryTiming,
         DuplicateLaunchPolicy, InstanceIdentity, PENDING_SHOW,
     };
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Threading::CreateMutexW;
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::{Duration, Instant};
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::System::Threading::Sleep;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
@@ -704,7 +704,10 @@ mod tests {
         let mut child = spawn_second_instance(&identity, false);
 
         let status = child.wait().expect("second instance exit status");
-        assert!(status.success(), "manual duplicate must exit 0, got {status:?}");
+        assert!(
+            status.success(),
+            "manual duplicate must exit 0, got {status:?}"
+        );
         assert!(
             wait_for_marker(&rx, "__CALLBACK__", Duration::from_secs(10)),
             "a manual duplicate must deliver the show request to the first instance"

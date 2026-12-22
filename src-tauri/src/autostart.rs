@@ -102,7 +102,9 @@ pub fn run_command_has_autostart_flag(command: &str) -> bool {
             None => "",
         }
     };
-    args_part.split_whitespace().any(|arg| arg == AUTOSTART_FLAG)
+    args_part
+        .split_whitespace()
+        .any(|arg| arg == AUTOSTART_FLAG)
 }
 
 /// What a disable request should do with the existing `Run` value.
@@ -411,12 +413,10 @@ mod win_impl {
             let _guard = RegKeyGuard(hkey);
 
             let cmd_w = to_wide_null(&format_run_command(current_exe));
-            let bytes = unsafe {
-                std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2)
-            };
-            let set_status = unsafe {
-                RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, REG_SZ, Some(bytes))
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cmd_w.as_ptr() as *const u8, cmd_w.len() * 2) };
+            let set_status =
+                unsafe { RegSetValueExW(hkey, PCWSTR(value_w.as_ptr()), 0, REG_SZ, Some(bytes)) };
             if set_status != ERROR_SUCCESS {
                 return Err(format!(
                     "Failed to write autostart registry value: {:?}",
@@ -557,32 +557,47 @@ mod tests {
     fn run_command_has_autostart_flag_requires_separate_exact_argument() {
         let exe = r"C:\TTSBard\ttsbard.exe";
         // Exact separate flag, quoted and unquoted exe.
-        assert!(run_command_has_autostart_flag(&format!(r#""{exe}" --autostart"#)));
-        assert!(run_command_has_autostart_flag(&format!(r"{exe} --autostart")));
+        assert!(run_command_has_autostart_flag(&format!(
+            r#""{exe}" --autostart"#
+        )));
+        assert!(run_command_has_autostart_flag(&format!(
+            r"{exe} --autostart"
+        )));
         // Missing flag.
         assert!(!run_command_has_autostart_flag(&format!(r#""{exe}""#)));
         assert!(!run_command_has_autostart_flag(exe));
         // Similar arguments must not count as the flag.
-        assert!(!run_command_has_autostart_flag(&format!(r#""{exe}" --autostartx"#)));
-        assert!(!run_command_has_autostart_flag(&format!(r#""{exe}" -autostart"#)));
-        assert!(!run_command_has_autostart_flag(&format!(r#""{exe}" --autostart=1"#)));
-        assert!(!run_command_has_autostart_flag(&format!(r#""{exe}" /autostart"#)));
+        assert!(!run_command_has_autostart_flag(&format!(
+            r#""{exe}" --autostartx"#
+        )));
+        assert!(!run_command_has_autostart_flag(&format!(
+            r#""{exe}" -autostart"#
+        )));
+        assert!(!run_command_has_autostart_flag(&format!(
+            r#""{exe}" --autostart=1"#
+        )));
+        assert!(!run_command_has_autostart_flag(&format!(
+            r#""{exe}" /autostart"#
+        )));
         // A flag-looking substring inside the quoted path is not an argument.
-        assert!(run_command_has_autostart_flag(r#""C:\weird--autostart\x.exe" --autostart"#));
-        assert!(!run_command_has_autostart_flag(r#""C:\weird--autostart\x.exe""#));
+        assert!(run_command_has_autostart_flag(
+            r#""C:\weird--autostart\x.exe" --autostart"#
+        ));
+        assert!(!run_command_has_autostart_flag(
+            r#""C:\weird--autostart\x.exe""#
+        ));
         // Empty and damaged entries.
         assert!(!run_command_has_autostart_flag(""));
         assert!(!run_command_has_autostart_flag("   "));
-        assert!(!run_command_has_autostart_flag(r#""unclosed quote --autostart"#));
+        assert!(!run_command_has_autostart_flag(
+            r#""unclosed quote --autostart"#
+        ));
     }
 
     #[test]
     fn disable_plan_deletes_only_positively_owned_entries() {
         let own = Path::new(r"C:\Program Files\TTSBard\ttsbard.exe");
-        assert_eq!(
-            disable_plan(None, own),
-            DisablePlan::AlreadyAbsent
-        );
+        assert_eq!(disable_plan(None, own), DisablePlan::AlreadyAbsent);
         // Own entry (case differences included) may be deleted.
         assert_eq!(
             disable_plan(
@@ -612,9 +627,8 @@ mod tests {
 
     #[test]
     fn argv_contains_flag_ignores_similar_arguments() {
-        let flag = |args: &[&str]| {
-            argv_contains_flag(args.iter().map(|a| std::ffi::OsString::from(*a)))
-        };
+        let flag =
+            |args: &[&str]| argv_contains_flag(args.iter().map(|a| std::ffi::OsString::from(*a)));
         assert!(flag(&["app", "--autostart"]));
         assert!(!flag(&["app"]));
         assert!(!flag(&["app", "--autostartx"]));

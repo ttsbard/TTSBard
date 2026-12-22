@@ -330,8 +330,17 @@ impl AppState {
     }
 
     pub fn is_hotkey_recording(&self) -> bool {
-        self.hotkey_recording_in_progress
+        if self
+            .hotkey_recording_in_progress
             .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        // ROADMAP-151: a native recording session suppresses the same
+        // consumers as the DOM flag — the OCR key, the sound panel, the main
+        // window — and keeps them quiet until the keys it left held are
+        // released.
+        crate::hotkey_recorder::runtime::own_commands_blocked()
     }
 
     pub fn set_hotkey_recording(&self, recording: bool) {

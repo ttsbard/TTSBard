@@ -765,6 +765,84 @@ fn parse_key_code(key: &str) -> Result<Code, String> {
     }
 }
 
+/// Whether `key` is empty or resolves to a supported hotkey code.
+/// Unknown legacy keys stay preserved on disk and in the UI, but remain inactive.
+#[cfg(test)]
+pub fn is_known_key_name(key: &str) -> bool {
+    key.is_empty() || parse_key_code(key).is_ok()
+}
+
+/// Whether an action id belongs to the main-window-local hotkey scope
+/// (ROADMAP-152: printable keys, Space, Tab, and Enter require Ctrl/Alt/Win).
+pub fn is_main_window_local_action(name: &str) -> bool {
+    matches!(
+        name,
+        "toggle_minimal_mode"
+            | "return_previous_window"
+            | "turn_taking_local"
+            | "toggle_virtual_mic"
+            | "toggle_vban"
+    )
+}
+
+/// Validate a main-window-local hotkey candidate before saving (ROADMAP-152).
+///
+/// F1–F12 and NumPad keys are allowed without modifiers; printable keys,
+/// Space, Tab, and Enter require at least Ctrl, Alt, or Win (Shift alone is
+/// not enough so text typing in the editor is never broken).
+pub fn validate_main_window_local_hotkey(hotkey: &Hotkey) -> Result<(), String> {
+    if !hotkey.enabled || hotkey.key.is_empty() {
+        return Ok(());
+    }
+    let code = parse_key_code(&hotkey.key)?;
+    let bare_allowed = matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::Numpad0
+            | Code::Numpad1
+            | Code::Numpad2
+            | Code::Numpad3
+            | Code::Numpad4
+            | Code::Numpad5
+            | Code::Numpad6
+            | Code::Numpad7
+            | Code::Numpad8
+            | Code::Numpad9
+            | Code::NumpadAdd
+            | Code::NumpadSubtract
+            | Code::NumpadMultiply
+            | Code::NumpadDivide
+            | Code::NumpadDecimal
+    );
+    if bare_allowed {
+        return Ok(());
+    }
+    let has_non_shift_modifier = hotkey.modifiers.iter().any(|m| {
+        matches!(
+            m,
+            HotkeyModifier::Ctrl | HotkeyModifier::Alt | HotkeyModifier::Super
+        )
+    });
+    if !has_non_shift_modifier {
+        return Err(
+            "Локальная команда главного окна с печатной клавишей, Space, Tab или Enter требует Ctrl, Alt или Win"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1686,5 +1764,83 @@ mod tests {
         assert_eq!(settings.find_editor_conflict(&candidate), None);
         // With the stored editor binding disabled, the same combination is free.
         assert_eq!(settings.find_editor_conflict(&enabled_candidate), None);
+    }
+
+    #[test]
+    fn known_key_name_distinguishes_supported_from_legacy_unknown_keys() {
+        assert!(is_known_key_name(""));
+        assert!(is_known_key_name("F5"));
+        assert!(is_known_key_name("NUMPAD5"));
+        assert!(is_known_key_name("Space"));
+        assert!(!is_known_key_name("F15"));
+        assert!(!is_known_key_name("UNKNOWN_LEGACY_KEY"));
+    }
+
+    #[test]
+    fn legacy_profile_with_unknown_key_deserializes_without_loss() {
+        let json = r#"{
+            "main_window": { "modifiers": ["ctrl"], "key": "F15", "enabled": true }
+        }"#;
+        let parsed: HotkeySettings = serde_json::from_str(json).expect("legacy profile loads");
+        assert_eq!(parsed.main_window.key, "F15");
+        assert_eq!(parsed.main_window.modifiers, vec![HotkeyModifier::Ctrl]);
+        assert!(parsed.main_window.enabled);
+        assert!(parsed.main_window.to_shortcut().is_err());
+    }
+
+    #[test]
+    fn main_window_local_hotkey_rules_enforce_non_shift_modifier_for_typing_keys() {
+        let bare_f5 = Hotkey {
+            modifiers: vec![],
+            key: "F5".to_string(),
+            enabled: true,
+        };
+        assert!(validate_main_window_local_hotkey(&bare_f5).is_ok());
+
+        let bare_numpad = Hotkey {
+            modifiers: vec![],
+            key: "NUMPAD1".to_string(),
+            enabled: true,
+        };
+        assert!(validate_main_window_local_hotkey(&bare_numpad).is_ok());
+
+        for key in ["A", "1", "SPACE", "TAB", "ENTER"] {
+            let bare = Hotkey {
+                modifiers: vec![],
+                key: key.to_string(),
+                enabled: true,
+            };
+            assert!(
+                validate_main_window_local_hotkey(&bare).is_err(),
+                "{key} without modifiers must be rejected"
+            );
+
+            let shift_only = Hotkey {
+                modifiers: vec![HotkeyModifier::Shift],
+                key: key.to_string(),
+                enabled: true,
+            };
+            assert!(
+                validate_main_window_local_hotkey(&shift_only).is_err(),
+                "Shift+{key} must be rejected"
+            );
+
+            let with_ctrl = Hotkey {
+                modifiers: vec![HotkeyModifier::Ctrl],
+                key: key.to_string(),
+                enabled: true,
+            };
+            assert!(
+                validate_main_window_local_hotkey(&with_ctrl).is_ok(),
+                "Ctrl+{key} must be accepted"
+            );
+        }
+
+        let disabled_bare_a = Hotkey {
+            modifiers: vec![],
+            key: "A".to_string(),
+            enabled: false,
+        };
+        assert!(validate_main_window_local_hotkey(&disabled_bare_a).is_ok());
     }
 }

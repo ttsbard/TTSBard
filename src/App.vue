@@ -483,6 +483,11 @@ watch(
 // modifier set (`utils/localHotkeys.ts`); NumPad names fire in both Num Lock
 // states because the DOM code is physical.
 function handleReturnFocusKeydown(event: KeyboardEvent) {
+  // Same recording guard as the turn-taking handler: while a hotkey recording
+  // session owns the input, the local commands must not fire — including the
+  // window between the record click and the recording IPC response, which the
+  // shared frontend flag already covers.
+  if (isMainWindowOutputControlsRecording()) return
   const hotkey = appSettings.settings.value?.hotkeys?.return_previous_window
   if (matchesLocalHotkey(hotkey, event)) {
     event.preventDefault()
@@ -493,6 +498,7 @@ function handleReturnFocusKeydown(event: KeyboardEvent) {
 // Main-window-local hotkey (default Ctrl+M): toggle compact/normal mode.
 // Handled on the frontend like return_previous_window — no global registration.
 function handleToggleMinimalKeydown(event: KeyboardEvent) {
+  if (isMainWindowOutputControlsRecording()) return
   const hotkey = appSettings.settings.value?.hotkeys?.toggle_minimal_mode
   if (!matchesLocalHotkey(hotkey, event)) return
   const target = event.target as HTMLElement | null

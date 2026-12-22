@@ -438,6 +438,18 @@ pub fn run_action(app_handle: &AppHandle, action: &str) {
         return;
     }
 
+    // ROADMAP-151: while a native recording session runs — and until the keys
+    // it left held are released — none of the app's own commands fire. The
+    // dispatcher drains events that were queued before the session started,
+    // so the guard lives here as well as in the hook that gates new ones.
+    if crate::hotkey_recorder::runtime::own_commands_blocked() {
+        tracing::debug!(
+            action,
+            "Intercept action suppressed during hotkey recording"
+        );
+        return;
+    }
+
     match action {
         "no_focus_capture" => {
             if let Err(error) = crate::capture::arm_from_foreground(
@@ -514,6 +526,13 @@ fn register_hotkey_internal(
         if crate::capture::is_active() && !capture_shortcut {
             return;
         }
+        // ROADMAP-151: a recording session and everything it leaves held keep
+        // every registered shortcut quiet, the capture shortcut included —
+        // starting a capture over a recording is rejected at `arm_for_target`
+        // anyway, so it stays silent here.
+        if crate::hotkey_recorder::runtime::own_commands_blocked() {
+            return;
+        }
         handler(app_handle_clone.clone());
     })?;
     track_shortcut(shortcut);
@@ -554,6 +573,11 @@ fn register_turn_taking_binding(
     global_shortcut.on_shortcut(shortcut, move |_app, _shortcut, event| match event.state {
         ShortcutState::Pressed => {
             if crate::capture::is_active() {
+                return;
+            }
+            // ROADMAP-151: no turn-taking while a recording session runs or
+            // its keys are still held.
+            if crate::hotkey_recorder::runtime::own_commands_blocked() {
                 return;
             }
             if turn_taking::acquire_press() {

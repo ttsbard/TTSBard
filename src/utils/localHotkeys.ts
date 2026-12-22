@@ -66,3 +66,38 @@ export function matchesLocalHotkey(
   if (!binding || !binding.key || binding.enabled === false) return false
   return event.code === storedKeyToCode(binding.key) && modifiersMatch(event, binding.modifiers)
 }
+
+const KNOWN_BARE_LOCAL_KEYS = new Set([
+  'F1', 'F2', 'F3', 'F4', 'F5', 'F6', 'F7', 'F8', 'F9', 'F10', 'F11', 'F12',
+  'NUMPAD0', 'NUMPAD1', 'NUMPAD2', 'NUMPAD3', 'NUMPAD4',
+  'NUMPAD5', 'NUMPAD6', 'NUMPAD7', 'NUMPAD8', 'NUMPAD9',
+  'NUMPAD_MULTIPLY', 'NUMPAD_ADD', 'NUMPAD_SUBTRACT', 'NUMPAD_DECIMAL', 'NUMPAD_DIVIDE',
+])
+
+/**
+ * Mirrors backend `is_known_key_name` (`config/hotkeys.rs`): empty or
+ * supported key names (`F1`–`F12`, `A`–`Z`, `0`–`9`, `SPACE`, `ENTER`, `TAB`,
+ * supported NumPad names). Unknown legacy keys stay preserved on disk.
+ */
+export function isKnownHotkeyKey(key: string): boolean {
+  if (!key) return true
+  const upper = key.toUpperCase()
+  if (KNOWN_BARE_LOCAL_KEYS.has(upper)) return true
+  if (/^[A-Z0-9]$/.test(upper)) return true
+  return upper === 'SPACE' || upper === 'ENTER' || upper === 'TAB'
+}
+
+/**
+ * Mirrors backend `validate_main_window_local_hotkey` (ROADMAP-152):
+ * F1–F12 and NumPad work without modifiers; printable keys, Space, Tab, and
+ * Enter require Ctrl, Alt, or Win (Shift alone is not enough).
+ */
+export function isValidMainWindowLocalCombo(
+  modifiers: readonly string[],
+  key: string,
+): boolean {
+  if (!key) return true
+  const upper = key.toUpperCase()
+  if (KNOWN_BARE_LOCAL_KEYS.has(upper)) return true
+  return modifiers.some((m) => m === 'ctrl' || m === 'alt' || m === 'super')
+}

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onUnmounted, watch, type Component } from 'vue'
+import { ref, computed, onMounted, onUnmounted, watch, type Component } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { Keyboard, RotateCcw, AppWindow, Music, MonitorPlay, SquarePen, ScanLine, Crosshair, Hand } from 'lucide-vue-next'
 import type { HotkeyDto } from '../types/settings'
@@ -7,7 +7,15 @@ import { useAppSettings } from '../composables/useAppSettings'
 import { debugError } from '../utils/debug'
 import { normalizeCommandError } from '../ipc/commandError'
 import { numpadKeyNameFromCode, formatNumpadKeyLabel } from '../utils/interceptKeys'
-import { setMainWindowOutputControlsRecording } from '../composables/useMainWindowOutputControls'
+import { isKnownHotkeyKey, isValidMainWindowLocalCombo } from '../utils/localHotkeys'
+import {
+  createNativeRecorderController,
+  modifierSetToArray,
+} from '../composables/useNativeHotkeyRecorder'
+import {
+  isMainWindowOutputControlsRecording,
+  setMainWindowOutputControlsRecording,
+} from '../composables/useMainWindowOutputControls'
 import { t } from '../i18n'
 
 const { settings, isLoading, reload } = useAppSettings()
@@ -16,10 +24,101 @@ const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true }
 let recordingGeneration = 0
 let recordingStartPending = false
 
+// Session isolation. While a recording session lives, capture-phase listeners
+// swallow every key event (preventDefault + stopImmediatePropagation), so no
+// default action and no other window handler — the local command handlers,
+// modal Escape consumers, form controls — sees the keys being recorded. After
+// the session ends the listeners stay only while a captured key is still
+// physically held (the release drain): the cancel key's release and its
+// auto-repeat leak nowhere, and the next separate keypress works normally.
+let sessionActive = false
+let sessionDraining = false
+const sessionHeldCodes = new Set<string>()
+let drainTimeoutId: ReturnType<typeof setTimeout> | null = null
+
+// Panel-level mirror of the shared recording claim: exactly one session per
+// panel, every release idempotent, so an abandon path and the in-flight
+// start's own rollback can both call it without double work.
+let sessionClaimActive = false
+
+function claimRecordingGuard() {
+  if (sessionClaimActive) return
+  sessionClaimActive = true
+  setMainWindowOutputControlsRecording('hotkeys-panel', true)
+}
+
+function releaseRecordingGuard() {
+  if (!sessionClaimActive) return
+  sessionClaimActive = false
+  setMainWindowOutputControlsRecording('hotkeys-panel', false)
+}
+
+function attachSessionListeners() {
+  document.addEventListener('keydown', handleKeyDown, true)
+  document.addEventListener('keyup', handleKeyUp, true)
+  window.addEventListener('blur', handleWindowBlur)
+}
+
+function detachSessionListeners() {
+  document.removeEventListener('keydown', handleKeyDown, true)
+  document.removeEventListener('keyup', handleKeyUp, true)
+  window.removeEventListener('blur', handleWindowBlur)
+  sessionActive = false
+  sessionDraining = false
+  sessionHeldCodes.clear()
+  if (drainTimeoutId !== null) {
+    clearTimeout(drainTimeoutId)
+    drainTimeoutId = null
+  }
+}
+
+// The swallow stays only while the keys held at session end are physically
+// down; a lost keyup (grabbed keyboard, focus change without blur delivery)
+// must not keep it installed forever.
+function armDrainTimeout() {
+  if (drainTimeoutId !== null) return
+  drainTimeoutId = setTimeout(() => {
+    detachSessionListeners()
+    releaseRecordingGuard()
+  }, 10_000)
+}
+
+// Strip a session that owns no live capture — a start still in flight (the
+// recording IPC has not resolved yet) or a release drain: the swallowing
+// listeners and the frontend claim go now; the in-flight start rolls the
+// shared backend state back when it settles.
+function stripSession() {
+  if (!sessionActive) return
+  detachSessionListeners()
+  releaseRecordingGuard()
+}
+
+// Whether a recording surface other than this panel currently holds the
+// shared frontend claim: such an owner is responsible for the shared backend
+// flag, so this panel's cleanup must not clear it.
+function hasOtherRecordingClaim(): boolean {
+  return isMainWindowOutputControlsRecording() && !sessionClaimActive
+}
+
+// Focus loss ends the session: the keys that would finish or cancel it are
+// gone with the focus, so nothing may stay half-armed across the blur.
+function handleWindowBlur() {
+  recordingGeneration++
+  if (recordingFor.value || nativeModeActive || nativeRecorder.isActive()) {
+    void cancelRecording()
+    return
+  }
+  stripSession()
+}
+
 watch(() => props.active, active => {
   if (!active) {
     recordingGeneration++
-    if (recordingFor.value) void cancelRecording()
+    if (recordingFor.value || nativeModeActive || nativeRecorder.isActive()) {
+      void cancelRecording()
+    } else {
+      stripSession()
+    }
   }
 }, { flush: 'sync' })
 
@@ -146,6 +245,15 @@ function formattedHotkey(name: HotkeyName | EditorHotkeyName): string {
   return binding ? formatHotkey(binding) : ''
 }
 
+function isMainWindowHotkeyName(name: HotkeyName | EditorHotkeyName): boolean {
+  return MAIN_WINDOW_HOTKEY_ROWS.some((row) => row.name === name)
+}
+
+function hasUnknownKey(name: HotkeyName | EditorHotkeyName): boolean {
+  const binding = displayedBinding(name)
+  return Boolean(binding?.key && !isKnownHotkeyKey(binding.key))
+}
+
 function savingLabel(name: HotkeyName | EditorHotkeyName): string {
   if (saving.value?.name !== name) return ''
   return formatHotkey(saving.value.binding)
@@ -188,117 +296,203 @@ const errorMessage = ref<string | null>(null)
 const messageState = ref<HotkeyMessageType>(null)
 const currentRecording = ref<{ modifiers: HotkeyDto['modifiers']; key: string } | null>(null)
 let messageTimeoutId: ReturnType<typeof setTimeout> | null = null
+let nativeModeActive = false
+let usedDomFallback = false
+let savingFromDomFallback = false
 
-// Start recording a hotkey
-async function startRecording(name: HotkeyName) {
-  if (!props.active || recordingStartPending) return
-  const generation = recordingGeneration
-  recordingStartPending = true
-  // Frontend guard goes up before the backend answers: the window between
-  // the record click and the IPC response is protected too, and the guard is
-  // released on every exit path regardless of IPC success.
-  setMainWindowOutputControlsRecording('hotkeys-panel', true)
-  try {
-    // Устанавливаем флаг записи (блокирует выполнение хоткеев)
-    await invoke('set_hotkey_recording', { recording: true })
-
-    // Отключаем все глобальные хоткеи для надежности
-    await invoke('unregister_hotkeys')
-
-    if (!props.active || generation !== recordingGeneration) {
-      await invoke('set_hotkey_recording', { recording: false })
-      setMainWindowOutputControlsRecording('hotkeys-panel', false)
-      await invoke('reregister_hotkeys_cmd')
+const nativeRecorder = createNativeRecorderController({
+  onPreview(combo) {
+    if (!nativeModeActive || !recordingFor.value) return
+    currentRecording.value = {
+      modifiers: modifierSetToArray(combo.modifiers),
+      key: combo.key?.name ?? '',
+    }
+  },
+  onCompleted(combo) {
+    if (!nativeModeActive || !recordingFor.value) return
+    const target = recordingFor.value
+    nativeModeActive = false
+    usedDomFallback = false
+    if (!combo.key?.name) {
+      endRecordingSession(true)
       return
     }
+    const candidate = {
+      modifiers: modifierSetToArray(combo.modifiers),
+      key: combo.key.name,
+    }
+    if (bindingOccupied(candidate)) {
+      endRecordingSession(true)
+      showMessage(t('intercept.key_occupied'), 'warning')
+      return
+    }
+    if (isMainWindowHotkeyName(target) && !isValidMainWindowLocalCombo(candidate.modifiers, candidate.key)) {
+      endRecordingSession(true)
+      showMessage(t('hotkeys.local_modifier_required'), 'warning')
+      return
+    }
+    clearOccupied()
+    beginSave(target, candidate, false)
+  },
+  onCancelled() {
+    if (!nativeModeActive && !recordingFor.value) return
+    nativeModeActive = false
+    usedDomFallback = false
+    endRecordingSession(true)
+  },
+})
 
-    recordingFor.value = name
-    errorMessage.value = null
-    currentRecording.value = { modifiers: [], key: '' }
-
-    // Listen for keydown (to capture) and keyup (to finish)
-    document.addEventListener('keydown', handleKeyDown)
-    document.addEventListener('keyup', handleKeyUp)
-  } catch (e) {
-    showMessage(t('hotkeys.error_prefix', { detail: normalizeCommandError(e).message }), 'error')
-    // Сбрасываем флаг при ошибке — независимо от успеха backend cleanup.
-    setMainWindowOutputControlsRecording('hotkeys-panel', false)
+// Roll the shared backend state back for a start whose session was abandoned
+// before it began. The abandoning path already released this start's claim
+// (idempotent), and a newer recording session (this or the intercept panel)
+// keeps the shared flag: only the last claimant clears it. Registration
+// restoration is idempotent and stays masked by the flag while someone else
+// records, so it always runs.
+async function rollbackAbandonedStart(unregisterGlobals: boolean) {
+  releaseRecordingGuard()
+  if (!hasOtherRecordingClaim()) {
     try {
       await invoke('set_hotkey_recording', { recording: false })
     } catch {}
-  } finally {
-    recordingStartPending = false
+  }
+  if (unregisterGlobals) {
+    try {
+      await invoke('reregister_hotkeys_cmd')
+    } catch {}
   }
 }
 
-// Start recording an editor-scoped hotkey (no global unregister/reregister)
-async function startEditorRecording(name: EditorHotkeyName) {
+async function beginRecordingSession(
+  name: HotkeyName | EditorHotkeyName,
+  isEditor: boolean,
+) {
   if (!props.active || recordingStartPending) return
   const generation = recordingGeneration
   recordingStartPending = true
-  // Same frontend guard contract as startRecording: up before awaits.
-  setMainWindowOutputControlsRecording('hotkeys-panel', true)
+  // The session listeners and the frontend guard go up before the backend
+  // answers: the window between the record click and the IPC response is
+  // isolated too, and every exit path tears the session down regardless of
+  // IPC success.
+  claimRecordingGuard()
+  sessionActive = true
+  sessionDraining = false
+  sessionHeldCodes.clear()
+  attachSessionListeners()
+  let setRecordingFlag = false
+  let unregistered = false
   try {
-    // Устанавливаем флаг записи (блокирует выполнение хоткеев)
-    await invoke('set_hotkey_recording', { recording: true })
+    const outcome = await nativeRecorder.start({ mode: 'chord' }, () => {
+      nativeModeActive = true
+      usedDomFallback = false
+      recordingFor.value = name
+      errorMessage.value = null
+      currentRecording.value = { modifiers: [], key: '' }
+    })
 
-    if (!props.active || generation !== recordingGeneration) {
-      await invoke('set_hotkey_recording', { recording: false })
-      setMainWindowOutputControlsRecording('hotkeys-panel', false)
+    if (outcome === 'cancelled' || !props.active || generation !== recordingGeneration) {
+      if (outcome === 'native') {
+        nativeModeActive = false
+        nativeRecorder.cancel()
+      }
+      detachSessionListeners()
+      releaseRecordingGuard()
       return
     }
 
-    // Editor hotkeys не регистрируются глобально, поэтому unregister/reregister не нужны
+    if (outcome === 'native') {
+      return
+    }
+
+    // Legacy DOM fallback when the Windows low-level hook is unavailable.
+    usedDomFallback = true
+    setRecordingFlag = true
+    await invoke('set_hotkey_recording', { recording: true })
+
+    if (!props.active || generation !== recordingGeneration) {
+      usedDomFallback = false
+      await rollbackAbandonedStart(!isEditor)
+      return
+    }
+
+    if (!isEditor) {
+      unregistered = true
+      await invoke('unregister_hotkeys')
+
+      if (!props.active || generation !== recordingGeneration) {
+        usedDomFallback = false
+        await rollbackAbandonedStart(true)
+        return
+      }
+    }
 
     recordingFor.value = name
     errorMessage.value = null
     currentRecording.value = { modifiers: [], key: '' }
-
-    // Listen for keydown (to capture) and keyup (to finish)
-    document.addEventListener('keydown', handleKeyDown)
-    document.addEventListener('keyup', handleKeyUp)
   } catch (e) {
+    nativeModeActive = false
+    usedDomFallback = false
     showMessage(t('hotkeys.error_prefix', { detail: normalizeCommandError(e).message }), 'error')
-    // Сбрасываем флаг при ошибке — независимо от успеха backend cleanup.
-    setMainWindowOutputControlsRecording('hotkeys-panel', false)
-    try {
-      await invoke('set_hotkey_recording', { recording: false })
-    } catch {}
+    detachSessionListeners()
+    releaseRecordingGuard()
+    if (setRecordingFlag && !hasOtherRecordingClaim()) {
+      try {
+        await invoke('set_hotkey_recording', { recording: false })
+      } catch {}
+    }
+    if (unregistered) {
+      try {
+        await invoke('reregister_hotkeys_cmd')
+      } catch {}
+    }
   } finally {
     recordingStartPending = false
   }
 }
 
 function startRecordingFor(name: HotkeyName | EditorHotkeyName) {
-  if (isEditorHotkeyName(name)) {
-    void startEditorRecording(name)
-  } else {
-    void startRecording(name)
-  }
+  void beginRecordingSession(name, isEditorHotkeyName(name))
 }
 
-async function cancelRecording() {
+// Tear the session down. With `drainHeldKeys` the swallowing listeners stay
+// until every key held at this moment (the cancel key, combo modifiers) is
+// released, so their releases and repeats leak nowhere; the frontend guard
+// stays up for that window too and drops when the drain ends.
+function endRecordingSession(drainHeldKeys: boolean) {
+  if (!sessionActive) return
   clearOccupied()
-  const wasEditor = recordingFor.value !== null && isEditorHotkeyName(recordingFor.value)
   recordingFor.value = null
   currentRecording.value = null
+  if (drainHeldKeys && sessionHeldCodes.size > 0) {
+    sessionDraining = true
+    armDrainTimeout()
+    return
+  }
+  detachSessionListeners()
+  releaseRecordingGuard()
+}
 
-  document.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('keyup', handleKeyUp)
-
-  // Frontend guard is released unconditionally: a failed backend cleanup
-  // must not leave the main-window output toggles blocked forever.
-  setMainWindowOutputControlsRecording('hotkeys-panel', false)
-
-  // Сбрасываем флаг записи и восстанавливаем хоткеи
+async function cancelRecording(drainHeldKeys = false) {
+  const wasEditor = recordingFor.value !== null && isEditorHotkeyName(recordingFor.value)
+  const wasDomFallback = usedDomFallback
+  nativeModeActive = false
+  usedDomFallback = false
+  nativeRecorder.cancel()
+  endRecordingSession(drainHeldKeys)
+  if (!wasDomFallback) return
+  // Legacy DOM fallback cleanup: clear recording flag and restore globals.
   try {
-    await invoke('set_hotkey_recording', { recording: false })
+    if (!hasOtherRecordingClaim()) {
+      await invoke('set_hotkey_recording', { recording: false })
+    }
     // Для editor-хоткеев глобальные хоткеи не отключались — reregister не нужен
     if (!wasEditor) {
       await invoke('reregister_hotkeys_cmd')
     }
-  } catch {
-    // Игнорируем ошибки при восстановлении хоткеев при отмене записи
+  } catch (e) {
+    // The restore failed: say so instead of reporting a clean cancel.
+    if (props.active) {
+      showMessage(t('hotkeys.error_prefix', { detail: normalizeCommandError(e).message }), 'error')
+    }
   }
 }
 
@@ -318,15 +512,26 @@ function codeToKey(code: string): string {
 }
 
 function handleKeyDown(e: KeyboardEvent) {
-  if (!recordingFor.value) return
-
-  // Cancel on Escape
-  if (e.key === 'Escape') {
-    cancelRecording()
+  if (!sessionActive) return
+  // The session owns the keyboard: no default action and no later window
+  // handler may observe any key while it is live (repeats included).
+  e.preventDefault()
+  e.stopImmediatePropagation()
+  if (sessionDraining) {
+    // Release drain: swallow only, until the held keys are released.
     return
   }
+  sessionHeldCodes.add(e.code)
+  if (nativeModeActive) return
+  if (!recordingFor.value) return
 
-  e.preventDefault()
+  // Cancel on Escape: only the recording ends; the Escape release and its
+  // auto-repeat are drained by the session listeners and cannot reach any
+  // other consumer. The next separate Escape works normally again.
+  if (e.key === 'Escape') {
+    void cancelRecording(true)
+    return
+  }
 
   // Capture modifiers
   const modifiers: HotkeyDto['modifiers'] = []
@@ -346,6 +551,19 @@ function handleKeyDown(e: KeyboardEvent) {
 }
 
 function handleKeyUp(e: KeyboardEvent) {
+  if (!sessionActive) return
+  e.preventDefault()
+  e.stopImmediatePropagation()
+  sessionHeldCodes.delete(e.code)
+  if (sessionDraining) {
+    // The swallow ends once every key held at session end is released.
+    if (sessionHeldCodes.size === 0) {
+      detachSessionListeners()
+      releaseRecordingGuard()
+    }
+    return
+  }
+  if (nativeModeActive) return
   if (!recordingFor.value || !currentRecording.value) return
 
   const releasedKey = codeToKey(e.code)
@@ -356,6 +574,14 @@ function handleKeyUp(e: KeyboardEvent) {
       clearOccupied()
       keyOccupied.value = true
       occupiedTimeoutId = setTimeout(clearOccupied, 2000)
+      currentRecording.value = { modifiers: [], key: '' }
+      return
+    }
+    if (
+      isMainWindowHotkeyName(recordingFor.value) &&
+      !isValidMainWindowLocalCombo(currentRecording.value.modifiers, currentRecording.value.key)
+    ) {
+      showMessage(t('hotkeys.local_modifier_required'), 'warning')
       currentRecording.value = { modifiers: [], key: '' }
       return
     }
@@ -370,23 +596,37 @@ function handleKeyUp(e: KeyboardEvent) {
 
 // Hand a finished capture over to the saving state and persist it. Recording
 // ends here; the row keeps showing the captured binding until the save settles.
-function beginSave(name: HotkeyName | EditorHotkeyName, binding: { modifiers: HotkeyDto['modifiers']; key: string }) {
-  document.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('keyup', handleKeyUp)
-  // Key capture ends here: release the frontend guard now, before the save
-  // sequence, so a later IPC failure cannot keep it stuck.
-  setMainWindowOutputControlsRecording('hotkeys-panel', false)
+function beginSave(
+  name: HotkeyName | EditorHotkeyName,
+  binding: { modifiers: HotkeyDto['modifiers']; key: string },
+  fromDomFallback = true,
+) {
+  // Key capture ends here: the session listeners stay only for the release
+  // drain of the keys still held (the combo modifiers), and the frontend
+  // guard drops when that drain ends — a later IPC failure cannot keep it
+  // stuck, because blur and the drain timeout detach the session as well.
+  nativeModeActive = false
+  usedDomFallback = false
+  savingFromDomFallback = fromDomFallback
   recordingFor.value = null
   currentRecording.value = null
   saving.value = { name, binding }
   const generation = ++saveGeneration
-  void saveHotkey(name, binding, generation)
+  void saveHotkey(name, binding, generation, fromDomFallback)
+  if (sessionHeldCodes.size > 0) {
+    sessionDraining = true
+    armDrainTimeout()
+  } else {
+    detachSessionListeners()
+    releaseRecordingGuard()
+  }
 }
 
 async function saveHotkey(
   name: HotkeyName | EditorHotkeyName,
   hotkey: { modifiers: HotkeyDto['modifiers']; key: string },
   generation: number,
+  fromDomFallback: boolean,
 ) {
   // Phase 1 — persist. Only this call decides whether the assignment changed;
   // a failure here returns the last confirmed value and explains why.
@@ -404,14 +644,20 @@ async function saveHotkey(
     if (generation !== saveGeneration) return
     // Restore the last confirmed value immediately and explain why.
     saving.value = null
+    savingFromDomFallback = false
     showMessage(t('hotkeys.error_prefix', { detail: normalizeCommandError(e).message }), 'error')
-    try {
-      await invoke('set_hotkey_recording', { recording: false })
-      if (!isEditorHotkeyName(name)) {
+    if (!fromDomFallback) return
+    // A newer recording session owns the shared flag: only the last claimant
+    // clears it. Each restore command stays best-effort on its own.
+    if (!hasOtherRecordingClaim()) {
+      try {
+        await invoke('set_hotkey_recording', { recording: false })
+      } catch {}
+    }
+    if (!isEditorHotkeyName(name)) {
+      try {
         await invoke('reregister_hotkeys_cmd')
-      }
-    } catch {
-      // Игнорируем ошибки при восстановлении хоткеев
+      } catch {}
     }
     return
   }
@@ -419,6 +665,7 @@ async function saveHotkey(
   // must show it from now on even if the refresh or cleanup below fails.
   if (generation === saveGeneration) {
     saving.value = null
+    savingFromDomFallback = false
     confirmedBindings.value = { ...confirmedBindings.value, [name]: hotkey }
   }
   // Phase 3 — refresh. reload() never rejects: it logs into the settings
@@ -431,13 +678,13 @@ async function saveHotkey(
     // Defensive only: the composable is documented not to throw.
     debugError('Hotkeys panel: settings refresh after save failed:', e)
   }
-  // Phase 4 — release the recording flag. set_hotkey уже вызывает
-  // reregister_hotkeys внутри, set_editor_hotkey не регистрирует глобально.
-  // Best-effort: a failed release must not report a failed assignment.
-  try {
-    await invoke('set_hotkey_recording', { recording: false })
-  } catch (e) {
-    debugError('Hotkeys panel: recording flag release after save failed:', e)
+  // Phase 4 — release the recording flag (DOM fallback only).
+  if (fromDomFallback && !hasOtherRecordingClaim()) {
+    try {
+      await invoke('set_hotkey_recording', { recording: false })
+    } catch (e) {
+      debugError('Hotkeys panel: recording flag release after save failed:', e)
+    }
   }
 }
 
@@ -548,6 +795,10 @@ function showMessage(msg: string, type: Exclude<HotkeyMessageType, null>) {
 }
 
 // Cleanup on unmount
+onMounted(() => {
+  void nativeRecorder.prepare()
+})
+
 onUnmounted(async () => {
   clearOccupied()
   recordingGeneration++
@@ -556,20 +807,29 @@ onUnmounted(async () => {
     messageTimeoutId = null
   }
 
-  document.removeEventListener('keydown', handleKeyDown)
-  document.removeEventListener('keyup', handleKeyUp)
+  nativeModeActive = false
+  nativeRecorder.dispose()
+  // Synchronous session teardown (covers the pending-start window and a live
+  // release drain, where recordingFor is already null); an in-flight saveHotkey
+  // finishes its own cleanup sequence (idempotent).
+  detachSessionListeners()
+  // Unconditional: a failed backend cleanup must not leave the guard up.
+  releaseRecordingGuard()
 
-  // Если компонент размонтируется во время записи или сохранения, сбрасываем
-  // флаг и восстанавливаем хоткеи; идущий в полёте saveHotkey завершит свою
-  // собственную последовательность очистки (idempotent).
-  if (recordingFor.value || saving.value) {
+  // Если компонент размонтируется во время DOM-записи или сохранения,
+  // сбрасываем флаг и восстанавливаем хоткеи; идущий в полёте saveHotkey
+  // завершит свою собственную последовательность очистки (idempotent).
+  const needsDomCleanup =
+    (recordingFor.value && usedDomFallback) || (saving.value && savingFromDomFallback)
+  if (needsDomCleanup) {
     const wasEditor = recordingFor.value !== null
       ? isEditorHotkeyName(recordingFor.value)
       : saving.value !== null && isEditorHotkeyName(saving.value.name)
-    // Unconditional: a failed backend cleanup must not leave the guard up.
-    setMainWindowOutputControlsRecording('hotkeys-panel', false)
+    usedDomFallback = false
     try {
-      await invoke('set_hotkey_recording', { recording: false })
+      if (!hasOtherRecordingClaim()) {
+        await invoke('set_hotkey_recording', { recording: false })
+      }
       if (!wasEditor) {
         await invoke('reregister_hotkeys_cmd')
       }
@@ -626,9 +886,11 @@ onUnmounted(async () => {
           <span
             v-if="hotkeys && recordingFor !== row.name && saving?.name !== row.name"
             class="hotkey-value"
-            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)) }"
+            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)), 'unknown-key': hasUnknownKey(row.name) }"
+            :title="hasUnknownKey(row.name) ? t('hotkeys.unknown_key') : undefined"
           >
             {{ formattedHotkey(row.name) }}
+            <span v-if="hasUnknownKey(row.name)" class="hotkey-unknown-badge">({{ t('hotkeys.unknown_key') }})</span>
           </span>
           <span v-else-if="!hotkeys" class="hotkey-value placeholder">{{ t('hotkeys.loading') }}</span>
 
@@ -653,7 +915,7 @@ onUnmounted(async () => {
 
           <button
             v-if="recordingFor === row.name"
-            @click="cancelRecording"
+            @click="cancelRecording()"
             class="cancel-btn"
             :title="t('hotkeys.action.cancel_esc')"
             :aria-label="t('hotkeys.action.cancel_aria')"
@@ -699,9 +961,11 @@ onUnmounted(async () => {
           <span
             v-if="hotkeys && recordingFor !== row.name && saving?.name !== row.name"
             class="hotkey-value"
-            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)) }"
+            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)), 'unknown-key': hasUnknownKey(row.name) }"
+            :title="hasUnknownKey(row.name) ? t('hotkeys.unknown_key') : undefined"
           >
             {{ formattedHotkey(row.name) }}
+            <span v-if="hasUnknownKey(row.name)" class="hotkey-unknown-badge">({{ t('hotkeys.unknown_key') }})</span>
           </span>
           <span v-else-if="!hotkeys" class="hotkey-value placeholder">{{ t('hotkeys.loading') }}</span>
 
@@ -725,7 +989,7 @@ onUnmounted(async () => {
 
           <button
             v-if="recordingFor === row.name"
-            @click="cancelRecording"
+            @click="cancelRecording()"
             class="cancel-btn"
             :title="t('hotkeys.action.cancel_esc')"
             :aria-label="t('hotkeys.action.cancel_aria')"
@@ -782,9 +1046,11 @@ onUnmounted(async () => {
           <span
             v-if="hotkeys && recordingFor !== row.name && saving?.name !== row.name"
             class="hotkey-value"
-            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)) }"
+            :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)), 'unknown-key': hasUnknownKey(row.name) }"
+            :title="hasUnknownKey(row.name) ? t('hotkeys.unknown_key') : undefined"
           >
             {{ formattedHotkey(row.name) }}
+            <span v-if="hasUnknownKey(row.name)" class="hotkey-unknown-badge">({{ t('hotkeys.unknown_key') }})</span>
           </span>
           <span v-else-if="!hotkeys" class="hotkey-value placeholder">{{ t('hotkeys.loading') }}</span>
 
@@ -808,7 +1074,7 @@ onUnmounted(async () => {
 
           <button
             v-if="recordingFor === row.name"
-            @click="cancelRecording"
+            @click="cancelRecording()"
             class="cancel-btn"
             :title="t('hotkeys.action.cancel_esc')"
             :aria-label="t('hotkeys.action.cancel_aria')"
@@ -847,9 +1113,11 @@ onUnmounted(async () => {
             <span
               v-if="hotkeys && recordingFor !== row.name && saving?.name !== row.name"
               class="hotkey-value"
-              :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)) }"
+              :class="{ disabled: !isHotkeyEnabled(getBinding(row.name)), 'unknown-key': hasUnknownKey(row.name) }"
+              :title="hasUnknownKey(row.name) ? t('hotkeys.unknown_key') : undefined"
             >
               {{ formattedHotkey(row.name) }}
+              <span v-if="hasUnknownKey(row.name)" class="hotkey-unknown-badge">({{ t('hotkeys.unknown_key') }})</span>
             </span>
             <span v-else-if="!hotkeys" class="hotkey-value placeholder">{{ t('hotkeys.loading') }}</span>
 
@@ -873,7 +1141,7 @@ onUnmounted(async () => {
 
             <button
               v-if="recordingFor === row.name"
-              @click="cancelRecording"
+              @click="cancelRecording()"
               class="cancel-btn"
               :title="t('hotkeys.action.cancel_esc')"
               :aria-label="t('hotkeys.action.cancel_aria')"

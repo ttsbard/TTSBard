@@ -416,6 +416,13 @@ pub fn arm_for_target(
     target_hwnd: isize,
     start: CaptureStart,
 ) -> Result<u64, String> {
+    // ROADMAP-151: a recording session and a no-focus capture session never
+    // own the keyboard at the same time — starting one while the other runs
+    // is rejected. The recorder rejects a start over an active capture in
+    // turn, so the exclusion holds in both directions.
+    if crate::hotkey_recorder::runtime::recording_active() {
+        return Err("hotkey_recording_active".to_string());
+    }
     if !platform::is_external_target(target_hwnd) {
         return Err("no_focus_capture_target_invalid".to_string());
     }

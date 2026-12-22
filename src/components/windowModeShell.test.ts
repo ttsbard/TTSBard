@@ -974,6 +974,81 @@ describe('turn_taking_local main-window hotkey', () => {
   })
 })
 
+describe('local command isolation during hotkey recording', () => {
+  /** Both local commands assigned: Ctrl+B restores the previous window, Ctrl+N toggles minimal mode. */
+  async function mountWithLocalHotkeys(): Promise<HTMLDivElement> {
+    tauri.invoke.mockImplementation((cmd: string) => {
+      if (cmd === 'get_all_app_settings') {
+        const dto = makeSettingsDto()
+        const hotkeys = dto.hotkeys as Record<string, unknown>
+        hotkeys.return_previous_window = { modifiers: ['ctrl'], key: 'B', enabled: true }
+        hotkeys.toggle_minimal_mode = { modifiers: ['ctrl'], key: 'N', enabled: true }
+        return Promise.resolve(dto)
+      }
+      return defaultInvoke(cmd)
+    })
+    const host = await mountShell()
+    await flushPromises()
+    return host
+  }
+
+  function pressAt(
+    target: EventTarget,
+    init: { key: string; code: string; ctrlKey?: boolean },
+  ): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', {
+      key: init.key,
+      code: init.code,
+      ctrlKey: init.ctrlKey ?? false,
+      bubbles: true,
+      cancelable: true,
+    })
+    target.dispatchEvent(event)
+    return event
+  }
+
+  it('return_previous_window does not fire while a recording owns the input, even from a form field', async () => {
+    const host = await mountWithLocalHotkeys()
+    // A real form element: the keydown propagates from the target to document.
+    const input = document.createElement('input')
+    host.appendChild(input)
+    input.focus()
+
+    // The recorder claims the shared guard before its IPC answers; the flag is
+    // synchronous, so this covers both the pending-IPC and live phases.
+    setMainWindowOutputControlsRecording('hotkeys-panel', true)
+    const recorded = pressAt(input, { key: 'b', code: 'KeyB', ctrlKey: true })
+    await flushPromises()
+    expect(countInvokes('return_to_previous_window')).toBe(0)
+    // Left unconsumed so the recorder itself can capture the combination.
+    expect(recorded.defaultPrevented).toBe(false)
+
+    // The same press fires the command exactly once after the recording ends.
+    setMainWindowOutputControlsRecording('hotkeys-panel', false)
+    pressAt(input, { key: 'b', code: 'KeyB', ctrlKey: true })
+    await flushPromises()
+    expect(countInvokes('return_to_previous_window')).toBe(1)
+    input.remove()
+  })
+
+  it('toggle_minimal_mode does not fire while a recording owns the input', async () => {
+    const host = await mountWithLocalHotkeys()
+    const buttonTarget = host.querySelector('.minimal-mode-toggle') as HTMLElement
+    expect(buttonTarget).toBeTruthy()
+
+    setMainWindowOutputControlsRecording('hotkeys-panel', true)
+    const recorded = pressAt(buttonTarget, { key: 'n', code: 'KeyN', ctrlKey: true })
+    await flushPromises()
+    // No mode switch happened: the ordinary shell is still in place.
+    expect(host.querySelector('.stub-sidebar')).toBeTruthy()
+    expect(recorded.defaultPrevented).toBe(false)
+
+    setMainWindowOutputControlsRecording('hotkeys-panel', false)
+    pressAt(buttonTarget, { key: 'n', code: 'KeyN', ctrlKey: true })
+    await vi.waitFor(() => expect(host.querySelector('.stub-sidebar')).toBeNull())
+  })
+})
+
 describe('titlebar close button (ROADMAP-150)', () => {
   it('renders close button with accessible label next to minimize and invokes close_main_window_by_button', async () => {
     await mountShell()

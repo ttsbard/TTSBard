@@ -1320,8 +1320,14 @@ fn init_hooks(
 
     // The no-focus capture controller shares the single keyboard hook above
     // and owns only session bookkeeping, translation and bounded lifecycle.
-    crate::capture::initialize(app_handle);
+    crate::capture::initialize(app_handle.clone());
     info!("[CAPTURE] No-focus capture controller initialized");
+
+    // The hotkey recorder runtime shares the same hook and the same
+    // mutual-exclusion rules (ROADMAP-151): it emits the recording events and
+    // closes abandoned sessions by its emergency timeout.
+    crate::hotkey_recorder::runtime::initialize(app_handle);
+    info!("[HOTKEY_RECORDER] Recording runtime initialized");
 
     Ok(())
 }

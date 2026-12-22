@@ -510,8 +510,23 @@ pub fn get_intercept_settings(state: State<'_, SoundPanelState>) -> InterceptSet
 pub fn set_intercept_enabled(
     enabled: bool,
     state: State<'_, SoundPanelState>,
+    settings_manager: State<'_, SettingsManager>,
 ) -> Result<(), String> {
-    state.set_intercept_enabled(enabled)
+    if enabled {
+        let _coordination = crate::soundpanel::intercept::lock_numpad_coordination();
+        let hotkeys = settings_manager
+            .load()
+            .map_err(|e| format!("Failed to load settings: {}", e))?
+            .hotkeys;
+        let intercept = state.get_intercept();
+        if let Some(conflict) =
+            crate::soundpanel::intercept::find_any_intercept_conflict(&intercept, &hotkeys)
+        {
+            return Err(conflict);
+        }
+        return state.set_intercept_enabled(true);
+    }
+    state.set_intercept_enabled(false)
 }
 
 /// Установить биндинг перехвата
@@ -538,11 +553,13 @@ pub fn set_intercept_binding(
         .load()
         .map_err(|e| format!("Failed to load settings: {}", e))?
         .hotkeys;
-    if let Some(name) = crate::soundpanel::intercept::find_numpad_global_conflict(&hotkeys, &key) {
+    if let Some(name) =
+        crate::soundpanel::intercept::find_intercept_global_conflict(&hotkeys, &key)
+    {
         return Err(crate::soundpanel::intercept::numpad_global_conflict_message(&key, name));
     }
     if let Some(action_id) =
-        crate::soundpanel::intercept::find_numpad_editor_conflict(&hotkeys, &key)
+        crate::soundpanel::intercept::find_intercept_editor_conflict(&hotkeys, &key)
     {
         return Err(crate::soundpanel::intercept::numpad_editor_conflict_message(&key, action_id));
     }

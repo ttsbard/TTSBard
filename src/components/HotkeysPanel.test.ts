@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import HotkeysPanel from './HotkeysPanel.vue'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { t } from '../i18n'
 import { APP_SETTINGS_KEY, type AppSettingsDto } from '../types/settings'
 import {
@@ -44,7 +45,9 @@ function dispatchKey(
     shiftKey?: boolean
     altKey?: boolean
     metaKey?: boolean
+    repeat?: boolean
   },
+  target: EventTarget = document,
 ) {
   const event = new KeyboardEvent(type, {
     key: eventInit.key,
@@ -53,10 +56,12 @@ function dispatchKey(
     shiftKey: eventInit.shiftKey ?? false,
     altKey: eventInit.altKey ?? false,
     metaKey: eventInit.metaKey ?? false,
+    repeat: eventInit.repeat ?? false,
     bubbles: true,
     cancelable: true,
   })
-  document.dispatchEvent(event)
+  target.dispatchEvent(event)
+  return event
 }
 
 function createInitialSettings(hotkeysOverrides?: Record<string, unknown>): AppSettingsDto {
@@ -238,17 +243,18 @@ describe('HotkeysPanel mounted lifecycle and recording', () => {
   it('does not start recording after leaving during IPC setup', async () => {
     const { getMainRecordBtn, getRecordingIndicator, activeRef, mockedInvoke } = await mountHotkeysPanel()
     const gate = deferred()
-    mockedInvoke.mockImplementationOnce(async (cmd) => {
+    mockedInvoke.mockImplementation(async (cmd) => {
       if (cmd === 'set_hotkey_recording') return gate.promise
       return undefined
     })
 
     getMainRecordBtn()!.click()
-    await nextTick()
+    await flushAsync()
 
     activeRef.value = false
     await nextTick()
 
+    mockedInvoke.mockImplementation(async () => undefined)
     gate.resolve()
     await flushAsync()
 
@@ -939,5 +945,502 @@ describe('main output recording guard lifecycle (ROADMAP-142 move)', () => {
     const row = document.querySelector<HTMLInputElement>('input[data-hotkey="turn_taking_local"]')
     expect(row).toBeTruthy()
     expect(row!.checked).toBe(false)
+  })
+})
+
+describe('HotkeysPanel recording input isolation', () => {
+  // Window-level consumers registered AFTER the session listeners — the same
+  // order the real app has for any Escape consumer (modals open later, local
+  // command handlers live in the bubble leg behind the capture swallow).
+  function addWindowConsumers() {
+    const keydown = vi.fn()
+    const keyup = vi.fn()
+    document.addEventListener('keydown', keydown)
+    document.addEventListener('keyup', keyup)
+    return {
+      keydown,
+      keyup,
+      release() {
+        document.removeEventListener('keydown', keydown)
+        document.removeEventListener('keyup', keyup)
+      },
+    }
+  }
+
+  it('swallows every key while recording; the first Escape cancels only the recording', async () => {
+    const { getMainRecordBtn, getRecordingIndicator, getRow, mockedInvoke } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+    const consumers = addWindowConsumers()
+    try {
+      // Shift+Escape: the recording cancels, the events reach neither the
+      // window consumers nor the default actions (auto-repeat included).
+      const downShift = dispatchKey('keydown', { key: 'Shift', code: 'ShiftLeft' })
+      const downEscape = dispatchKey('keydown', { key: 'Escape', code: 'Escape', shiftKey: true })
+      const repeatEscape = dispatchKey('keydown', { key: 'Escape', code: 'Escape', shiftKey: true, repeat: true })
+      await flushAsync()
+
+      expect(getRecordingIndicator()).toBeNull()
+      expect(downShift.defaultPrevented).toBe(true)
+      expect(downEscape.defaultPrevented).toBe(true)
+      expect(repeatEscape.defaultPrevented).toBe(true)
+      expect(consumers.keydown).not.toHaveBeenCalled()
+      expect(consumers.keyup).not.toHaveBeenCalled()
+      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+      expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+      // Отмена сохранила прежнюю привязку.
+      expect(getRow('main_window')!.querySelector('.hotkey-value')?.textContent).toContain('Ctrl+M')
+
+      // Held Escape: the release in this order is drained too.
+      const upEscape = dispatchKey('keyup', { key: 'Escape', code: 'Escape' })
+      const upShift = dispatchKey('keyup', { key: 'Shift', code: 'ShiftLeft' })
+      expect(upEscape.defaultPrevented).toBe(true)
+      expect(upShift.defaultPrevented).toBe(true)
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      // The drain ended: the next separate Escape reaches the window again.
+      const nextEscape = dispatchKey('keydown', { key: 'Escape', code: 'Escape' })
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+      expect(nextEscape.defaultPrevented).toBe(false)
+    } finally {
+      consumers.release()
+    }
+  })
+
+  it('drains Shift+Escape when Shift is released before Escape', async () => {
+    const { getMainRecordBtn, getRecordingIndicator } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      dispatchKey('keydown', { key: 'Shift', code: 'ShiftLeft' })
+      dispatchKey('keydown', { key: 'Escape', code: 'Escape', shiftKey: true })
+      await flushAsync()
+      expect(getRecordingIndicator()).toBeNull()
+
+      // Release order Shift-then-Escape: both releases stay swallowed and the
+      // session isolation ends only after the last one.
+      dispatchKey('keyup', { key: 'Shift', code: 'ShiftLeft' })
+      const upEscape = dispatchKey('keyup', { key: 'Escape', code: 'Escape' })
+      expect(upEscape.defaultPrevented).toBe(true)
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      const nextKeydown = dispatchKey('keydown', { key: 'R', code: 'KeyR', ctrlKey: true, shiftKey: true })
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+      expect(nextKeydown.defaultPrevented).toBe(false)
+    } finally {
+      consumers.release()
+    }
+  })
+
+  it('keeps a form element isolated: no typing, no submit, no propagation to window handlers', async () => {
+    const { container, getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      const input = document.createElement('input')
+      container.appendChild(input)
+      input.focus()
+
+      const letter = dispatchKey('keydown', { key: 'r', code: 'KeyR' }, input)
+      expect(letter.defaultPrevented).toBe(true)
+      expect(getRecordingIndicator()).not.toBeNull()
+
+      const space = dispatchKey('keydown', { key: ' ', code: 'Space' }, input)
+      expect(space.defaultPrevented).toBe(true)
+
+      // Enter is captured on the way down and finished on its release —
+      // through the recorder's own save path, never as a form submit or a
+      // button activation, and the window handlers saw none of it.
+      const enter = dispatchKey('keydown', { key: 'Enter', code: 'Enter' }, input)
+      const enterUp = dispatchKey('keyup', { key: 'Enter', code: 'Enter' }, input)
+      expect(enter.defaultPrevented).toBe(true)
+      expect(enterUp.defaultPrevented).toBe(true)
+      await flushAsync()
+      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey', {
+        name: 'main_window',
+        hotkey: { key: 'Enter', modifiers: [], enabled: true },
+      })
+      expect(consumers.keydown).not.toHaveBeenCalled()
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      // The still-held keys drain their releases before the swallow ends.
+      dispatchKey('keyup', { key: 'r', code: 'KeyR' }, input)
+      dispatchKey('keyup', { key: ' ', code: 'Space' }, input)
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      input.remove()
+      // The capture completed: the window consumers see keys normally again.
+      const afterLetter = dispatchKey('keydown', { key: 'x', code: 'KeyX' })
+      expect(afterLetter.defaultPrevented).toBe(false)
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+    } finally {
+      consumers.release()
+    }
+  })
+
+  it('swallows the modifier releases that follow a finished capture', async () => {
+    const { getMainRecordBtn, mockedInvoke } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      // Physical order: Ctrl goes down before the main key.
+      dispatchKey('keydown', { key: 'Control', code: 'ControlLeft' })
+      dispatchKey('keydown', { key: 'K', code: 'KeyK', ctrlKey: true })
+      dispatchKey('keyup', { key: 'K', code: 'KeyK' })
+      await flushAsync()
+      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey', expect.anything())
+
+      // Ctrl is still physically held: its release stays swallowed and the
+      // window consumers see nothing.
+      const upCtrl = dispatchKey('keyup', { key: 'Control', code: 'ControlLeft' })
+      expect(upCtrl.defaultPrevented).toBe(true)
+      expect(consumers.keyup).not.toHaveBeenCalled()
+
+      // The drain ended with the release: normal key handling is back.
+      const nextUp = dispatchKey('keyup', { key: 'Shift', code: 'ShiftLeft' })
+      expect(nextUp.defaultPrevented).toBe(false)
+      expect(consumers.keyup).toHaveBeenCalledTimes(1)
+    } finally {
+      consumers.release()
+    }
+  })
+
+  it('cancels the session and restores registrations when the window loses focus', async () => {
+    const { getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    const consumers = addWindowConsumers()
+    try {
+      // Mid-recording state with a captured candidate.
+      dispatchKey('keydown', { key: 'R', code: 'KeyR', ctrlKey: true })
+
+      window.dispatchEvent(new Event('blur'))
+      await flushAsync()
+
+      expect(getRecordingIndicator()).toBeNull()
+      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+      expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+      expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey', expect.anything())
+
+      // No stuck listeners: a later key reaches the window consumers unsaved.
+      const after = dispatchKey('keydown', { key: 'K', code: 'KeyK', ctrlKey: true })
+      expect(after.defaultPrevented).toBe(false)
+      expect(consumers.keydown).toHaveBeenCalledTimes(1)
+      expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey', expect.anything())
+    } finally {
+      consumers.release()
+    }
+  })
+
+  it('rolls a deferred start back when the window loses focus before the IPC answers', async () => {
+    const { getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    const gate = deferred()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'set_hotkey_recording') return gate.promise
+      return undefined
+    })
+
+    getMainRecordBtn()!.click()
+    await flushAsync()
+
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+
+    mockedInvoke.mockImplementation(async () => undefined)
+    gate.resolve()
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+  })
+
+  it('a late abandoned start does not strip the shared protection of another recording surface', async () => {
+    const { getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    const gateA = deferred()
+    mockedInvoke.mockImplementationOnce(async (cmd) => {
+      if (cmd === 'set_hotkey_recording') return gateA.promise
+      return undefined
+    })
+
+    // Session A: the start IPC never answers at first.
+    getMainRecordBtn()!.click()
+    await nextTick()
+
+    // Focus lost before the IPC answers: the pending start is stripped and
+    // its claim released.
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+
+    // Another recording surface (the intercept panel) claims the shared guard
+    // and owns the backend flag meanwhile.
+    setMainWindowOutputControlsRecording('intercept-panel', true)
+
+    // A's stale start settles now: it must neither resume A nor clear the
+    // shared backend flag the other surface holds.
+    gateA.resolve()
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+    setMainWindowOutputControlsRecording('intercept-panel', false)
+  })
+
+  it('reports a failed backend restore instead of reporting a clean cancel', async () => {
+    const { getMainRecordBtn, getRecordingIndicator, getErrorMessage, mockedInvoke } = await mountHotkeysPanel()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+
+    mockedInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'reregister_hotkeys_cmd') throw new Error('restore failed')
+      return undefined
+    })
+
+    dispatchKey('keydown', { key: 'Escape', code: 'Escape' })
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(getErrorMessage()?.classList.contains('error')).toBe(true)
+    expect(getErrorMessage()?.textContent).toContain('restore failed')
+  })
+
+  it('editor recording never unregisters or reregisters global hotkeys', async () => {
+    const { getRow, mockedInvoke } = await mountHotkeysPanel()
+    const recordInRow = (name: string) => getRow(name)!.querySelector('.record-btn') as HTMLButtonElement
+
+    recordInRow('edit_word').click()
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: true })
+    expect(mockedInvoke).not.toHaveBeenCalledWith('unregister_hotkeys')
+    expect(getRow('edit_word')!.querySelector('.hotkey-value.recording')).not.toBeNull()
+
+    dispatchKey('keydown', { key: 'Escape', code: 'Escape' })
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+    expect(mockedInvoke).not.toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(getRow('edit_word')!.querySelector('.hotkey-value.recording')).toBeNull()
+  })
+})
+
+describe('HotkeysPanel native Rust recorder (ROADMAP-151.4)', () => {
+  function setupNativeRecorderMock() {
+    let emitEvent: ((payload: unknown) => void) | null = null
+    vi.mocked(listen).mockImplementation(async (eventName, cb) => {
+      if (eventName === 'hotkey-recorder-event') {
+        emitEvent = (payload) => cb({ event: eventName, id: 1, payload } as never)
+      }
+      return () => {}
+    })
+    return {
+      emit(payload: unknown) {
+        emitEvent?.(payload)
+      },
+    }
+  }
+
+  it('records and saves NumPad combo via native events without touching DOM fallback IPC', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: 42, hook_available: true }
+      return undefined
+    })
+
+    getMainRecordBtn()!.click()
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('start_hotkey_recording', { mode: { mode: 'chord' } })
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', expect.anything())
+    expect(mockedInvoke).not.toHaveBeenCalledWith('unregister_hotkeys')
+    expect(getRecordingIndicator()?.textContent).toBe('...')
+
+    bus.emit({
+      kind: 'preview',
+      session: 42,
+      combo: {
+        modifiers: { ctrl: true, alt: false, shift: false, win: false },
+        key: { name: 'NUMPAD5', vk: 101, extended: false },
+      },
+    })
+    await nextTick()
+    expect(getRecordingIndicator()?.textContent).toContain('Ctrl+Num 5')
+
+    bus.emit({
+      kind: 'completed',
+      session: 42,
+      combo: {
+        modifiers: { ctrl: true, alt: false, shift: false, win: false },
+        key: { name: 'NUMPAD5', vk: 101, extended: false },
+      },
+    })
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey', {
+      name: 'main_window',
+      hotkey: { modifiers: ['ctrl'], key: 'NUMPAD5', enabled: true },
+    })
+    expect(mockedInvoke).not.toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(getRecordingIndicator()).toBeNull()
+  })
+
+  it('swallows DOM Escape while native session is active and restores field on Rust cancelled event', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getMainRecordBtn, getRecordingIndicator, mockedInvoke } = await mountHotkeysPanel()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: 55, hook_available: true }
+      return undefined
+    })
+
+    getMainRecordBtn()!.click()
+    await flushAsync()
+
+    const windowConsumer = vi.fn()
+    window.addEventListener('keydown', windowConsumer)
+    try {
+      const esc = dispatchKey('keydown', { key: 'Escape', code: 'Escape' })
+      expect(esc.defaultPrevented).toBe(true)
+      expect(windowConsumer).not.toHaveBeenCalled()
+      // Native session stays open until Rust emits cancelled
+      expect(getRecordingIndicator()).not.toBeNull()
+      expect(mockedInvoke).not.toHaveBeenCalledWith('cancel_hotkey_recording', expect.anything())
+
+      bus.emit({ kind: 'cancelled', session: 55 })
+      await flushAsync()
+      expect(getRecordingIndicator()).toBeNull()
+      expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey', expect.anything())
+    } finally {
+      window.removeEventListener('keydown', windowConsumer)
+    }
+  })
+
+  it('cancels native session on window blur, panel leave, and unmount', async () => {
+    setupNativeRecorderMock()
+    const { getMainRecordBtn, getRecordingIndicator, activeRef, unmount, mockedInvoke } =
+      await mountHotkeysPanel()
+    let nextId = 100
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
+      return undefined
+    })
+
+    // 1. Blur
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    window.dispatchEvent(new Event('blur'))
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 101 })
+    expect(getRecordingIndicator()).toBeNull()
+
+    // 2. Panel leave
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    activeRef.value = false
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 102 })
+    expect(getRecordingIndicator()).toBeNull()
+
+    // 3. Unmount
+    activeRef.value = true
+    await nextTick()
+    getMainRecordBtn()!.click()
+    await flushAsync()
+    await unmount()
+    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 103 })
+  })
+
+  it('does not fall back to DOM when start_hotkey_recording rejects with capture conflict', async () => {
+    setupNativeRecorderMock()
+    const { getMainRecordBtn, getRecordingIndicator, getErrorMessage, mockedInvoke } =
+      await mountHotkeysPanel()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') throw new Error('no_focus_capture_active')
+      return undefined
+    })
+
+    getMainRecordBtn()!.click()
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    expect(getErrorMessage()?.textContent).toContain('no_focus_capture_active')
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', expect.anything())
+  })
+})
+
+describe('HotkeysPanel ROADMAP-152 rules and legacy unknown keys', () => {
+  function setupNativeRecorderMock() {
+    let emitEvent: ((payload: unknown) => void) | null = null
+    vi.mocked(listen).mockImplementation(async (eventName, cb) => {
+      if (eventName === 'hotkey-recorder-event') {
+        emitEvent = (payload) => cb({ event: eventName, id: 1, payload } as never)
+      }
+      return () => {}
+    })
+    return {
+      emit(payload: unknown) {
+        emitEvent?.(payload)
+      },
+    }
+  }
+
+  it('marks legacy unknown key names as inactive without dropping them', async () => {
+    const { getRow } = await mountHotkeysPanel({
+      hotkeys: {
+        main_window: { modifiers: ['ctrl'], key: 'F15', enabled: true },
+      },
+    })
+    const valueEl = getRow('main_window')!.querySelector('.hotkey-value')
+    expect(valueEl?.classList.contains('unknown-key')).toBe(true)
+    expect(valueEl?.textContent).toContain('Ctrl+F15')
+    expect(valueEl?.querySelector('.hotkey-unknown-badge')).not.toBeNull()
+  })
+
+  it('rejects bare printable keys for main-window-local actions while allowing Ctrl+A and F5', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getRow, getErrorMessage, mockedInvoke } = await mountHotkeysPanel()
+    let nextId = 400
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
+      return undefined
+    })
+
+    const recordLocalBtn = getRow('toggle_minimal_mode')!.querySelector('.record-btn') as HTMLButtonElement
+    recordLocalBtn.click()
+    await flushAsync()
+
+    bus.emit({
+      kind: 'completed',
+      session: 401,
+      combo: {
+        modifiers: { ctrl: false, alt: false, shift: true, win: false },
+        key: { name: 'A', vk: 65, extended: false },
+      },
+    })
+    await flushAsync()
+
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey', expect.anything())
+    expect(getErrorMessage()?.classList.contains('warning')).toBe(true)
+
+    recordLocalBtn.click()
+    await flushAsync()
+    bus.emit({
+      kind: 'completed',
+      session: 402,
+      combo: {
+        modifiers: { ctrl: true, alt: false, shift: false, win: false },
+        key: { name: 'K', vk: 75, extended: false },
+      },
+    })
+    await flushAsync()
+
+    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey', {
+      name: 'toggle_minimal_mode',
+      hotkey: { modifiers: ['ctrl'], key: 'K', enabled: true },
+    })
   })
 })

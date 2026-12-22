@@ -68,7 +68,7 @@ fn global_hotkey_conflict(
     candidate: &Hotkey,
 ) -> Option<String> {
     if let Some(binding) =
-        crate::soundpanel::intercept::find_numpad_binding_conflict(intercept, candidate)
+        crate::soundpanel::intercept::find_intercept_binding_conflict(intercept, candidate)
     {
         return Some(
             crate::soundpanel::intercept::numpad_intercept_conflict_message(candidate, binding),
@@ -104,7 +104,7 @@ fn editor_numpad_intercept_conflict(
     intercept: &InterceptSettings,
     candidate: &Hotkey,
 ) -> Option<String> {
-    crate::soundpanel::intercept::find_numpad_binding_conflict(intercept, candidate).map(
+    crate::soundpanel::intercept::find_intercept_binding_conflict(intercept, candidate).map(
         |binding| {
             crate::soundpanel::intercept::numpad_intercept_conflict_message(candidate, binding)
         },
@@ -625,9 +625,11 @@ pub async fn get_autostart_status() -> Result<crate::autostart::AutostartStatusD
 pub async fn set_launch_at_startup(
     value: bool,
 ) -> Result<crate::autostart::AutostartWriteOutcome, String> {
-    tauri::async_runtime::spawn_blocking(move || crate::autostart::apply_autostart_registration(value))
-        .await
-        .map_err(|e| format!("Failed to update autostart registration: {}", e))?
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::autostart::apply_autostart_registration(value)
+    })
+    .await
+    .map_err(|e| format!("Failed to update autostart registration: {}", e))?
 }
 
 /// Set whether autostart launches the main window hidden in the tray.
@@ -1152,6 +1154,9 @@ pub async fn set_hotkey(
     let _shortcut = hotkey
         .to_shortcut()
         .map_err(|e| format!("Invalid hotkey: {}", e))?;
+    if crate::config::is_main_window_local_action(&name) {
+        crate::config::validate_main_window_local_hotkey(&hotkey)?;
+    }
 
     // Хоткей-конфликты (глобальные/редактор) — только с включёнными: выключенные
     // сохраняют комбинацию, но не занимают её. NumPad-пересечение с сохранённым
@@ -1372,6 +1377,9 @@ pub async fn set_editor_hotkey(
         let _ = hotkey
             .to_shortcut()
             .map_err(|e| format!("Invalid hotkey: {}", e))?;
+        if crate::config::is_main_window_local_action(&action_id) {
+            crate::config::validate_main_window_local_hotkey(&hotkey)?;
+        }
     }
 
     // ROADMAP-140: NumPad-код кандидата не должен пересекаться с сохранённым
@@ -1536,6 +1544,28 @@ pub async fn set_hotkey_recording(app_handle: AppHandle, recording: bool) {
     if let Some(state) = app_handle.try_state::<crate::soundpanel::SoundPanelState>() {
         state.set_recording(recording);
     }
+}
+
+/// Start a native hotkey recording session (ROADMAP-151).
+///
+/// The session lives in Rust over the already-installed `WH_KEYBOARD_LL` hook;
+/// progress arrives as `hotkey-recorder-event` payloads tagged `preview`,
+/// `completed` and `cancelled`. When the hook is not really available the
+/// answer is `id: null` with `hook_available: false` and the panel keeps its
+/// legacy DOM recording path.
+#[tauri::command]
+pub fn start_hotkey_recording(
+    mode: crate::hotkey_recorder::runtime::RecordModeWire,
+) -> Result<crate::hotkey_recorder::runtime::RecorderStartDto, String> {
+    crate::hotkey_recorder::runtime::start_session(mode.into())
+}
+
+/// Cancel a native hotkey recording session by its id. A foreign, replaced or
+/// already closed id ends nothing and reports stale, so the panel restores its
+/// field without waiting for an event that will not come.
+#[tauri::command]
+pub fn cancel_hotkey_recording(session_id: u64) -> Result<(), String> {
+    crate::hotkey_recorder::runtime::cancel_session(session_id)
 }
 
 /// Notify all windows that appearance settings changed so panels update on the fly
@@ -2417,7 +2447,8 @@ mod tests {
         )
         .is_none());
 
-        // F-key overlaps predate ROADMAP-140 and stay out of its scope.
+        // ROADMAP-152: F-key overlaps with saved intercept bindings are now
+        // detected regardless of modifiers or intercept mode state.
         let f_intercept = intercept_with_binding("F5", "playback_stop");
         let f_candidate = Hotkey {
             modifiers: vec![crate::config::HotkeyModifier::Alt],
@@ -2425,7 +2456,7 @@ mod tests {
             enabled: true,
         };
         assert!(
-            global_hotkey_conflict(&settings, &f_intercept, "sound_panel", &f_candidate).is_none()
+            global_hotkey_conflict(&settings, &f_intercept, "sound_panel", &f_candidate).is_some()
         );
     }
 
@@ -2762,13 +2793,30 @@ mod tests {
             GlobalHotkeyRestore::Restore
         );
 
-        // F-key overlaps with intercept bindings predate ROADMAP-140 and do
-        // not block the restore either.
-        let f_intercept = intercept_with_binding("F2", "playback_stop");
+        // An unrelated F-key in intercept does not block restoring F2, while
+        // a conflicting F2 in intercept refuses restore under ROADMAP-152.
+        let unrelated_intercept = intercept_with_binding("F5", "playback_stop");
         assert_eq!(
-            decide_global_hotkey_restore("sound_panel", &hotkeys, &failed, &previous, &f_intercept),
+            decide_global_hotkey_restore(
+                "sound_panel",
+                &hotkeys,
+                &failed,
+                &previous,
+                &unrelated_intercept
+            ),
             GlobalHotkeyRestore::Restore
         );
+        let conflicting_intercept = intercept_with_binding("F2", "playback_stop");
+        assert!(matches!(
+            decide_global_hotkey_restore(
+                "sound_panel",
+                &hotkeys,
+                &failed,
+                &previous,
+                &conflicting_intercept
+            ),
+            GlobalHotkeyRestore::Refused(_)
+        ));
     }
 
     /// The refusal follows the full save rules, not just the intercept check:
