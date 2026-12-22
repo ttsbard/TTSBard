@@ -10,8 +10,8 @@ capture to use the keyboard in your game again.
 
 ## Start and stop typing
 
-1. Open a text tab in TTSBard. Keep the editor visible, ideally on a second
-   monitor, and return to the game.
+1. Keep the game active. If TTSBard is running in the system tray, you can
+   leave it there. You can also keep the editor visible on a second monitor.
 2. Press the assigned shortcut — **Ctrl+Shift+F8** by default. Wait for
    **Typing into TTSBard** and the caret. While you see “Waiting for the
    editor...”, keystrokes can still reach the game.
@@ -21,6 +21,11 @@ capture to use the keyboard in your game again.
    selected route. **Esc** ends capture and keeps your draft without sending.
    If a suggestion is open, Enter may accept it first and Esc may dismiss it.
    Press the assigned shortcut again to cancel capture.
+
+If TTSBard was hidden in the system tray, capture temporarily shows the
+editor above ordinary windows without taking focus from the game. The window returns to the tray
+when you send your message, cancel capture or capture is interrupted.
+A window that was already visible stays on screen.
 
 Capture stops if you switch windows or close the game. If the editor stops
 responding for three seconds, TTSBard releases the keyboard automatically.

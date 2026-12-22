@@ -1238,7 +1238,7 @@
     "lab.virtual_ptt.error.speaker_failed": "Could not play sound through the speakers. Check the device in Audio.",
     "lab.virtual_ptt.error.outputs_failed": "Could not play sound through the speakers or virtual microphone. Check both devices in Audio.",
     "lab.virtual_ptt.error.press_failed": "Could not press the PTT key.",
-    "lab.virtual_ptt.error.no_output": "No active speech outputs: enable the speakers or the virtual microphone in “Audio”",
+    "lab.virtual_ptt.error.no_output": "Select and enable the virtual microphone in Audio.",
     "lab.virtual_ptt.error.timeout": "The test was interrupted by the playback timeout",
     "lab.virtual_ptt.error.test": "Failed to play the test sound: {detail}",
     "lab.virtual_ptt.error.last": "Last PTT hold error: {detail}",

@@ -30,7 +30,7 @@ styles.add(ParagraphStyle(name="Lead", fontName="SegoeUI", fontSize=11,
     borderWidth=0.6, borderPadding=(10, 12, 10, 12), borderRadius=4,
     spaceAfter=4 * mm))
 styles.add(ParagraphStyle(name="Section", fontName="SegoeUI-Bold", fontSize=15.5,
-    leading=18.5, textColor=ACCENT_DARK, spaceBefore=3 * mm, spaceAfter=1.6 * mm,
+    leading=18.5, textColor=ACCENT_DARK, spaceBefore=1.8 * mm, spaceAfter=1.6 * mm,
     keepWithNext=True))
 styles.add(ParagraphStyle(name="SectionLead", fontName="SegoeUI-Bold", fontSize=10.6,
     leading=13.6, textColor=TEXT, spaceAfter=1.6 * mm, keepWithNext=True))

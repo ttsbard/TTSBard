@@ -28,8 +28,9 @@ The clip goes through the regular speech tract: speakers, the virtual
 microphone and VBAN play it when those outputs are enabled, at their own
 volumes. Outputs are never turned on automatically. Check the outputs in
 Audio. If only speakers are enabled, your teammates will not hear the signal.
-If another message is
-already playing, the clip joins the regular speech queue. No text is sent
+If speech is playing, the signal plays after the current phrase and before
+the remaining phrases. Pressing again while the signal loads or waits does
+not add another copy. Pressing again during the signal restarts it. No text is sent
 anywhere: not to chat, not to history, not to speech synthesis.
 
 During background input the command stays silent: text capture keeps

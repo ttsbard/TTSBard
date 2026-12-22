@@ -17,7 +17,7 @@ pause without leaving your game.
 
 **Push-to-Talk (PTT)** holds your voice chat key during speech and clip playback. In **Labs**, assign the same key as in your chat app and enable automatic holding. Configure the chat audio input separately. PTT only opens the channel.
 
-Once you assign a PTT key, both tests work even when automatic PTT is off.
+Assign a PTT key, then select and enable the virtual microphone in Audio. Both tests play only through that channel and work even when automatic PTT is off. Speaker-only or VBAN-only playback does not trigger automatic PTT.
 
 In a private channel, select **Test the automatic press**. Check that the entire sound comes through and transmission stops. If the ends of words get cut off, increase the release delay. To test manually, select **Hold PTT**, then **Test sound**. Select **Hold PTT** again to release the key.
 

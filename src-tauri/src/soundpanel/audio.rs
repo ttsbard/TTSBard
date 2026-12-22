@@ -252,12 +252,7 @@ pub fn play_audio_file(
         return;
     }
 
-    // ROADMAP-153: клип SoundPanel — боевой источник, удерживает PTT до
-    // конца воспроизведения. Локальные сигналы Lab (`background_input`,
-    // предпрослушивание) идут мимо этой функции и PTT не трогают. Lease —
-    // no-op при выключенном режиме, поэтому тесты и обычные профили не
-    // синтезируют ввод.
-    let _ptt = crate::virtual_ptt::controller().acquire();
+    let mut ptt = None;
 
     // Микрофонный выход учитывает живой переключатель в обе стороны: снимок
     // из очереди может быть устаревшим и после включения, и после выключения.
@@ -297,6 +292,8 @@ pub fn play_audio_file(
     if let Some(config) = virtual_mic_config {
         match setup_output(&path, &config, "Virtual Mic") {
             Ok(pair) => {
+                ptt = Some(crate::virtual_ptt::controller().acquire());
+                pair.1.play();
                 *mic_slot.borrow_mut() = Some(outputs.borrow().len());
                 outputs.borrow_mut().push(pair);
             }
@@ -321,6 +318,11 @@ pub fn play_audio_file(
                 // Выключенный переключатель снимает только mic-sink; дроп
                 // пары stream+sink останавливает подачу в пределах такта.
                 let disabled = !live_clip_mic_enabled(audio_settings, settings_cache);
+                if let Some(slot) = *mic_slot.borrow() {
+                    if disabled || outputs.borrow()[slot].1.empty() {
+                        ptt.take();
+                    }
+                }
                 if disabled {
                     if let Some(slot) = mic_slot.borrow_mut().take() {
                         outputs.borrow_mut().remove(slot);
@@ -367,6 +369,9 @@ fn setup_output(
     sink.set_volume(config.volume);
     debug!(label, volume = config.volume, "Volume set");
 
+    if label == "Virtual Mic" {
+        sink.pause();
+    }
     sink.append(source);
 
     Ok((stream, sink))

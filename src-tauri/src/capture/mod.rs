@@ -1301,7 +1301,9 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, IsWindowVisible,
-        SetForegroundWindow, SetWindowLongPtrW, ShowWindow, GWL_EXSTYLE, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_SHOWWINDOW,
+        SW_HIDE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
     };
 
     pub const WM_KEYDOWN: u32 = 0x0100;
@@ -1435,32 +1437,91 @@ mod platform {
     }
 
     pub fn passive_show(window: &tauri::WebviewWindow) -> Option<PassiveWindowState> {
-        let hwnd = window.hwnd().ok()?.0 as isize;
+        let hwnd = window.hwnd().ok()?;
+        crate::setup::set_startup_cloak(window, false);
+        show_for_capture(HWND(hwnd.0 as _))
+    }
+
+    fn show_for_capture(hwnd: HWND) -> Option<PassiveWindowState> {
         unsafe {
-            let hwnd = HWND(hwnd as *mut _);
-            let was_visible = IsWindowVisible(hwnd).as_bool();
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let saved = PassiveWindowState { hwnd: hwnd.0 as isize, was_visible, ex_style };
-            // A visible second-monitor editor requires no window operation.
-            // Preserve its z-order, activation, placement and extended styles.
-            if !was_visible {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE.0 as isize);
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                if !IsWindowVisible(hwnd).as_bool() {
-                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
-                    return None;
-                }
+            let saved = PassiveWindowState {
+                hwnd: hwnd.0 as isize,
+                was_visible: IsWindowVisible(hwnd).as_bool(),
+                ex_style: GetWindowLongPtrW(hwnd, GWL_EXSTYLE),
+            };
+            // Never raise an already visible editor over a windowed game.
+            if saved.was_visible {
+                return Some(saved);
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, saved.ex_style | WS_EX_NOACTIVATE.0 as isize);
+            let result = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW,
+            );
+            if result.is_err() || !IsWindowVisible(hwnd).as_bool() {
+                tracing::warn!(?result, "Failed to show the background input editor");
+                restore_window(saved);
+                return None;
             }
             Some(saved)
         }
     }
 
     pub fn restore_window(state: PassiveWindowState) {
-        if state.was_visible { return; }
+        if state.was_visible {
+            return;
+        }
         unsafe {
             let hwnd = HWND(state.hwnd as *mut _);
             let _ = ShowWindow(hwnd, SW_HIDE);
+            // WS_EX_TOPMOST must be undone through SetWindowPos.
+            if state.ex_style & WS_EX_TOPMOST.0 as isize == 0 {
+                if let Err(error) = SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                ) {
+                    tracing::warn!(%error, "Failed to restore editor stacking order");
+                }
+            }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, state.ex_style);
+        }
+    }
+
+    #[test]
+    fn tray_capture_temporarily_raises_only_hidden_windows() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, SW_SHOWNOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        };
+
+        unsafe {
+            // An off-screen tool window exercises native stacking without covering the desktop.
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW, w!("STATIC"), w!(""), WS_POPUP,
+                -32000, -32000, 1, 1, None, None, None, None,
+            ).unwrap();
+            let original = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let saved = show_for_capture(hwnd).unwrap();
+            let temporary = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_ne!(temporary & WS_EX_TOPMOST.0 as isize, 0);
+            assert_ne!(temporary & WS_EX_NOACTIVATE.0 as isize, 0);
+            assert_ne!(GetForegroundWindow(), hwnd);
+            restore_window(saved);
+            assert!(!IsWindowVisible(hwnd).as_bool());
+            assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), original);
+
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let visible = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let saved = show_for_capture(hwnd).unwrap();
+            assert_eq!(GetWindowLongPtrW(hwnd, GWL_EXSTYLE), visible);
+            restore_window(saved);
+            assert!(IsWindowVisible(hwnd).as_bool());
+            DestroyWindow(hwnd).unwrap();
         }
     }
 }

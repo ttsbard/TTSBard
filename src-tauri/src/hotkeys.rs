@@ -448,7 +448,9 @@ pub fn handle_main_window(app_handle: AppHandle) {
 
     if let Some(window) = app_handle.get_webview_window("main") {
         // Проверяем, если окно уже в фокусе - игнорируем
-        if let Ok(true) = window.is_focused() {
+        #[cfg(windows)]
+        crate::setup::set_startup_cloak(&window, false);
+        if window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false) {
             debug!(
                 window = "main",
                 status = "already_focused",

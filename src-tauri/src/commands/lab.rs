@@ -645,17 +645,9 @@ pub fn lab_set_virtual_ptt_hold(hold: bool) -> Result<(), String> {
 pub const ERR_TEST_HOLD_REQUIRED: &str = "virtual_ptt_hold_required";
 pub const ERR_TEST_KEY_BUSY: &str = "virtual_ptt_key_busy";
 pub const ERR_TEST_IN_PROGRESS: &str = "lab_ptt_test_busy";
-/// Ни один выход речи не настроен (оба переключателя выключены): отказ до
-/// захвата клавиши — нажатие без последующего звука сбивало бы проверку.
 pub const ERR_TEST_NO_OUTPUT: &str = "lab_ptt_no_output";
 pub const ERR_TEST_TIMEOUT: &str = "lab_ptt_test_timeout";
-/// Настроенный выход не открылся для воспроизведения: код возвращается
-/// после того, как рабочие выходы доиграли (и при единственном настроенном
-/// выходе тоже).
-pub const ERR_TEST_SPEAKER_FAILED: &str = "lab_ptt_speaker_failed";
 pub const ERR_TEST_MIC_FAILED: &str = "lab_ptt_mic_failed";
-/// Оба настроенных выхода не открылись.
-pub const ERR_TEST_OUTPUTS_FAILED: &str = "lab_ptt_outputs_failed";
 /// Нажатие не удалось непосредственно перед запуском (ошибка `SendInput`,
 /// подготовленная запись хоткея): звук не проигрывается.
 pub const ERR_TEST_PRESS_FAILED: &str = "lab_ptt_press_failed";
@@ -712,25 +704,6 @@ fn ptt_test_signal_bytes() -> &'static [u8] {
     crate::assets::TEST_SOUND_MP3
 }
 
-/// Настроенный выход теста: какой из двух не открылся, если это случилось.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PttTestOutput {
-    Speaker,
-    Mic,
-}
-
-/// Стабильный код для набора неоткрывшихся настроенных выходов; `None` —
-/// открылись все. Оба — общий код, порядок не важен; одиночный — код
-/// конкретного выхода, даже если он был единственным настроенным.
-fn ptt_test_open_failure_code(failed: &[PttTestOutput]) -> Option<&'static str> {
-    match failed {
-        [] => None,
-        [PttTestOutput::Speaker] => Some(ERR_TEST_SPEAKER_FAILED),
-        [PttTestOutput::Mic] => Some(ERR_TEST_MIC_FAILED),
-        _ => Some(ERR_TEST_OUTPUTS_FAILED),
-    }
-}
-
 /// Захватить боевой lease автопроверки и проверить нажатие непосредственно
 /// перед запуском звука: если комбинация не зажалась (ошибка `SendInput`,
 /// подготовленная запись хоткея, выключение режима в гонке), звук не
@@ -752,24 +725,21 @@ fn ptt_test_press_lease(
     Ok(Some(lease))
 }
 
-/// Проиграть встроенный тестовый сигнал через активные выходы речи:
-/// динамики и виртуальный микрофон по их живым переключателям, с речевым
-/// DSP-gain (`compute_output_configs` — тот же расчёт, что у речи).
-///
-/// Рабочие выходы звучат до конца; не открывшиеся настроенные выходы не
-/// отменяют звучание остальных, но сообщаются после него стабильным кодом
-/// ([`ERR_TEST_SPEAKER_FAILED`] / [`ERR_TEST_MIC_FAILED`], оба —
-/// [`ERR_TEST_OUTPUTS_FAILED`]). MP3 декодируется один раз, оба sink'а
-/// играют один `Arc<AudioPcm>` (`open_sink_on_device_pcm`). Ожидание
-/// ограничено длительностью сигнала с запасом — зависание исключено, при
-/// таймауте sink'и бросаются и звук останавливается. VBAN сознательно не
-/// затрагивается: `VbanOutput::start` заменяет одноимённую боевую дорожку
-/// (речь или клип SoundPanel), проверка сети остаётся за `test_vban_output`.
+/// Открываем виртуальный микрофон до автонажатия.
 fn play_ptt_test_signal_blocking(
-    speaker: Option<crate::audio::OutputConfig>,
-    mic: Option<crate::audio::OutputConfig>,
+    mic: crate::audio::OutputConfig,
+    auto: bool,
 ) -> Result<(), String> {
-    // Одно декодирование на весь тест: оба выхода играют один и тот же PCM.
+    // None would route to the system default device.
+    if mic
+        .device_id
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return Err(ERR_TEST_NO_OUTPUT.into());
+    }
     let pcm = Arc::new(
         crate::audio::decode_audio(ptt_test_signal_bytes())
             .map_err(|_| "lab_sound_decode_failed".to_string())?,
@@ -781,56 +751,28 @@ fn play_ptt_test_signal_blocking(
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs_f64(pcm.duration_secs() + 5.0);
 
-    let mut sinks: Vec<(crate::audio::OutputDeviceStream, rodio::Sink)> = Vec::new();
-    let mut failed: Vec<PttTestOutput> = Vec::new();
-    for (config, output) in [(speaker, PttTestOutput::Speaker), (mic, PttTestOutput::Mic)] {
-        let Some(config) = config else { continue };
-        let opened = crate::audio::resolve_output_device(&config.device_id, &None)
-            .and_then(|device| crate::audio::open_sink_on_device_pcm(&device, &pcm, config.volume));
-        match opened {
-            Ok(pair) => sinks.push(pair),
-            Err(error) => {
-                warn!(
-                    target: "lab_ptt_test",
-                    output = ?output,
-                    error = %error,
-                    "PTT test output failed to open"
-                );
-                failed.push(output);
-            }
-        }
-    }
-    // Ни один настроенный выход не открылся: звучать нечему (команда
-    // проверяет наличие настроенных выходов до вызова, поэтому набор
-    // неоткрывшихся здесь непуст).
-    if sinks.is_empty() {
-        return Err(ptt_test_open_failure_code(&failed)
-            .unwrap_or(ERR_TEST_OUTPUTS_FAILED)
-            .to_string());
-    }
-    // Рабочие выходы звучат до конца (ограниченно); неоткрывшиеся не мешают.
-    loop {
-        if sinks.iter().all(|(_, sink)| sink.empty()) {
-            debug!(target: "lab_ptt_test", outputs = sinks.len(), "PTT test sound finished");
-            break;
-        }
+    let (_stream, sink) = crate::audio::resolve_output_device(&mic.device_id, &None)
+        .and_then(|device| crate::audio::open_output_sink(&device))
+        .map_err(|error| {
+            warn!(target: "lab_ptt_test", %error, "PTT microphone unavailable");
+            ERR_TEST_MIC_FAILED
+        })?;
+    let _lease = ptt_test_press_lease(auto)?;
+    crate::audio::play_pcm_in_sink(&sink, &pcm, mic.volume);
+    while !sink.empty() {
         if std::time::Instant::now() >= deadline {
-            warn!(target: "lab_ptt_test", "PTT test playback timed out; sinks are dropped");
+            warn!(target: "lab_ptt_test", "PTT test playback timed out; sink is dropped");
             return Err(ERR_TEST_TIMEOUT.to_string());
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    // Неоткрывшиеся настроенные выходы сообщаются после звучания.
-    match ptt_test_open_failure_code(&failed) {
-        Some(code) => Err(code.to_string()),
-        None => Ok(()),
-    }
+    Ok(())
 }
 
 /// Тестовый сигнал PTT в Lab (ROADMAP-153, этап 2).
 ///
 /// Ручной режим (`auto = false`) доступен только при активном ручном
-/// удержании и играет встроенный сигнал через активные выходы речи, не
+/// удержании и играет сигнал через виртуальный микрофон, не
 /// меняя удержание: lease не берётся, тоггл остаётся владельцем клавиши.
 /// Автопроверка (`auto = true`) требует назначенной
 /// и свободной клавиши (без ручного удержания, боевых источников
@@ -840,11 +782,7 @@ fn play_ptt_test_signal_blocking(
 /// отпускания работает настроенная задержка — тот же механизм, что у
 /// боевой речи.
 ///
-/// Выходы: без настроенных выходов речи команда отказывает до захвата
-/// клавиши ([`ERR_TEST_NO_OUTPUT`]); рабочие выходы звучат до конца,
-/// не открывшиеся настроенные возвращаются после звучания стабильным
-/// кодом. Любой путь ошибки отпускает lease (RAII) и сбрасывает busy-слот —
-/// ни клавиша, ни кнопки не зависают. Успех приёма звука целевым
+/// Без доступного виртуального микрофона автопроверка не нажимает клавишу.
 /// приложением не заявляется: слушатель сверяет индикатор сам.
 #[tauri::command]
 pub async fn lab_play_ptt_test_sound(auto: bool, app_handle: AppHandle) -> Result<(), String> {
@@ -855,30 +793,18 @@ pub async fn lab_play_ptt_test_sound(auto: bool, app_handle: AppHandle) -> Resul
     };
 
     // Живые выходы речи под коротким guard'ом кэша (см. `lab_preview_sound`):
-    // переключатели динамиков и микрофона + речевой DSP-gain.
-    let (speaker, mic) = {
+    let (_, mic) = {
         let state = app_handle
             .try_state::<crate::state::AppState>()
             .ok_or_else(|| "lab_sound_device_unavailable".to_string())?;
         let cache = state.settings_cache.read();
         crate::commands::tts_pipeline::compute_output_configs(&cache.audio, &cache.audio_effects)
     };
-    // Нет настроенных выходов — отказ до захвата клавиши: проверять
-    // нажатие без последующего звука нечем.
-    if speaker.is_none() && mic.is_none() {
-        return Err(ERR_TEST_NO_OUTPUT.to_string());
-    }
-
-    let outcome = tauri::async_runtime::spawn_blocking(move || {
-        // Захват lease и проверка нажатия — непосредственно перед запуском
-        // звука: неудавшееся нажатие не проигрывает сигнал, lease бросается
-        // вместе со scope замыкания. Ошибка воспроизведения делает то же —
-        // отпускание с задержкой планируется `PttLease::drop`.
-        let _lease = ptt_test_press_lease(auto)?;
-        play_ptt_test_signal_blocking(speaker, mic)
-    })
-    .await
-    .map_err(|e| format!("lab_sound_thread_failed: {e}"))?;
+    let mic = mic.ok_or(ERR_TEST_NO_OUTPUT)?;
+    let outcome =
+        tauri::async_runtime::spawn_blocking(move || play_ptt_test_signal_blocking(mic, auto))
+            .await
+            .map_err(|e| format!("lab_sound_thread_failed: {e}"))?;
     outcome
 }
 
@@ -1196,8 +1122,8 @@ fn resolve_turn_taking_job(app: &AppHandle) -> Option<TurnTakingJob> {
 /// Called from the global-shortcut handler and the intercept dispatcher —
 /// both keyboard-adjacent, so this function only reads the settings cache and
 /// spawns: the file read and the decode run on a blocking worker thread and
-/// the enqueue lands on the regular `PlaybackManager` queue with the ordinary
-/// pause/stop/order rules. The clip is never cached for replay, never sent to
+/// the enqueue lands on the regular `PlaybackManager` queue ahead of waiting speech.
+/// The clip is never cached for replay, never sent to
 /// a TTS provider, history or chat.
 ///
 /// Диагностика задержки (ревью 002): три записи в логе `turn_taking`,
@@ -1210,6 +1136,9 @@ pub fn fire_turn_taking(app_handle: &AppHandle) {
     let Some(job) = resolve_turn_taking_job(app_handle) else {
         return;
     };
+    if !job.playback.begin_signal(&job.id) {
+        return;
+    }
     let fired = std::time::Instant::now();
     debug!(target: "turn_taking", id = %job.id, "Turn-taking clip requested");
     tauri::async_runtime::spawn(async move {
@@ -1222,10 +1151,12 @@ pub fn fire_turn_taking(app_handle: &AppHandle) {
         let audio = match decoded {
             Ok(Ok(audio)) => audio,
             Ok(Err(code)) => {
+                job.playback.cancel_signal_load(&job.id);
                 warn!(target: "turn_taking", id = %job.id, code, "Turn-taking clip dropped before enqueue");
                 return;
             }
             Err(e) => {
+                job.playback.cancel_signal_load(&job.id);
                 warn!(target: "turn_taking", id = %job.id, error = %e, "Turn-taking decode task failed");
                 return;
             }
@@ -1249,6 +1180,7 @@ pub fn fire_turn_taking(app_handle: &AppHandle) {
             EnqueueOutcome::Queued => {
                 info!(target: "turn_taking", id = %job.id, enqueue_latency_ms, tract = "busy", "Turn-taking clip enqueued behind active speech; the start waits for the queue");
             }
+            EnqueueOutcome::Cancelled => {}
             EnqueueOutcome::Rejected => {
                 warn!(target: "turn_taking", id = %job.id, enqueue_latency_ms, tract = "rejected", "Turn-taking clip rejected: playback queue is full");
             }
@@ -1382,34 +1314,18 @@ mod tests {
         );
     }
 
-    // ── коды неоткрывшихся выходов ──
-
     #[test]
-    fn ptt_test_open_failure_codes_map_configured_outputs() {
-        assert_eq!(
-            ptt_test_open_failure_code(&[]),
-            None,
-            "все выходы открылись"
-        );
-        assert_eq!(
-            ptt_test_open_failure_code(&[PttTestOutput::Speaker]),
-            Some(ERR_TEST_SPEAKER_FAILED),
-            "динамики сообщаются кодом и при единственном настроенном выходе"
-        );
-        assert_eq!(
-            ptt_test_open_failure_code(&[PttTestOutput::Mic]),
-            Some(ERR_TEST_MIC_FAILED)
-        );
-        assert_eq!(
-            ptt_test_open_failure_code(&[PttTestOutput::Speaker, PttTestOutput::Mic]),
-            Some(ERR_TEST_OUTPUTS_FAILED),
-            "оба настроенных выхода не открылись — общий код"
-        );
-        assert_eq!(
-            ptt_test_open_failure_code(&[PttTestOutput::Mic, PttTestOutput::Speaker]),
-            Some(ERR_TEST_OUTPUTS_FAILED),
-            "порядок не важен"
-        );
+    fn ptt_test_requires_explicit_mic_device() {
+        for device_id in [None, Some(String::new()), Some(" ".into())] {
+            let mic = crate::audio::OutputConfig {
+                device_id,
+                volume: 1.0,
+            };
+            assert_eq!(
+                play_ptt_test_signal_blocking(mic, true).unwrap_err(),
+                ERR_TEST_NO_OUTPUT
+            );
+        }
     }
 
     // ── нажатие непосредственно перед запуском ──

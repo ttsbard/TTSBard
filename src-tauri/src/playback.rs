@@ -285,6 +285,7 @@ pub fn project_playback_activity(
 
 enum Cmd {
     Enqueue(QueuedPhrase),
+    RestartSignal(String),
     Pause,
     Resume,
     Stop,
@@ -298,7 +299,15 @@ fn repeat_restarted_outputs(speaker_alive: bool, mic_alive: bool, vban_restarted
     speaker_alive || mic_alive || vban_restarted
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SignalRequest {
+    Load,
+    Pending,
+    Restart(String),
+}
+
 struct Shared {
+    loading_signal: Option<String>,
     status: PlaybackStatus,
     current: Option<QueuedPhrase>,
     queue: VecDeque<QueuedPhrase>,
@@ -327,6 +336,7 @@ fn is_turn_taking_clip(id: &str) -> bool {
 /// диагностика свободного и занятого тракта в логе `turn_taking`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnqueueOutcome {
+    Cancelled,
     /// Фраза стала текущей немедленно (свободный тракт).
     Started,
     /// Фраза ушла в общую очередь (тракт занят речью).
@@ -345,6 +355,28 @@ fn enqueue_outcome(state: &EnqueueState) -> EnqueueOutcome {
 }
 
 impl Shared {
+    fn request_signal(&mut self, id: &str) -> SignalRequest {
+        if self.loading_signal.is_some() || self.queue.iter().any(|q| is_turn_taking_clip(&q.id)) {
+            return SignalRequest::Pending;
+        }
+        if self.status != PlaybackStatus::Stopped {
+            if let Some(p) = self.current.as_ref().filter(|p| is_turn_taking_clip(&p.id)) {
+                return SignalRequest::Restart(p.id.clone());
+            }
+        }
+        self.loading_signal = Some(id.to_owned());
+        SignalRequest::Load
+    }
+
+    fn release_signal(&mut self, id: &str) -> bool {
+        if self.loading_signal.as_deref() != Some(id) {
+            return false;
+        }
+        self.loading_signal = None;
+        true
+    }
+
+
     /// Тестовый помощник: общая постановка речи с записью в `audio_cache`.
     /// Продакшен-пути используют [`Self::enqueue_state_inner`] с явным
     /// признаком кэширования.
@@ -389,26 +421,31 @@ impl Shared {
             }
         }
 
-        if self.current.is_some()
-            && (self.status == PlaybackStatus::Playing || self.status == PlaybackStatus::Paused)
-        {
+        // The current slot is also reserved during handoff to the audio thread.
+        let signal = is_turn_taking_clip(&id);
+        if self.current.is_some() && self.status != PlaybackStatus::Stopped {
             let already_current = self.current.as_ref().map(|c| c.id == id).unwrap_or(false);
             if already_current {
                 return EnqueueState::Queued;
             }
-            let already_queued = self.queue.iter().any(|q| q.id == id);
+            let already_queued = self.queue.iter().any(|q| q.id == id || (signal && is_turn_taking_clip(&q.id)));
             if already_queued {
                 return EnqueueState::Queued;
             }
             if self.queue.len() < MAX_QUEUE {
-                self.queue.push_back(QueuedPhrase {
+                let pending = QueuedPhrase {
                     id,
                     text,
                     audio,
                     speaker,
                     mic,
                     vban_gain,
-                });
+                };
+                if signal {
+                    self.queue.push_front(pending);
+                } else {
+                    self.queue.push_back(pending);
+                }
                 return EnqueueState::Queued;
             }
             return EnqueueState::Rejected;
@@ -866,6 +903,7 @@ impl PlaybackManager {
             status: PlaybackStatus::Idle,
             current: None,
             queue: VecDeque::new(),
+            loading_signal: None,
             audio_cache: VecDeque::with_capacity(AUDIO_CACHE_SIZE),
         }));
 
@@ -911,11 +949,8 @@ impl PlaybackManager {
         // отменяет просроченный остаток внутри VBAN worker-а; нормальное
         // завершение локальной дорожки хвост сети не обрезает.
         let mut vban_speech: Option<crate::audio::vban::VbanPlayback> = None;
-        // ROADMAP-153: пока боевой источник играет, держим лизу виртуального
-        // PTT. Боевое воспроизведение = фактический старт выходов (локальные
-        // или сеть), включая turn-taking-клип и повтор; пауза/стоп/дренаж
-        // отпускают клавишу через Drop лизы. Установка no-op, когда режим
-        // выключен или клавиша не назначена.
+        // Автоматический PTT следует за микрофонным выходом, включая
+        // повтор и возобновление. Динамики и VBAN клавишу не удерживают.
         let mut ptt_lease: Option<crate::virtual_ptt::PttLease<'static>> = None;
         let mut playing = false;
         let mut stopped = false;
@@ -931,11 +966,28 @@ impl PlaybackManager {
             };
 
             match cmd {
-                Ok(Cmd::Enqueue(phrase)) => {
-                    info!(target: "playback", text_len=phrase.text.chars().count(), "Enqueue received");
-                    if playing {
-                        continue;
-                    }
+                Ok(command @ (Cmd::Enqueue(_) | Cmd::RestartSignal(_))) => {
+                    let phrase = match command {
+                        Cmd::Enqueue(p) if !playing => p,
+                        Cmd::RestartSignal(id) if playing => {
+                            // A late key event must never interrupt the next TTS phrase.
+                            let Some(p) = state.read().current.clone().filter(|p| {
+                                p.id == id && is_turn_taking_clip(&id)
+                            }) else {
+                                continue;
+                            };
+                            for h in [&spk_holder, &mic_holder].into_iter().flatten() {
+                                h.sink.stop();
+                            }
+                            if let Some(h) = vban_speech.take() {
+                                h.stop();
+                            }
+                            // Reuse the normal start path and retain the active PTT lease.
+                            playing = false;
+                            p
+                        }
+                        _ => continue,
+                    };
                     stopped = false;
 
                     // Диагностика «Занять очередь» (ревью 002): интервал от
@@ -1004,7 +1056,7 @@ impl PlaybackManager {
                     info!(target: "playback", has_spk=spk_holder.is_some(), has_mic=mic_holder.is_some(), vban=vban_started, "Playback start check");
                     if local_started || vban_started {
                         playing = true;
-                        if ptt_lease.is_none() {
+                        if ptt_lease.is_none() && mic_holder.as_ref().is_some_and(|h| !h.sink.empty()) {
                             ptt_lease = Some(crate::virtual_ptt::controller().acquire());
                         }
                         state.write().status = PlaybackStatus::Playing;
@@ -1045,6 +1097,7 @@ impl PlaybackManager {
                         if is_turn_taking_clip(&phrase.id) {
                             warn!(target: "turn_taking", id = %phrase.id, "Turn-taking clip start failed: no output could be opened, the start latency is not measurable");
                         }
+                        ptt_lease = None;
                         let failed_id = phrase.id.clone();
                         let _ = internal_ev.send(crate::events::AppEvent::PlaybackFailed {
                             text_id: failed_id.clone(),
@@ -1093,7 +1146,7 @@ impl PlaybackManager {
                     if let Some(ref h) = vban_speech {
                         h.resume();
                     }
-                    if ptt_lease.is_none() {
+                    if ptt_lease.is_none() && mic_holder.as_ref().is_some_and(|h| !h.sink.empty()) {
                         ptt_lease = Some(crate::virtual_ptt::controller().acquire());
                     }
                     state.write().status = PlaybackStatus::Playing;
@@ -1217,7 +1270,7 @@ impl PlaybackManager {
                         stopped = false;
                         // ROADMAP-153: повтор — боевое воспроизведение; лиза
                         // могла быть снята предшествующей паузой.
-                        if ptt_lease.is_none() {
+                        if ptt_lease.is_none() && mic_holder.as_ref().is_some_and(|h| !h.sink.empty()) {
                             ptt_lease = Some(crate::virtual_ptt::controller().acquire());
                         }
                         // ROADMAP-147: the local repeat restarts the audio
@@ -1268,6 +1321,9 @@ impl PlaybackManager {
                 }
                 let spk_done = spk_holder.as_ref().map(|h| h.sink.empty()).unwrap_or(true);
                 let mic_done = mic_holder.as_ref().map(|h| h.sink.empty()).unwrap_or(true);
+                if mic_done {
+                    ptt_lease = None;
+                }
                 let spk_paused = spk_holder
                     .as_ref()
                     .map(|h| h.sink.is_paused())
@@ -1373,11 +1429,22 @@ impl PlaybackManager {
             != EnqueueOutcome::Rejected
     }
 
-    /// TASK-131: поставить клип «Занять очередь в разговоре» в штатную очередь
-    /// без записи в `audio_cache`: недавние фразы (`recent`) и повтор
-    /// (`can_replay`/`replay_from_cache`) остаются только у речи TTS, а обычные
-    /// очередь, пауза/стоп и порядок воспроизведения сохраняются. Возврат
-    /// различает свободный и занятый тракт для диагностики постановки.
+    pub(crate) fn begin_signal(&self, id: &str) -> bool {
+        match self.state.write().request_signal(id) {
+            SignalRequest::Load => true,
+            SignalRequest::Pending => false,
+            SignalRequest::Restart(current) => {
+                let _ = self.cmd_tx.send(Cmd::RestartSignal(current));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn cancel_signal_load(&self, id: &str) {
+        self.state.write().release_signal(id);
+    }
+
+    /// The decoded signal goes immediately after active speech, outside the TTS cache.
     pub fn enqueue_without_cache(
         &self,
         id: String,
@@ -1403,6 +1470,9 @@ impl PlaybackManager {
     ) -> EnqueueOutcome {
         let arc_audio = Arc::new(audio);
         let mut s = self.state.write();
+        if !cache_audio && !s.release_signal(&id) {
+            return EnqueueOutcome::Cancelled;
+        }
         let outcome = enqueue_outcome(&s.enqueue_state_inner(
             id,
             text,
@@ -1428,6 +1498,7 @@ impl PlaybackManager {
             EnqueueOutcome::Queued => {
                 let _ = self.app_handle.emit("queue-changed", ());
             }
+            EnqueueOutcome::Cancelled => {}
             EnqueueOutcome::Rejected => {
                 drop(s);
                 warn!("Playback queue full ({MAX_QUEUE}), phrase dropped");
@@ -1453,8 +1524,10 @@ impl PlaybackManager {
     }
 
     pub fn stop(&self) -> bool {
-        if !self.state.read().can_stop() {
-            return false;
+        let mut s = self.state.write();
+        let cancelled = s.loading_signal.take().is_some();
+        if !s.can_stop() {
+            return cancelled;
         }
         let _ = self.cmd_tx.send(Cmd::Stop);
         true
@@ -1585,6 +1658,7 @@ mod tests {
             status: PlaybackStatus::Idle,
             current: None,
             queue: VecDeque::new(),
+            loading_signal: None,
             audio_cache: VecDeque::with_capacity(AUDIO_CACHE_SIZE),
         }
     }
@@ -1601,6 +1675,7 @@ mod tests {
                 vban_gain: None,
             }),
             queue: VecDeque::new(),
+            loading_signal: None,
             audio_cache: VecDeque::with_capacity(AUDIO_CACHE_SIZE),
         };
         s.audio_cache.push_back(CachedPhrase {
@@ -1624,6 +1699,7 @@ mod tests {
                 vban_gain: None,
             }),
             queue: VecDeque::new(),
+            loading_signal: None,
             audio_cache: VecDeque::with_capacity(AUDIO_CACHE_SIZE),
         };
         s.audio_cache.push_back(CachedPhrase {
@@ -1855,8 +1931,36 @@ mod tests {
         assert!(s.find_in_cache("turn-taking-1").is_none());
     }
 
-    /// Занятый тракт: клип встаёт в общую очередь (обычный порядок, без
-    /// отдельной очереди и приоритета) и тоже не пишет audio_cache.
+    #[test]
+    fn signal_precedes_waiting_speech_and_repeated_presses_do_not_stack() {
+        let mut s = make_shared_playing();
+        for id in ["a", "b"] {
+            s.enqueue_state(id.into(), id.into(), Arc::new(dummy_audio()), None, None, None);
+        }
+        assert_eq!(s.request_signal("turn-taking-1"), SignalRequest::Load);
+        assert_eq!(s.request_signal("turn-taking-2"), SignalRequest::Pending);
+        assert!(s.release_signal("turn-taking-1"));
+        s.enqueue_state_inner("turn-taking-1".into(), "clip".into(), Arc::new(dummy_audio()), None, None, None, false);
+        assert_eq!(s.request_signal("turn-taking-3"), SignalRequest::Pending);
+        assert_eq!(s.current.as_ref().unwrap().id, "current");
+        assert_eq!(s.finish_inner().unwrap().id, "turn-taking-1");
+        assert_eq!(s.request_signal("turn-taking-4"), SignalRequest::Restart("turn-taking-1".into()));
+        assert_eq!(s.finish_inner().unwrap().id, "a");
+        assert_eq!(s.finish_inner().unwrap().id, "b");
+        assert!(s.finish_inner().is_none());
+    }
+
+    #[test]
+    fn signal_stale_load_cannot_replace_new_request() {
+        let mut s = make_shared();
+        assert_eq!(s.request_signal("turn-taking-1"), SignalRequest::Load);
+        s.loading_signal.take();
+        assert_eq!(s.request_signal("turn-taking-2"), SignalRequest::Load);
+        assert!(!s.release_signal("turn-taking-1"));
+        assert!(s.release_signal("turn-taking-2"));
+    }
+
+    /// Клип не попадает в кэш речи.
     #[test]
     fn enqueue_without_cache_queues_normally_when_busy() {
         let mut s = make_shared_playing();

@@ -48,9 +48,6 @@
     {"kind":"section","title":"Controls","lead":"Use key actions without returning to the main window","bullets":[
       "A separate playback window stops, pauses or repeats speech."
     ]},
-    {"kind":"section","title":"Labs","lead":"Experimental features for games and voice chat","bullets":[
-      "Type without leaving your game, play a cue to ask for a turn and hold Push-to-Talk automatically during speech."
-    ]},
     {"kind":"section","title":"Key interception","lead":"While interception is enabled, assigned keys work only in TTSBard","bullets":[
       "Assign individual keys to open the editor, control speech playback or capture text from the screen."
     ]},
@@ -62,6 +59,16 @@
       "Screen OCR recognizes a selected area for speech or editing.",
       "LunaTranslator integration receives clipboard, screen or game-engine text to speak visual novels and other games."
     ]},
+    {
+      "kind": "section",
+      "title": "Experimental features",
+      "lead": "Additional features available in Labs",
+      "bullets": [
+        "<font name=\"SegoeUI-Bold\">Background input.</font> Type and speak text without switching from your game or another app to TTSBard.",
+        "<font name=\"SegoeUI-Bold\">Turn-taking.</font> Play a short phrase or sound to let others know you’re preparing a reply.",
+        "<font name=\"SegoeUI-Bold\">Virtual Push-to-Talk.</font> Automatically hold your voice chat key while speech and clips play through the virtual microphone."
+      ]
+    },
     {"kind":"paragraph","style":"Section","text":"Find out more"},
     {"kind":"paragraph","style":"Link","text":"<link href='https://github.com/alksef/TTSBard/releases' color='#416B96'>Download TTSBard</link>"},
     {"kind":"paragraph","style":"Link","text":"<link href='https://github.com/alksef/TTSBard/blob/master/docs/en/ttsbard-overview.md' color='#416B96'>Detailed feature overview</link>"},

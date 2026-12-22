@@ -1238,7 +1238,7 @@
     "lab.virtual_ptt.error.speaker_failed": "Не удалось воспроизвести звук через динамики. Проверьте устройство в разделе «Аудио».",
     "lab.virtual_ptt.error.outputs_failed": "Не удалось воспроизвести звук через динамики и виртуальный микрофон. Проверьте устройства в разделе «Аудио».",
     "lab.virtual_ptt.error.press_failed": "Не удалось нажать клавишу PTT.",
-    "lab.virtual_ptt.error.no_output": "Нет активных выходов речи: включите динамики или виртуальный микрофон в «Аудио»",
+    "lab.virtual_ptt.error.no_output": "Выберите и включите виртуальный микрофон в разделе «Аудио».",
     "lab.virtual_ptt.error.timeout": "Проверка прервана по таймауту воспроизведения",
     "lab.virtual_ptt.error.test": "Не удалось проиграть тестовый звук: {detail}",
     "lab.virtual_ptt.error.last": "Последняя ошибка удержания PTT: {detail}",

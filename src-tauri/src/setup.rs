@@ -57,8 +57,13 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
     // Windows are declared in tauri.conf.json with "create": false and are
     // built here so that the settings-recovery flow can boot a minimal
     // process without them (ROADMAP-123).
+    let autostart = crate::autostart::is_autostart_launch();
+    let tray_start =
+        !should_show_main_window_on_startup(autostart, settings.start_minimized_to_tray);
+    info!(autostart, tray_start, "Startup window policy");
     create_configured_windows(
         app,
+        tray_start,
         settings.start_compact,
         windows.main.compact_view,
         settings_manager.get_editor_height(),
@@ -597,14 +602,11 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
                 main_window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width, height }));
             info!(width, height, "Main window started in compact mode");
         }
-        if should_show_main_window_on_startup(
-            crate::autostart::is_autostart_launch(),
-            settings.start_minimized_to_tray,
-        ) {
+        if tray_start {
+            ensure_hidden_at_startup(&main_window, "ready");
+        } else {
             let _ = main_window.show();
             info!("Main window shown");
-        } else {
-            info!("Main window kept hidden in tray (autostart + start_minimized_to_tray)");
         }
     }
 
@@ -624,7 +626,7 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
         });
     }
 
-    info!("Setup complete - hotkeys will be registered when window gains focus");
+    info!("Setup complete - hotkeys will be registered on Ready");
     Ok(())
 }
 
@@ -875,6 +877,7 @@ fn init_spellcheck(app: &App, app_state: &AppState) {
 /// list: that window is created only by the recovery process.
 fn create_configured_windows(
     app: &App,
+    tray_start: bool,
     start_compact: bool,
     compact_view: crate::config::CompactView,
     editor_height: u32,
@@ -890,6 +893,11 @@ fn create_configured_windows(
             .ok_or_else(|| format!("window config for {label} is missing"))?;
         let mut builder = tauri::WebviewWindowBuilder::from_config(app.handle(), &config)
             .with_context(|| format!("failed to prepare window {label}"))?;
+        // A hidden native window can still give its WebView2 controller focus.
+        // Suppress the initial MoveFocus for every window on a tray launch.
+        if tray_start {
+            builder = builder.focused(false);
+        }
         if label == "main" {
             builder = builder.initialization_script(build_main_window_initialization_script(
                 start_compact,
@@ -900,8 +908,13 @@ fn create_configured_windows(
         let window = builder
             .build()
             .with_context(|| format!("failed to create window {label}"))?;
+        if label == "main" && tray_start {
+            #[cfg(windows)]
+            set_startup_cloak(&window, true);
+            ensure_hidden_at_startup(&window, "created");
+        }
         configure_browser_shortcuts(&window)?;
-        info!(label, "Window created from config");
+        info!(label, tray_start, "Window created from config");
     }
     Ok(())
 }
@@ -1149,6 +1162,79 @@ fn ensure_main_window_visible(
     }
 }
 
+// Keep the editor alive but have DWM conceal its surface from the user
+// until an explicit show, including passive capture. Never re-arm on hide.
+#[cfg(windows)]
+pub(crate) fn set_startup_cloak(window: &tauri::WebviewWindow, cloak: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::Foundation::{BOOL, HWND};
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+
+    static CLOAKED: AtomicBool = AtomicBool::new(false);
+    if !cloak && !CLOAKED.load(Ordering::Acquire) {
+        return;
+    }
+    let Ok(handle) = window.hwnd() else {
+        warn!(cloak, "Cannot access main HWND for startup cloak");
+        return;
+    };
+    let value = BOOL::from(cloak);
+    // SAFETY: the live main HWND and a BOOL of the required size are valid
+    // for the duration of this synchronous DWM call.
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            HWND(handle.0 as _),
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+    match result {
+        Ok(()) => {
+            CLOAKED.store(cloak, Ordering::Release);
+            info!(cloak, "Main window startup cloak changed");
+        }
+        Err(error) => warn!(cloak, %error, "Cannot change main window startup cloak"),
+    }
+}
+
+/// Startup can leave a native window visible even when the toolkit already
+/// considers it hidden. Only enforce visibility during setup, before tray
+/// and second-instance requests take over.
+fn ensure_hidden_at_startup(window: &tauri::WebviewWindow, stage: &str) {
+    match window.is_visible() {
+        Ok(false) => {
+            info!(stage, "Main window hidden at tray startup");
+            return;
+        }
+        Ok(true) => warn!(stage, "Unexpected visible main window at tray startup"),
+        Err(error) => warn!(stage, %error, "Cannot check main window visibility"),
+    }
+    if let Err(error) = window.hide() {
+        warn!(stage, %error, "Failed to hide main window at tray startup");
+    }
+    #[cfg(windows)]
+    if window.is_visible().unwrap_or(true) {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+        if let Ok(handle) = window.hwnd() {
+            // SAFETY: this is the live main window on its setup thread.
+            // A repeated hide via the toolkit can be skipped as a no-op.
+            unsafe {
+                let _ = ShowWindow(HWND(handle.0 as *mut _), SW_HIDE);
+            }
+        }
+    }
+    match window.is_visible() {
+        Ok(false) => info!(
+            stage,
+            "Main window hidden after startup visibility correction"
+        ),
+        Ok(true) => error!(stage, "Main window still visible at tray startup"),
+        Err(error) => warn!(stage, %error, "Cannot verify hidden main window"),
+    }
+}
+
 /// Pure predicate: show the main window at startup unless launched with `--autostart`
 /// while `start_minimized_to_tray` is enabled.
 pub(crate) fn should_show_main_window_on_startup(
@@ -1171,6 +1257,8 @@ pub(crate) fn show_main_window(app_handle: &AppHandle, action: &str) {
     };
     let windows_manager = app_handle.state::<WindowsManager>();
     ensure_main_window_visible(&window, windows_manager.inner(), action);
+    #[cfg(windows)]
+    set_startup_cloak(&window, false);
     if let Err(e) = window.show() {
         warn!(action, error = %e, "show_main_window: show failed");
     }

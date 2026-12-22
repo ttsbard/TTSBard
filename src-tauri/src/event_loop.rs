@@ -453,6 +453,8 @@ impl EventHandler {
     fn process_show_main_window(&self) {
         debug!("Show main window");
         if let Some(window) = self.app_handle.get_webview_window("main") {
+            #[cfg(windows)]
+            crate::setup::set_startup_cloak(&window, false);
             let _ = window.show();
             let _ = window.set_focus();
         }

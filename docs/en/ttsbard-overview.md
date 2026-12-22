@@ -163,7 +163,8 @@ This is configured separately from ordinary global shortcuts; see
 
 Type a reply without leaving your game and play a short cue to ask for
 time to respond. Virtual Push-to-Talk holds your voice chat key while
-speech and clips play. [Experimental features and setup](experimental/README.md).
+speech and clips play through the virtual microphone.
+[Experimental features and setup](experimental/README.md).
 
 ## 10. Platform, language and settings
 

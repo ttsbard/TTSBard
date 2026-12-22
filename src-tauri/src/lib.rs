@@ -949,37 +949,9 @@ pub fn run() {
             #[cfg(windows)]
             if window.label() == "main" {
                 match event {
-                    tauri::WindowEvent::Focused(focused) => {
-                        if *focused {
-                            // Initialize hotkeys when window gains focus (ensuring it's fully created)
-                            static HOTKEY_INIT: std::sync::Once = std::sync::Once::new();
-
-                            HOTKEY_INIT.call_once(|| {
-                                let app_handle = window.app_handle().clone();
-                                let app_state = app_handle.state::<AppState>();
-                                let app_state_inner = app_state.inner().clone();
-
-                                info!("Window focused - initializing hotkeys...");
-
-                                // Initialize hotkeys using tauri-plugin-global-shortcut
-                                match hotkeys::initialize_hotkeys(
-                                    0,
-                                    app_state_inner,
-                                    app_handle.clone(),
-                                ) {
-                                    Ok(_) => {
-                                        info!("Hotkeys initialized successfully");
-                                    }
-                                    Err(e) => {
-                                        error!(error = %e, "Failed to initialize hotkeys");
-                                    }
-                                }
-                            });
-                        } else {
-                            // Window lost focus - remove always-on-top
-                            info!("Main window lost focus - removing always-on-top");
-                            let _ = window.set_always_on_top(false);
-                        }
+                    tauri::WindowEvent::Focused(false) => {
+                        info!("Main window lost focus - removing always-on-top");
+                        let _ = window.set_always_on_top(false);
                     }
                     tauri::WindowEvent::Resized(_) => {
                         // tao 0.34.6 forwards the WM_SIZE lparam, but tauri-runtime-wry
@@ -1085,6 +1057,14 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
+            // A tray-only launch must not need a focus event to register shortcuts.
+            #[cfg(windows)]
+            if matches!(&event, tauri::RunEvent::Ready) {
+                let state = app_handle.state::<AppState>().inner().clone();
+                if let Err(e) = hotkeys::initialize_hotkeys(0, state, app_handle.clone()) {
+                    error!(error = %e, "Failed to initialize hotkeys");
+                }
+            }
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 crate::playback_window::save_playback_position(app_handle);
                 crate::soundpanel_window::save_soundpanel_position(app_handle);
