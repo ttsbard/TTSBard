@@ -2,13 +2,15 @@
 
 # How to claim your turn in a conversation
 
+> [Labs](README.md) **Available since 1.11.0.** This feature is experimental.
+
 Someone in voice chat asks which way to approach. You start typing, but
 your team has already moved on to the next decision. A quick **“One sec,
 I'm typing”** could get their attention and give you time to finish.
 
 ## How it works
 
-The “Claim your turn in the conversation” command lives in the Lab panel.
+The “Claim your turn in the conversation” command lives in the Labs panel.
 
 1. Turn the command on and pick one sound file (wav, mp3, ogg, flac).
    “Preview” plays the clip through your local speakers only. If the local
@@ -24,14 +26,14 @@ The “Claim your turn in the conversation” command lives in the Lab panel.
 
 The clip goes through the regular speech tract: speakers, the virtual
 microphone and VBAN play it when those outputs are enabled, at their own
-volumes. Outputs are never turned on automatically. The “Sound output”
-hint in Lab lists the enabled outputs and warns you when only speakers are
-on — then your teammates will not hear the signal. If another message is
+volumes. Outputs are never turned on automatically. Check the outputs in
+Audio. If only speakers are enabled, your teammates will not hear the signal.
+If another message is
 already playing, the clip joins the regular speech queue. No text is sent
 anywhere: not to chat, not to history, not to speech synthesis.
 
 During background input the command stays silent: text capture keeps
-priority. Lab does not need to be open for the command to work.
+priority. Labs does not need to be open for the command to work.
 
 ## Why it might help
 

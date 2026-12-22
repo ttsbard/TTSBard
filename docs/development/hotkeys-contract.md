@@ -240,9 +240,9 @@ Rust проверяет кандидата при назначении и пов
 - [Исследование и результаты проб WinAPI](../research/25-windows-hotkeys.md).
 - [ROADMAP-140](../roadmap/completed/140-numpad-global-hotkeys.md) определяет
   различие физического кода и системной регистрации.
-- [ROADMAP-151](../roadmap/active/151-native-hotkey-recording.md) описывает
+- [ROADMAP-151](../roadmap/completed/151-native-hotkey-recording.md) описывает
   прежнюю нативную запись с ожиданием последнего отпускания.
-- [ROADMAP-152](../roadmap/active/152-hotkey-bindings.md) описывает области,
+- [ROADMAP-152](../roadmap/completed/152-hotkey-bindings.md) описывает области,
   совместимость и конфликты. Расширение набора клавиш требует отдельного решения.
 - [RegisterHotKey](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerhotkey),
   [виртуальные коды Windows](https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes),

@@ -5,7 +5,7 @@
 - [Скачать](https://github.com/ttsbard/TTSBard/releases)
 - [Первый запуск](user/guide.md)
 - [Пользовательские инструкции](user/README.md)
-- [Экспериментальные функции](experimental/README.md)
+- [Labs](experimental/README.md)
 - [VBAN: звук на другом ПК](user/vban.md)
 - [Интеграции](integrations/README.md)
 - [Частые вопросы](faq.md)

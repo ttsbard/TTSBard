@@ -159,7 +159,13 @@ Disabling unrestricted choice preserves extra bindings but stops using them.
 This is configured separately from ordinary global shortcuts; see
 [key interception](user/guide.md#key-interception).
 
-## 9. Platform, language and settings
+## 9. Labs
+
+Type a reply without leaving your game and play a short cue to ask for
+time to respond. Virtual Push-to-Talk holds your voice chat key while
+speech and clips play. [Experimental features and setup](experimental/README.md).
+
+## 10. Platform, language and settings
 
 Windows 10/11, light/dark themes, window color/transparency and installed system
 interface fonts are supported. Editor font is independent; extra title-bar

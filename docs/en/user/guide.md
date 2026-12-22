@@ -7,6 +7,10 @@ from an editor opened with a hotkey.
 
 ## First launch
 
+If Windows reports that `MSVCP140.dll` is missing when you start TTSBard,
+install [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
+and start TTSBard again.
+
 1. Install your version from the [project releases](https://github.com/ttsbard/TTSBard/releases) and start TTSBard.
 2. Open **Audio → Devices**. Turn on **Speaker**, select your headphones or
    speakers by name under **Device**, and click ▶ **Test playback**. Check that

@@ -188,7 +188,7 @@ Minimizing does not stop speech or integrations.
 - **Minimize.** Under **When minimizing**, choose whether `—` and system minimize
   keep the window on the taskbar (default) or hide it to the tray. Applies immediately.
 - **Close button (`×`).** Normal and compact title bars include `×` next to
-  minimize. Under **When closing with ×**, choose **Hide to tray** (default) or
+  minimize. Under **On close button click**, choose **Hide to tray** (default) or
   **Exit app**. When hidden, TTSBard keeps running and you can exit from the tray menu.
 - **Restore** via the tray icon/menu or starting TTSBard again from Start/a
   shortcut. The same window, text and queue return. If a disconnected monitor

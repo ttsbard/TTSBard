@@ -2,6 +2,8 @@
 
 # Background input on Windows
 
+> [Labs](README.md) **Available since 1.11.0.** This feature is experimental.
+
 If your game pauses when you switch windows, try typing in TTSBard while the
 game stays active. During capture, the keyboard controls the editor. End
 capture to use the keyboard in your game again.
@@ -34,10 +36,10 @@ continues without pausing. The two results can differ.
   Other applications cannot use that key while interception is enabled.
   Pick a key you do not need in the game.
 
-The actual assignments are shown in the **Lab** panel, in the **Background
+The actual assignments are shown in the **Labs** panel, in the **Background
 input** section: the current shortcut on one side, all interception keys on
-the other. Edit them in their own sections; the Lab updates right away and
-without a restart. If the shortcut is disabled or interception is off, the Lab
+the other. Edit them in their own sections; the Labs updates right away and
+without a restart. If the shortcut is disabled or interception is off, the Labs
 shows a note next to the keys.
 
 ## Why the keyboard layout changes independently
@@ -52,9 +54,9 @@ For example, start with EN in the game, switch to RU in TTSBard, type a
 message and press Enter. The game keeps EN. The next session starts with
 the game’s layout again.
 
-## Sound cues in the Lab
+## Sound cues in the Labs
 
-The **Lab** panel shows the two independent cues of the **Background input**
+The **Labs** panel shows the two independent cues of the **Background input**
 section as the “Input start” and “Input end” columns. Both are disabled by
 default.
 
@@ -69,11 +71,12 @@ the file picker; after a pick the file is copied into the TTSBard data folder
 path is available as a tooltip. The original file stays in place. **Preview**
 plays the cue, and a separate button stops an ongoing playback. “Restore the
 built-in sound” clears the chosen copy (it is unavailable for the built-in
-sound). A single slider sets the common volume of both cues and the preview in
-percent, independent of the speech volume; the sound goes through the
-“Speakers” output.
+sound). Both cues and previews use the Speakers output
+selected in Audio. The cue volume slider sets a percentage of the speaker
+volume. When Speakers is off, cues stay silent and Preview shows a reminder
+to enable Speakers.
 
-Pick, save and playback errors are shown in the Lab and never break the
+Pick, save and playback errors are shown in the Labs and never break the
 capture itself. A failed replacement keeps the previous selection, and
 cancelling the dialog changes nothing. A failed capture start and a
 cancellation before confirmation stay silent; the end cue does not confirm
@@ -83,5 +86,5 @@ delivery or speech of the message.
 
 For single-monitor setups, we are considering a small status indicator or a
 floating line showing the text and layout. The readiness and release sounds
-are already available in the Lab panel (see above). In other cases use the
+are already available in the Labs panel (see above). In other cases use the
 [main editor](../user/editor.md) to check capture status.

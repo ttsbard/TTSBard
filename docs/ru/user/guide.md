@@ -7,6 +7,10 @@ TTSBard — приложение для Windows 10/11 (64-bit), которое �
 
 ## Первый запуск
 
+Если при запуске TTSBard Windows сообщает, что не найден файл `MSVCP140.dll`,
+установите [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
+и снова запустите TTSBard.
+
 1. Установите TTSBard из установщика вашей версии в
    [релизах проекта](https://github.com/ttsbard/TTSBard/releases) и запустите приложение.
 2. Откройте **Аудио → Устройства**. В карточке **Динамик** включите выход,

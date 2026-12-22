@@ -48,6 +48,9 @@
     {"kind":"section","title":"Controls","lead":"Use key actions without returning to the main window","bullets":[
       "A separate playback window stops, pauses or repeats speech."
     ]},
+    {"kind":"section","title":"Labs","lead":"Experimental features for games and voice chat","bullets":[
+      "Type without leaving your game, play a cue to ask for a turn and hold Push-to-Talk automatically during speech."
+    ]},
     {"kind":"section","title":"Key interception","lead":"While interception is enabled, assigned keys work only in TTSBard","bullets":[
       "Assign individual keys to open the editor, control speech playback or capture text from the screen."
     ]},

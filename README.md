@@ -15,6 +15,10 @@ After sending, keep typing, hide the window or return focus to the previous app.
 [First launch](docs/en/user/guide.md#first-launch) ·
 [Short PDF overview](docs/en/ttsbard-overview.pdf)
 
+If Windows reports that `MSVCP140.dll` is missing when you start TTSBard,
+install [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
+and start TTSBard again.
+
 For in-app updates, install TTSBard with the `*_x64-setup.exe` installer.
 Update a standalone `ttsbard.exe` manually. [Update instructions](docs/en/user/guide.md#update-ttsbard)
 
@@ -61,6 +65,10 @@ hiding is optional. Starting it again restores the existing instance.
 See the [product overview](docs/en/ttsbard-overview.md),
 [LunaTranslator setup](docs/en/integrations/lunatranslator/README.md) and
 [language packs](docs/en/user/language-packs.md).
+
+### Labs
+
+TTSBard 1.11.0 introduces three experiments for Windows. Type without leaving your game, play a short cue to ask for a turn, or hold Push-to-Talk automatically during speech. [Setup and limitations](docs/en/experimental/README.md)
 
 ### Before you start
 
@@ -140,6 +148,10 @@ TTSBard — Windows-приложение для общения с помощью
 [Первый запуск](docs/ru/user/guide.md#первый-запуск) ·
 [Краткий обзор в PDF](docs/ru/ttsbard-overview.pdf)
 
+Если при запуске TTSBard Windows сообщает, что не найден файл `MSVCP140.dll`,
+установите [Microsoft Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
+и снова запустите TTSBard.
+
 Для обновления из приложения установите TTSBard через `*_x64-setup.exe`.
 Отдельно скачанный `ttsbard.exe` обновляется вручную. [Инструкция по обновлению](docs/ru/user/guide.md#обновление-ttsbard)
 
@@ -195,6 +207,10 @@ TTSBard — Windows-приложение для общения с помощью
 
 Подробный рассказ о сценариях и возможностях — в
 [обзоре продукта](docs/ru/ttsbard-overview.md).
+
+### Labs
+
+В TTSBard 1.11.0 появились три экспериментальные функции для Windows. Можно набирать текст, не переключаясь из игры, попросить паузу в разговоре коротким звуком и автоматически удерживать Push-to-Talk на время озвучки. [Настройка и ограничения](docs/ru/experimental/README.md)
 
 ### Важно
 

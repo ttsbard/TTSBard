@@ -2,6 +2,8 @@
 
 # Quick reply wheel
 
+> [Labs](README.md) **Concept.** The wheel is not implemented yet.
+
 Your fingers are on WASD when a teammate asks if you need help. You could
 press **Ctrl+Q** to say “No.” But was that the shortcut for “No” or “Wait”?
 
