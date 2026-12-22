@@ -126,7 +126,7 @@ const hotkeys = computed(() => settings.value?.hotkeys)
 
 type HotkeyName = 'main_window' | 'sound_panel' | 'playback_control_window' | 'return_previous_window' | 'toggle_minimal_mode' | 'ocr_capture' | 'no_focus_capture' | 'turn_taking' | 'turn_taking_local'
 
-const EDITOR_HOTKEY_NAMES = ['edit_word', 'submit_continue', 'submit_keep_text', 'submit_keep_focus', 'next_spelling_error', 'previous_spelling_error', 'next_tab', 'previous_tab', 'cycle_route', 'toggle_typing', 'cycle_quick_mode', 'toggle_history', 'accent_homographs', 'approve_next_incoming', 'edit_next_incoming', 'toggle_virtual_mic', 'toggle_vban'] as const
+const EDITOR_HOTKEY_NAMES = ['edit_word', 'submit_continue', 'submit_keep_text', 'submit_keep_focus', 'next_spelling_error', 'previous_spelling_error', 'next_tab', 'previous_tab', 'cycle_route', 'toggle_typing', 'cycle_quick_mode', 'toggle_history', 'accent_homographs', 'approve_next_incoming', 'edit_next_incoming', 'toggle_virtual_mic', 'toggle_vban', 'toggle_virtual_ptt'] as const
 type EditorHotkeyName = (typeof EDITOR_HOTKEY_NAMES)[number]
 
 function isEditorHotkeyName(name: string): name is EditorHotkeyName {
@@ -157,9 +157,15 @@ const GLOBAL_HOTKEY_ROWS: HotkeyRow[] = [
 const MAIN_WINDOW_HOTKEY_ROWS: HotkeyRow[] = [
   { name: 'toggle_minimal_mode' },
   { name: 'return_previous_window' },
-  { name: 'turn_taking_local' },
   { name: 'toggle_virtual_mic' },
   { name: 'toggle_vban' },
+  // Локальный экспериментальный turn-taking — последняя подгруппа группы под
+  // общей чертой (как no_focus_capture в глобальной группе); класс
+  // hotkey-subgroup остаётся на строке turn_taking_local.
+  { name: 'turn_taking_local' },
+  // ROADMAP-153: the virtual PTT switch lives in the Lab section, this row is
+  // its quick main-window shortcut.
+  { name: 'toggle_virtual_ptt' },
 ]
 
 const EDITOR_HOTKEY_ROWS: HotkeyRow[] = [
@@ -191,6 +197,7 @@ const HINTED_EDITOR_HOTKEYS: readonly EditorHotkeyName[] = [
   'cycle_quick_mode',
   'toggle_virtual_mic',
   'toggle_vban',
+  'toggle_virtual_ptt',
 ]
 
 const recordingFor = ref<HotkeyName | EditorHotkeyName | null>(null)
@@ -942,7 +949,12 @@ onUnmounted(async () => {
         <span class="section-title ui-section-title">{{ t('hotkeys.section.main_window') }}</span>
       </div>
 
-      <div v-for="row in MAIN_WINDOW_HOTKEY_ROWS" :key="row.name" class="hotkey-row">
+      <div
+        v-for="row in MAIN_WINDOW_HOTKEY_ROWS"
+        :key="row.name"
+        class="hotkey-row"
+        :class="{ 'hotkey-subgroup': row.name === 'turn_taking_local' }"
+      >
         <label class="toggle-switch" :title="toggleTitle(row.name)">
           <input
             type="checkbox"

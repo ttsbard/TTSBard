@@ -911,6 +911,12 @@ impl PlaybackManager {
         // отменяет просроченный остаток внутри VBAN worker-а; нормальное
         // завершение локальной дорожки хвост сети не обрезает.
         let mut vban_speech: Option<crate::audio::vban::VbanPlayback> = None;
+        // ROADMAP-153: пока боевой источник играет, держим лизу виртуального
+        // PTT. Боевое воспроизведение = фактический старт выходов (локальные
+        // или сеть), включая turn-taking-клип и повтор; пауза/стоп/дренаж
+        // отпускают клавишу через Drop лизы. Установка no-op, когда режим
+        // выключен или клавиша не назначена.
+        let mut ptt_lease: Option<crate::virtual_ptt::PttLease<'static>> = None;
         let mut playing = false;
         let mut stopped = false;
 
@@ -998,6 +1004,9 @@ impl PlaybackManager {
                     info!(target: "playback", has_spk=spk_holder.is_some(), has_mic=mic_holder.is_some(), vban=vban_started, "Playback start check");
                     if local_started || vban_started {
                         playing = true;
+                        if ptt_lease.is_none() {
+                            ptt_lease = Some(crate::virtual_ptt::controller().acquire());
+                        }
                         state.write().status = PlaybackStatus::Playing;
                         // Старт первого выхода клипа «Занять очередь» — это
                         // программный старт (открытый sink или отправленная
@@ -1064,6 +1073,9 @@ impl PlaybackManager {
                     if let Some(ref h) = vban_speech {
                         h.pause();
                     }
+                    // ROADMAP-153: на паузе клавиша PTT отпускается (с учётом
+                    // прочих источников внутри контроллера).
+                    ptt_lease = None;
                     state.write().status = PlaybackStatus::Paused;
                     let _ = internal_ev.send(crate::events::AppEvent::PlaybackPaused);
                     let _ = app.emit("playback-paused", ());
@@ -1081,6 +1093,9 @@ impl PlaybackManager {
                     if let Some(ref h) = vban_speech {
                         h.resume();
                     }
+                    if ptt_lease.is_none() {
+                        ptt_lease = Some(crate::virtual_ptt::controller().acquire());
+                    }
                     state.write().status = PlaybackStatus::Playing;
                     let _ = internal_ev.send(crate::events::AppEvent::PlaybackResumed);
                     let _ = app.emit("playback-resumed", ());
@@ -1097,6 +1112,8 @@ impl PlaybackManager {
                     }
                     vban_speech = None;
                     release_stale_mode_holders(&mut spk_holder, &mut mic_holder);
+                    // ROADMAP-153: остановка гарантированно отпускает клавишу.
+                    ptt_lease = None;
                     playing = false;
                     stopped = true;
                     state.write().status = PlaybackStatus::Stopped;
@@ -1198,6 +1215,11 @@ impl PlaybackManager {
                         }
                         playing = true;
                         stopped = false;
+                        // ROADMAP-153: повтор — боевое воспроизведение; лиза
+                        // могла быть снята предшествующей паузой.
+                        if ptt_lease.is_none() {
+                            ptt_lease = Some(crate::virtual_ptt::controller().acquire());
+                        }
                         // ROADMAP-147: the local repeat restarts the audio
                         // without a fresh PlaybackStarted (external text
                         // routing must not run twice); the fallback
@@ -1277,6 +1299,8 @@ impl PlaybackManager {
                         // Network-only: ошибка сети продвигает очередь вперёд
                         // (fail-closed), фраза помечается неуспешной.
                         if let Some(error) = vban_info.failure {
+                            // ROADMAP-153: источник закончился — PTT отпускается.
+                            ptt_lease = None;
                             playing = false;
                             let failed_id = {
                                 let mut s = state.write();
@@ -1298,6 +1322,9 @@ impl PlaybackManager {
                         }
                     }
                     debug!(target: "playback", "Outputs drained, playing=false");
+                    // ROADMAP-153: последний боевой источник дотёк — клавиша
+                    // отпускается с настроенной задержкой внутри контроллера.
+                    ptt_lease = None;
                     playing = false;
                     // Keep holders alive for reuse; release only stale-mode
                     // streams so a format change applies while idle. The

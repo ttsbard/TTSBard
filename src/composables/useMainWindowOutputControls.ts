@@ -27,7 +27,10 @@ let outputControlsRecording = false
  * claims and releases only its own entry, so one surface finishing — or
  * failing — its cleanup can never release another surface's active recording.
  */
-export type MainWindowOutputControlsRecordingOwner = 'hotkeys-panel' | 'intercept-panel'
+export type MainWindowOutputControlsRecordingOwner =
+  | 'hotkeys-panel'
+  | 'intercept-panel'
+  | 'lab-panel'
 
 const outputControlsRecordingOwners = new Set<MainWindowOutputControlsRecordingOwner>()
 

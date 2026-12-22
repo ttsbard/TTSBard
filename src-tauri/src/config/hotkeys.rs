@@ -53,6 +53,7 @@ pub struct EditorHotkeySettings {
     pub edit_next_incoming: Hotkey,
     pub toggle_virtual_mic: Hotkey,
     pub toggle_vban: Hotkey,
+    pub toggle_virtual_ptt: Hotkey,
 }
 
 impl Default for EditorHotkeySettings {
@@ -75,6 +76,7 @@ impl Default for EditorHotkeySettings {
             edit_next_incoming: Hotkey::default_edit_next_incoming(),
             toggle_virtual_mic: Hotkey::default_toggle_virtual_mic(),
             toggle_vban: Hotkey::default_toggle_vban(),
+            toggle_virtual_ptt: Hotkey::default_toggle_virtual_ptt(),
         }
     }
 }
@@ -98,6 +100,7 @@ pub const EDITOR_ACTION_IDS: &[&str] = &[
     "edit_next_incoming",
     "toggle_virtual_mic",
     "toggle_vban",
+    "toggle_virtual_ptt",
 ];
 
 impl EditorHotkeySettings {
@@ -125,6 +128,7 @@ impl EditorHotkeySettings {
             "edit_next_incoming" => "редактирования входящего",
             "toggle_virtual_mic" => "переключения виртуального микрофона",
             "toggle_vban" => "переключения VBAN-выхода",
+            "toggle_virtual_ptt" => "переключения виртуального PTT",
             _ => "действия редактора",
         }
     }
@@ -148,6 +152,7 @@ impl EditorHotkeySettings {
             "edit_next_incoming" => Some(&self.edit_next_incoming),
             "toggle_virtual_mic" => Some(&self.toggle_virtual_mic),
             "toggle_vban" => Some(&self.toggle_vban),
+            "toggle_virtual_ptt" => Some(&self.toggle_virtual_ptt),
             _ => None,
         }
     }
@@ -171,6 +176,7 @@ impl EditorHotkeySettings {
             "edit_next_incoming" => Some(&mut self.edit_next_incoming),
             "toggle_virtual_mic" => Some(&mut self.toggle_virtual_mic),
             "toggle_vban" => Some(&mut self.toggle_vban),
+            "toggle_virtual_ptt" => Some(&mut self.toggle_virtual_ptt),
             _ => None,
         }
     }
@@ -623,6 +629,19 @@ impl Hotkey {
         }
     }
 
+    /// Create the unassigned virtual-PTT toggle (ROADMAP-153).
+    ///
+    /// Ships without a combination and switched off: the PTT feature itself
+    /// lives in `lab.virtual_ptt` and is off by default, so the shortcut is a
+    /// deliberate opt-in on both levels.
+    pub fn default_toggle_virtual_ptt() -> Self {
+        Self {
+            modifiers: Vec::new(),
+            key: String::new(),
+            enabled: false,
+        }
+    }
+
     /// Returns true if the key is empty (disabled binding)
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
@@ -782,6 +801,7 @@ pub fn is_main_window_local_action(name: &str) -> bool {
             | "turn_taking_local"
             | "toggle_virtual_mic"
             | "toggle_vban"
+            | "toggle_virtual_ptt"
     )
 }
 
@@ -1156,6 +1176,37 @@ mod tests {
         assert!(parsed.toggle_virtual_mic.is_empty());
         assert!(!parsed.toggle_virtual_mic.enabled);
         assert!(parsed.toggle_vban.is_empty());
+    }
+
+    /// ROADMAP-153: локальный тоггл PTT поставляется без сочетания и
+    /// выключенным, участвует в конфликтах и валидируется как локальное
+    /// действие главного окна; старый профиль без поля загружается дефолтом.
+    #[test]
+    fn test_default_toggle_virtual_ptt_ships_unassigned_and_disabled() {
+        let hk = Hotkey::default_toggle_virtual_ptt();
+        assert!(
+            hk.is_empty(),
+            "the PTT toggle must ship without a combination"
+        );
+        assert!(!hk.enabled, "the PTT toggle must ship switched off");
+
+        assert!(EditorHotkeySettings::is_valid_action_id(
+            "toggle_virtual_ptt"
+        ));
+        let settings = EditorHotkeySettings::default();
+        assert_eq!(
+            settings.get_by_id("toggle_virtual_ptt").unwrap(),
+            &Hotkey::default_toggle_virtual_ptt()
+        );
+        assert!(crate::config::is_main_window_local_action(
+            "toggle_virtual_ptt"
+        ));
+        // Legacy config without the field: #[serde(default)] fills the same
+        // unassigned default, so nothing fires on old profiles.
+        let legacy = r#"{"edit_word": {"modifiers": ["ctrl"], "key": "W"}}"#;
+        let parsed: EditorHotkeySettings = serde_json::from_str(legacy).unwrap();
+        assert!(parsed.toggle_virtual_ptt.is_empty());
+        assert!(!parsed.toggle_virtual_ptt.enabled);
     }
 
     #[test]

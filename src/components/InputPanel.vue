@@ -26,9 +26,10 @@ import { acceptClear, applyAiResponse } from './inputAcceptance'
 import type { EditorTab } from '../composables/useEditorTabs'
 import { createEditorSubmitDiagnostics } from '../ipc/editorSubmitDiagnostics'
 import type { PhaseMetadata, StepOutcome, SubmissionRun, InputSource } from '../ipc/editorSubmitDiagnostics'
-import { presentCommandError } from '../ipc/commandError'
+import { presentCommandError, normalizeCommandError } from '../ipc/commandError'
 import { submitSpeech } from '../ipc/speech'
 import { deliverTwitchMessage } from '../ipc/twitchDelivery'
+import { SET_LAB_VIRTUAL_PTT_ENABLED_COMMAND } from '../ipc/lab'
 import { matchesEditorHotkey } from './editor/keymapArbitration'
 import OutputControlsGroup from './titlebar/OutputControlsGroup.vue'
 import {
@@ -458,6 +459,34 @@ function toggleTypingEnabled() {
     typingEnabledOverride.value = prev
     console.error('[InputPanel] Failed to save typing enabled:', e)
   })
+}
+
+// Виртуальный PTT (ROADMAP-153): локальный хоткей главного окна переключает
+// `lab.virtual_ptt.enabled` без захода в панель Lab. Уходит узкая команда
+// (ревью-110 №1): только переключатель, без полного payload Lab — устаревший
+// снимок фронтенда не может откатить параллельные сохранения громкости,
+// выделений звуков и секции PTT целиком. Backend применяет контроллер внутри
+// persist-транзакции, а settings-changed обновляет панель Lab. Пока запрос в
+// полёте, повторное срабатывание игнорируется — повтор хоткея не гонит
+// включение/выключение циклом; отказ откатывает локальную надежду на
+// следующий снимок settings.
+let virtualPttSaveInFlight = false
+
+function toggleVirtualPtt() {
+  const lab = appSettingsContext.settings.value?.lab
+  if (!lab || virtualPttSaveInFlight) return
+  virtualPttSaveInFlight = true
+  invoke(SET_LAB_VIRTUAL_PTT_ENABLED_COMMAND, { enabled: !lab.virtual_ptt.enabled })
+    .catch((e) => {
+      // Как и в LabPanel: общий ключ lab.error.save с подстановкой detail.
+      // Узкое переключение — это сохранение настроек Lab; отдельный ключ
+      // lab.virtual_ptt.error.save в каталогах локалей отсутствовал, и тост
+      // показывал сырой ключ (ревью-110 №1).
+      showError(t('lab.error.save', { detail: normalizeCommandError(e).message }))
+    })
+    .finally(() => {
+      virtualPttSaveInFlight = false
+    })
 }
 
 async function cycleQuickMode() {
@@ -1127,6 +1156,20 @@ async function handleEditorScopeKeydown(event: KeyboardEvent) {
   if (event.target instanceof HTMLInputElement) return
   const bindings = hotkeySettings.value?.editor
   if (!bindings) return
+
+  // Виртуальный PTT (ROADMAP-153) не относится к тексту редактора: сочетание
+  // проверяется до обеих поверхностей (обычный редактор и входящие), повтор
+  // и IME-композиция игнорируются, как у локальных тогглов главного окна.
+  // Проверка на undefined: старые payload'ы без нового поля не должны ломать
+  // весь диспетчер редактора.
+  if (bindings.toggle_virtual_ptt && matchesEditorHotkey(bindings.toggle_virtual_ptt, event)) {
+    if (event.isComposing) return
+    event.preventDefault()
+    event.stopPropagation()
+    if (event.repeat) return
+    toggleVirtualPtt()
+    return
+  }
 
   if (showIncomingTab.value) {
     const matched: EditorHotkeyAction | null = matchesEditorHotkey(bindings.next_tab, event)

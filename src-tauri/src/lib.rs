@@ -46,6 +46,7 @@ mod tts;
 mod tts_fallback;
 mod twitch;
 mod updates;
+mod virtual_ptt;
 pub mod vrchat;
 mod vtube_studio;
 mod webview;
@@ -850,6 +851,11 @@ pub fn run() {
             commands::lab::lab_turn_taking_reset_sound,
             commands::lab::lab_turn_taking_preview_sound,
             commands::lab::lab_turn_taking_trigger_local,
+            // Виртуальный PTT (ROADMAP-153)
+            commands::lab::lab_get_virtual_ptt_state,
+            commands::lab::lab_set_virtual_ptt_hold,
+            // Узкое переключение PTT вне панели Lab (ревью-110 №1)
+            commands::lab::set_lab_virtual_ptt_enabled,
             toggle_playback_control_window,
             close_playback_control_window,
             toggle_soundpanel_window,
@@ -924,7 +930,16 @@ pub fn run() {
         ])
         .setup({
             let settings_clone = settings.clone();
-            move |app| setup::init_app(app, settings_clone.clone())
+            move |app| {
+                // ROADMAP-153: привязать общий PTT-контроллер к app handle и
+                // применить сохранённые настройки до любого старта
+                // воспроизведения. Ошибка SendInput позже уйдёт событием
+                // `virtual-ptt://state`.
+                let ptt = crate::virtual_ptt::controller();
+                ptt.set_app_handle(app.handle().clone());
+                ptt.apply_settings(&settings_clone.lab.virtual_ptt);
+                setup::init_app(app, settings_clone.clone())
+            }
         })
         .on_window_event(|window, event| {
             #[cfg(windows)]
@@ -1060,6 +1075,9 @@ pub fn run() {
             if let tauri::RunEvent::ExitRequested { api, .. } = event {
                 crate::playback_window::save_playback_position(app_handle);
                 crate::soundpanel_window::save_soundpanel_position(app_handle);
+                // ROADMAP-153: при завершении работы зажатая клавиша PTT
+                // гарантированно отпускается, независимо от держателей.
+                crate::virtual_ptt::controller().release_all_for_shutdown();
                 if app_handle
                     .state::<AppState>()
                     .shutdown_started

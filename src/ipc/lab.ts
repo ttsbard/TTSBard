@@ -25,6 +25,14 @@ export const LAB_TURN_TAKING_TRIGGER_LOCAL_COMMAND = 'lab_turn_taking_trigger_lo
 /** Идентификатор команды turn-taking в списке действий «Перехвата». */
 export const TURN_TAKING_ACTION_ID = 'turn_taking'
 
+/**
+ * Узкое переключение виртуального PTT (ревью-110 №1): локальный хоткей
+ * главного окна меняет только `lab.virtual_ptt.enabled` — полный payload
+ * Lab с устаревшим снимком не пересылается и не может откатить параллельные
+ * сохранения громкости и выделений звуков.
+ */
+export const SET_LAB_VIRTUAL_PTT_ENABLED_COMMAND = 'set_lab_virtual_ptt_enabled'
+
 /** Backend → frontend: настроенный сигнал сеанса не смог проиграть. */
 export const LAB_SOUND_FAILED_EVENT = 'lab-sound-cue-failed'
 

@@ -275,6 +275,15 @@
       "enabled": false,
       "path": null,
       "display_name": null
+    },
+    "virtual_ptt": {
+      "enabled": false,
+      "hotkey": {
+        "modifiers": [],
+        "key": "",
+        "enabled": false
+      },
+      "release_delay_ms": 200
     }
   },
   "logging": {
@@ -488,6 +497,11 @@
         "enabled": false
       },
       "toggle_vban": {
+        "modifiers": [],
+        "key": "",
+        "enabled": false
+      },
+      "toggle_virtual_ptt": {
         "modifiers": [],
         "key": "",
         "enabled": false

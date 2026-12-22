@@ -13,6 +13,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::Hotkey;
+
 /// Managed copies of Lab sound files live under this directory relative to
 /// the effective data root (`storage.data_dir` or the default root).
 pub const MANAGED_SOUNDS_DIR: &str = "sounds/background-input";
@@ -154,19 +156,87 @@ impl TurnTakingSettings {
     }
 }
 
+/// Experimental Push-to-Talk emulation (ROADMAP-153): hold a user-assigned
+/// key or combination while combat audio plays. Off by default with no key
+/// assigned, so profiles saved before the section existed load cleanly and
+/// nothing is ever synthesized until the user opts in.
+///
+/// The combination is stored as the regular [`Hotkey`]; unlike global
+/// shortcuts it is never registered with the OS — it is only synthesized via
+/// `SendInput`, so the nested `enabled` flag plays no role here and the
+/// section switch plus a non-empty key decide whether PTT holds.
+/// `Eq` недоступен: поле `hotkey` — [`Hotkey`], который не реализует `Eq`
+/// (файл `config/hotkeys.rs` вне зоны задачи), поэтому секция сравнивается
+/// через `PartialEq` вместе со всем `LabSettings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VirtualPttSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The PTT key or combination. Single keys (including `F13`–`F24`,
+    /// `CAPSLOCK`, `RALT`, NumPad) are allowed without modifiers.
+    #[serde(default = "default_virtual_ptt_hotkey")]
+    pub hotkey: Hotkey,
+    /// Release delay after the last combat source ends, in milliseconds,
+    /// sanitized to `0..=2000`.
+    #[serde(default = "default_virtual_ptt_release_delay_ms")]
+    pub release_delay_ms: u32,
+}
+
+/// Unassigned PTT combination: empty, no modifiers.
+fn default_virtual_ptt_hotkey() -> Hotkey {
+    Hotkey {
+        modifiers: Vec::new(),
+        key: String::new(),
+        enabled: false,
+    }
+}
+
+fn default_virtual_ptt_release_delay_ms() -> u32 {
+    200
+}
+
+impl Default for VirtualPttSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotkey: default_virtual_ptt_hotkey(),
+            release_delay_ms: default_virtual_ptt_release_delay_ms(),
+        }
+    }
+}
+
+impl VirtualPttSettings {
+    /// Defensive clamp for persisted values: a hand-edited profile must not
+    /// produce a meaningless release delay.
+    pub fn sanitized(mut self) -> Self {
+        self.release_delay_ms = self.release_delay_ms.min(crate::virtual_ptt::RELEASE_DELAY_MS_MAX);
+        self
+    }
+
+    /// A non-empty key is assigned (the combination may still be unknown to
+    /// the key table — the controller then simply never presses).
+    pub fn is_key_assigned(&self) -> bool {
+        !self.hotkey.key.trim().is_empty()
+    }
+}
+
 /// Root of the Lab panel settings. Future experiments add their own field
-/// next to `background_input`, never inside it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// next to `background_input`, never inside it. `Eq` недоступен из-за
+/// [`VirtualPttSettings`] (см. комментарий там).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LabSettings {
     #[serde(default)]
     pub background_input: BackgroundInputSoundSettings,
     #[serde(default)]
     pub turn_taking: TurnTakingSettings,
+    #[serde(default)]
+    pub virtual_ptt: VirtualPttSettings,
 }
 
 impl LabSettings {
     pub fn sanitized(mut self) -> Self {
         self.background_input = self.background_input.sanitized();
+        self.virtual_ptt = self.virtual_ptt.sanitized();
         self
     }
 }
@@ -232,10 +302,57 @@ mod tests {
                 path: Some("sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav".to_string()),
                 display_name: Some("one-sec.mp3".to_string()),
             },
+            virtual_ptt: VirtualPttSettings {
+                enabled: true,
+                hotkey: Hotkey {
+                    modifiers: vec![crate::config::HotkeyModifier::Ctrl],
+                    key: "F13".to_string(),
+                    enabled: true,
+                },
+                release_delay_ms: 350,
+            },
         };
         let json = serde_json::to_string(&settings).unwrap();
         let back: LabSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(back, settings);
+    }
+
+    /// ROADMAP-153: профиль без секции `virtual_ptt` (и без полей внутри неё)
+    /// загружается выключенной функцией без назначенной клавиши и со
+    /// стандартной задержкой отпускания — ничего не синтезируется.
+    #[test]
+    fn legacy_deserialize_defaults_virtual_ptt_to_disabled_unassigned() {
+        let empty: LabSettings = serde_json::from_str("{}").unwrap();
+        assert!(!empty.virtual_ptt.enabled);
+        assert!(empty.virtual_ptt.hotkey.key.is_empty());
+        assert!(empty.virtual_ptt.hotkey.modifiers.is_empty());
+        assert!(!empty.virtual_ptt.is_key_assigned());
+        assert_eq!(empty.virtual_ptt.release_delay_ms, 200);
+
+        // Секция есть, поля частично: недостающее поле задержки — дефолт.
+        let partial: LabSettings =
+            serde_json::from_str(r#"{"virtual_ptt":{"enabled":true}}"#).unwrap();
+        assert!(partial.virtual_ptt.enabled);
+        assert!(!partial.virtual_ptt.is_key_assigned());
+        assert_eq!(partial.virtual_ptt.release_delay_ms, 200);
+    }
+
+    /// Задержка отпускания при загрузке зажимается в допустимый диапазон.
+    #[test]
+    fn virtual_ptt_sanitizes_release_delay() {
+        let mut settings = LabSettings::default();
+        settings.virtual_ptt.release_delay_ms = 9999;
+        assert_eq!(
+            settings.clone().sanitized().virtual_ptt.release_delay_ms,
+            2000
+        );
+        settings.virtual_ptt.release_delay_ms = 0;
+        assert_eq!(
+            settings.clone().sanitized().virtual_ptt.release_delay_ms,
+            0
+        );
+        settings.virtual_ptt.release_delay_ms = 123;
+        assert_eq!(settings.sanitized().virtual_ptt.release_delay_ms, 123);
     }
 
     #[test]

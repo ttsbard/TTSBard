@@ -1450,6 +1450,7 @@ pub struct EditorHotkeySettingsDto {
     pub edit_next_incoming: HotkeyDto,
     pub toggle_virtual_mic: HotkeyDto,
     pub toggle_vban: HotkeyDto,
+    pub toggle_virtual_ptt: HotkeyDto,
 }
 
 impl From<EditorHotkeySettings> for EditorHotkeySettingsDto {
@@ -1472,6 +1473,7 @@ impl From<EditorHotkeySettings> for EditorHotkeySettingsDto {
             edit_next_incoming: h.edit_next_incoming.into(),
             toggle_virtual_mic: h.toggle_virtual_mic.into(),
             toggle_vban: h.toggle_vban.into(),
+            toggle_virtual_ptt: h.toggle_virtual_ptt.into(),
         }
     }
 }
@@ -1496,6 +1498,7 @@ impl From<EditorHotkeySettingsDto> for EditorHotkeySettings {
             edit_next_incoming: dto.edit_next_incoming.into(),
             toggle_virtual_mic: dto.toggle_virtual_mic.into(),
             toggle_vban: dto.toggle_vban.into(),
+            toggle_virtual_ptt: dto.toggle_virtual_ptt.into(),
         }
     }
 }
@@ -2070,6 +2073,7 @@ mod tests {
                 volume_percent: 80,
             },
             turn_taking: crate::config::lab::TurnTakingSettings::default(),
+            virtual_ptt: crate::config::lab::VirtualPttSettings::default(),
         };
 
         let logging = LoggingSettingsDto {
@@ -2264,6 +2268,11 @@ mod tests {
                     enabled: false,
                 },
                 toggle_vban: HotkeyDto {
+                    modifiers: vec![],
+                    key: String::new(),
+                    enabled: false,
+                },
+                toggle_virtual_ptt: HotkeyDto {
                     modifiers: vec![],
                     key: String::new(),
                     enabled: false,
@@ -2721,6 +2730,11 @@ mod tests {
                     key: String::new(),
                     enabled: true,
                 },
+                toggle_virtual_ptt: HotkeyDto {
+                    modifiers: vec![],
+                    key: String::new(),
+                    enabled: true,
+                },
             },
         };
 
@@ -2756,6 +2770,7 @@ mod tests {
                 volume_percent: 100,
             },
             turn_taking: crate::config::lab::TurnTakingSettings::default(),
+            virtual_ptt: crate::config::lab::VirtualPttSettings::default(),
         };
 
         AppSettingsDto {

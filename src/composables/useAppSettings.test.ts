@@ -70,7 +70,7 @@ function mockSettings(): AppSettingsDto & { vrchat: VrchatSettingsDto } {
     soundpanel_bindings: [],
     editor: { quick: 'disabled', ai: false, ai_completion: false, autocomplete_enabled: true, number_conversion_enabled: true, spellcheck_enabled: false, spellcheck_source: 'online', editor_height: 200, typing_idle_timeout_ms: 800, typing_enabled: true, default_route: 'everywhere', keep_text_after_send: false, font_family: 'default', font_size_px: 16, homograph_accentor: { enabled: false, accentor_pack_id: null, load_on_start: false } },
     ocr: { enabled: false, model_id: null, capture_target: { type: 'all' } },
-    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 }, turn_taking: { enabled: false, path: null, display_name: null } },
+    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 }, turn_taking: { enabled: false, path: null, display_name: null }, virtual_ptt: { enabled: false, hotkey: { modifiers: [], key: '', enabled: false }, release_delay_ms: 200 } },
     ai: {
       provider: 'openai',
       openai: { api_key: null, use_proxy: false, model: 'gpt-4o-mini' },
@@ -111,6 +111,7 @@ function mockSettings(): AppSettingsDto & { vrchat: VrchatSettingsDto } {
         edit_next_incoming: { modifiers: [], key: '' },
         toggle_virtual_mic: { modifiers: [], key: '' },
         toggle_vban: { modifiers: [], key: '' },
+        toggle_virtual_ptt: { modifiers: [], key: '' },
       },
     },
     vtube_studio: {
@@ -732,6 +733,11 @@ describe('useLabSettings', () => {
         volume_percent: 100,
       },
       turn_taking: { enabled: false, path: null, display_name: null },
+      virtual_ptt: {
+        enabled: false,
+        hotkey: { modifiers: [], key: '', enabled: false },
+        release_delay_ms: 200,
+      },
     })
   })
 })

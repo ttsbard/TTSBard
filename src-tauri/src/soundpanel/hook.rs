@@ -102,6 +102,14 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
         let vk_code = kb_struct.vkCode;
         let message = w_param.0 as u32;
 
+        // ROADMAP-153: синтезированный PTT-ввод проходит насквозь (он должен
+        // дойти до игры/войс-чата), но не обрабатывается самим приложением.
+        // Проверка — самое первое действие, чтобы маркер не попал в
+        // bookkeeping turn-taking, hotkey_recorder, capture и intercept.
+        if crate::virtual_ptt::is_ptt_synthesized(kb_struct.dwExtraInfo) {
+            return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
+        }
+
         // TASK-131: release bookkeeping for the turn-taking one-press latch.
         // Cheap in-memory work with no dispatch — and it must run even while a
         // capture session swallows the key below, so the next press after the
@@ -447,6 +455,18 @@ mod tests {
         }
         assert!(should_bypass_intercept(false, true, 0x70));
         assert!(!should_bypass_intercept(false, true, 0x61));
+    }
+
+    /// ROADMAP-153: маркер синтезированного PTT-ввода распознаётся до любого
+    /// dispatch — тот же предикат, что в начале `soundpanel_keyboard_proc`.
+    #[test]
+    fn ptt_synthesized_marker_is_filtered_before_any_dispatch() {
+        assert!(crate::virtual_ptt::is_ptt_synthesized(
+            crate::virtual_ptt::PTT_EXTRA_INFO
+        ));
+        // Обычный ввод (dwExtraInfo = 0 или постороннее значение) не фильтруется.
+        assert!(!crate::virtual_ptt::is_ptt_synthesized(0));
+        assert!(!crate::virtual_ptt::is_ptt_synthesized(0x1234));
     }
 
     #[test]

@@ -12,9 +12,13 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }))
 vi.mock('@tauri-apps/api/event', () => ({ listen: listenMock }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: openMock }))
 
-import LabPanel from './LabPanel.vue'
+import LabPanel, {
+  LAB_GET_VIRTUAL_PTT_STATE_COMMAND,
+  LAB_SET_VIRTUAL_PTT_HOLD_COMMAND,
+  VIRTUAL_PTT_STATE_EVENT,
+} from './LabPanel.vue'
 import { APP_SETTINGS_KEY, type AppSettingsContext, type AppSettingsDto } from '../types/settings'
-import type { LabSettingsDto } from '../types/settings'
+import type { LabSettingsDto, VirtualPttSettingsDto, VirtualPttStateDto } from '../types/settings'
 import {
   LAB_PICK_SOUND_COMMAND,
   LAB_PREVIEW_SOUND_COMMAND,
@@ -30,9 +34,22 @@ import {
 const mounted: Array<{ unmount(): void }> = []
 const listeners = new Map<string, (event: { payload: unknown }) => void>()
 
+/** PTT-секция по умолчанию: выключена, клавиши нет, задержка 200 мс. */
+function pttSettings(
+  overrides: Partial<VirtualPttSettingsDto> = {},
+): VirtualPttSettingsDto {
+  return {
+    enabled: false,
+    hotkey: { modifiers: [], key: '', enabled: false },
+    release_delay_ms: 200,
+    ...overrides,
+  }
+}
+
 function labSettings(
   overrides: Partial<LabSettingsDto['background_input']> = {},
   turnTaking: Partial<LabSettingsDto['turn_taking']> = {},
+  virtualPtt: Partial<VirtualPttSettingsDto> = {},
 ): LabSettingsDto {
   return {
     background_input: {
@@ -47,6 +64,7 @@ function labSettings(
       display_name: null,
       ...turnTaking,
     },
+    virtual_ptt: pttSettings(virtualPtt),
   }
 }
 
@@ -144,6 +162,7 @@ beforeEach(() => {
   listeners.clear()
   invokeMock.mockImplementation(async (command: string) => {
     if (command === 'get_intercept_settings') return interceptSettings()
+    if (command === LAB_GET_VIRTUAL_PTT_STATE_COMMAND) return pttSettings()
     return undefined
   })
   openMock.mockResolvedValue(null)
@@ -876,5 +895,405 @@ describe('LabPanel', () => {
     })
     const route = turnTakingRoot(host).querySelector<HTMLElement>('[data-lab-route="turn-taking"]')
     expect(route?.textContent?.trim()).toBe('The signal uses the same audio outputs as speech.')
+  })
+
+  // ── Push-to-Talk (ROADMAP-153) ──
+
+  function pttRoot(host: HTMLElement): HTMLElement {
+    const root = host.querySelector<HTMLElement>('[data-lab-section="virtual-ptt"]')
+    expect(root, 'virtual-ptt section').not.toBeNull()
+    return root as HTMLElement
+  }
+
+  function pttControls(host: HTMLElement): HTMLElement {
+    const root = pttRoot(host).querySelector<HTMLElement>('[data-lab-ptt-controls]')
+    expect(root, 'ptt controls').not.toBeNull()
+    return root as HTMLElement
+  }
+
+  /** Состояние контроллера: тест управляет им вручную событием, как
+   * настоящий backend. */
+  function emitPttState(state: Partial<VirtualPttStateDto>) {
+    listeners.get(VIRTUAL_PTT_STATE_EVENT)?.({
+      payload: {
+        enabled: false,
+        key_configured: false,
+        pressed: false,
+        manual_hold: false,
+        active_sources: 0,
+        release_pending: false,
+        release_delay_ms: 200,
+        unreleased_keys: false,
+        last_error: null,
+        ...state,
+      },
+    })
+  }
+
+  it('renders the virtual-ptt section disabled and unassigned by default', async () => {
+    const { host } = await mountPanel(labSettings())
+    const root = pttRoot(host)
+    expect(root.querySelector<HTMLInputElement>('[data-lab-ptt-controls] .ui-choice-input')?.checked).toBe(false)
+    expect(root.querySelector<HTMLElement>('[data-lab-ptt-key-field]')?.textContent?.trim()).toBe('No key assigned')
+    // Очистка недоступна без назначенной клавиши, как и запись при скрытой панели.
+    expect(root.querySelector<HTMLButtonElement>('button[aria-label="Clear the key"]')?.disabled).toBe(true)
+    expect(root.querySelector<HTMLInputElement>('#lab-ptt-delay')?.value).toBe('200')
+    expect(saveCalls()).toHaveLength(0)
+  })
+
+  it('shows the main-window toggle_virtual_ptt assignment as keys', async () => {
+    const { host } = await mountPanel(labSettings(), {
+      hotkeys: {
+        no_focus_capture: { modifiers: ['ctrl', 'shift'], key: 'F8', enabled: true },
+        editor: {
+          toggle_virtual_ptt: { modifiers: ['ctrl'], key: 'P', enabled: true },
+        },
+      } as AppSettingsDto['hotkeys'],
+    })
+    const group = pttRoot(host).querySelector<HTMLElement>('[data-lab-assignment="ptt-local-hotkeys"]')
+    expect([...group!.querySelectorAll<HTMLElement>('.lab-key')].map(el => el.textContent)).toEqual([
+      'Ctrl',
+      'P',
+    ])
+    expect(group?.textContent).not.toContain('Disabled')
+
+    // Выключенное сочетание показывается приглушённым с пометкой.
+    const { host: offHost } = await mountPanel(labSettings(), {
+      hotkeys: {
+        no_focus_capture: { modifiers: ['ctrl', 'shift'], key: 'F8', enabled: true },
+        editor: {
+          toggle_virtual_ptt: { modifiers: ['ctrl'], key: 'P', enabled: false },
+        },
+      } as AppSettingsDto['hotkeys'],
+    })
+    const offGroup = offHost.querySelector<HTMLElement>('[data-lab-assignment="ptt-local-hotkeys"]')
+    expect(offGroup?.querySelector('.lab-keys')?.classList.contains('lab-keys--disabled')).toBe(true)
+    expect(offGroup?.textContent).toContain('Disabled')
+  })
+
+  it('saves the virtual-ptt switch and keeps the other Lab sections intact', async () => {
+    const { host } = await mountPanel(labSettings({}, {
+      enabled: true,
+      path: 'sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav',
+      display_name: 'one-sec.mp3',
+    }, { hotkey: { modifiers: ['ctrl'], key: 'F13', enabled: true } }))
+    pttControls(host).querySelector<HTMLInputElement>('input[type=checkbox]')?.click()
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    const payload = saveCalls()[0][1].settings
+    // Секция virtual_ptt уходит в payload целиком: включение при сохранённой комбинации.
+    expect(payload.virtual_ptt.enabled).toBe(true)
+    expect(payload.virtual_ptt.hotkey.key).toBe('F13')
+    expect(payload.virtual_ptt.release_delay_ms).toBe(200)
+    // Остальные секции не тронуты.
+    expect(payload.background_input).toEqual(labSettings().background_input)
+    expect(payload.turn_taking.enabled).toBe(true)
+    expect(payload.turn_taking.path).toBe('sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav')
+  })
+
+  it('carries the virtual-ptt section through a cue edit before the settings event', async () => {
+    // Регрессия строителей committed: правка сигнала не должна терять
+    // (и тем более обнулять) секцию virtual_ptt в payload.
+    const { host } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: ['alt'], key: 'F14', enabled: true },
+      release_delay_ms: 350,
+    }))
+    cueRoot(host, 'ready').querySelector<HTMLInputElement>('input[type=checkbox]')?.click()
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.virtual_ptt).toEqual(pttSettings({
+      enabled: true,
+      hotkey: { modifiers: ['alt'], key: 'F14', enabled: true },
+      release_delay_ms: 350,
+    }))
+  })
+
+  it('saves the release delay on change, clamped, with a local draft on input', async () => {
+    const { host } = await mountPanel(labSettings())
+    const delay = pttRoot(host).querySelector<HTMLInputElement>('#lab-ptt-delay')
+    expect(delay?.value).toBe('200')
+    // Черновик на input: без IPC.
+    delay!.value = '450'
+    delay!.dispatchEvent(new Event('input'))
+    await flush()
+    expect(saveCalls()).toHaveLength(0)
+    delay!.dispatchEvent(new Event('change'))
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.virtual_ptt.release_delay_ms).toBe(450)
+    // Выход за верхнюю границу зажимается до 2000.
+    delay!.value = '5000'
+    delay!.dispatchEvent(new Event('input'))
+    delay!.dispatchEvent(new Event('change'))
+    await flush()
+    expect(saveCalls()).toHaveLength(2)
+    expect(saveCalls()[1][1].settings.virtual_ptt.release_delay_ms).toBe(2000)
+    // Отрицательное значение зажимается до нуля.
+    delay!.value = '-20'
+    delay!.dispatchEvent(new Event('input'))
+    delay!.dispatchEvent(new Event('change'))
+    await flush()
+    expect(saveCalls()).toHaveLength(3)
+    expect(saveCalls()[2][1].settings.virtual_ptt.release_delay_ms).toBe(0)
+  })
+
+  it('records the PTT key through the DOM fallback and saves it', async () => {
+    // Хук недоступен: nативная запись даёт 'fallback', сеанс продолжается
+    // DOM-фолбэком с общим флагом записи.
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_intercept_settings') return interceptSettings()
+      if (command === LAB_GET_VIRTUAL_PTT_STATE_COMMAND) return pttSettings()
+      if (command === 'start_hotkey_recording') return { id: null, hook_available: false }
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings())
+    pttControls(host).querySelector<HTMLButtonElement>('button[aria-label="Record the PTT key"]')?.click()
+    await flush()
+    // DOM-фолбэк: флаг записи поднят, глобальные хоткеи не трогаются
+    // (комбинация editor-хранимая).
+    expect(invokeMock).toHaveBeenCalledWith('set_hotkey_recording', { recording: true })
+    expect(invokeMock).not.toHaveBeenCalledWith('unregister_hotkeys')
+
+    // Ctrl+F13: preview на keydown, сохранение на keyup главной клавиши.
+    document.dispatchEvent(new KeyboardEvent('keydown', { code: 'F13', ctrlKey: true, bubbles: true }))
+    document.dispatchEvent(new KeyboardEvent('keyup', { code: 'F13', ctrlKey: true, bubbles: true }))
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.virtual_ptt.hotkey).toEqual({
+      modifiers: ['ctrl'],
+      key: 'F13',
+      enabled: true,
+    })
+    // Флаг записи снят после завершения сеанса.
+    expect(invokeMock).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+  })
+
+  it('records the PTT key from the key field button itself', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_intercept_settings') return interceptSettings()
+      if (command === LAB_GET_VIRTUAL_PTT_STATE_COMMAND) return pttSettings()
+      if (command === 'start_hotkey_recording') return { id: null, hook_available: false }
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings())
+    pttControls(host).querySelector<HTMLButtonElement>('[data-lab-ptt-key-field]')?.click()
+    await flush()
+    document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyX', altKey: true, bubbles: true }))
+    document.dispatchEvent(new KeyboardEvent('keyup', { code: 'KeyX', altKey: true, bubbles: true }))
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.virtual_ptt.hotkey).toEqual({
+      modifiers: ['alt'],
+      key: 'X',
+      enabled: true,
+    })
+  })
+
+  it('clears the PTT key through the dedicated control', async () => {
+    const { host } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: ['shift'], key: 'F15', enabled: true },
+    }))
+    const clear = pttControls(host).querySelector<HTMLButtonElement>('button[aria-label="Clear the key"]')
+    expect(clear?.disabled).toBe(false)
+    clear?.click()
+    await flush()
+    expect(saveCalls()).toHaveLength(1)
+    expect(saveCalls()[0][1].settings.virtual_ptt.hotkey).toEqual({
+      modifiers: [],
+      key: '',
+      enabled: false,
+    })
+    expect(saveCalls()[0][1].settings.virtual_ptt.enabled).toBe(true)
+    // Поле возвращается к «Клавиша не назначена», очистка снова недоступна.
+    expect(pttControls(host).querySelector<HTMLElement>('[data-lab-ptt-key-field]')?.textContent?.trim()).toBe('No key assigned')
+    expect(pttControls(host).querySelector<HTMLButtonElement>('button[aria-label="Clear the key"]')?.disabled).toBe(true)
+  })
+
+  it('toggles the manual hold and reflects the controller state', async () => {
+    const { host } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    // Состояние приходит событием и при скрытой панели тоже.
+    expect(invokeMock).toHaveBeenCalledWith(LAB_GET_VIRTUAL_PTT_STATE_COMMAND)
+    const stateLine = pttRoot(host).querySelector<HTMLElement>('[data-lab-ptt-state]')
+    expect(stateLine?.textContent?.trim()).toBe('Key released')
+    const holdBtn = pttRoot(host).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    expect(holdBtn?.disabled).toBe(false)
+    holdBtn?.click()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledWith(LAB_SET_VIRTUAL_PTT_HOLD_COMMAND, { hold: true })
+    // Backend подтвердил удержание событием состояния.
+    emitPttState({ enabled: true, key_configured: true, manual_hold: true, pressed: true })
+    await flush()
+    expect(holdBtn?.getAttribute('aria-pressed')).toBe('true')
+    expect(holdBtn?.classList.contains('lab-ptt-hold-btn--active')).toBe(true)
+    expect(stateLine?.textContent?.trim()).toBe('Key held down')
+    // Повторное нажатие снимает удержание.
+    holdBtn?.click()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledWith(LAB_SET_VIRTUAL_PTT_HOLD_COMMAND, { hold: false })
+  })
+
+  it('disables the manual hold without the mode or the key and localizes refusals', async () => {
+    // Режим выключен: тоггл недоступен.
+    const { host } = await mountPanel(labSettings({}, {}, {
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    const holdBtn = pttRoot(host).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    expect(holdBtn?.disabled).toBe(true)
+
+    // Режим включён, клавиши нет: тоже недоступен.
+    const { host: enabledHost } = await mountPanel(labSettings({}, {}, { enabled: true }))
+    const enabledBtn = pttRoot(enabledHost).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    expect(enabledBtn?.disabled).toBe(true)
+
+    // Отказ backend'а при рассинхронизации (клавишу убрали между кликом и
+    // командой) локализуется стабильным кодом без raw-текста.
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'get_intercept_settings') return interceptSettings()
+      if (command === LAB_GET_VIRTUAL_PTT_STATE_COMMAND) return pttSettings({ enabled: true })
+      if (command === LAB_SET_VIRTUAL_PTT_HOLD_COMMAND) throw 'virtual_ptt_no_key'
+      return undefined
+    })
+    const { host: readyHost } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    const readyBtn = pttRoot(readyHost).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    expect(readyBtn?.disabled).toBe(false)
+    readyBtn?.click()
+    await flush()
+    const notice = readyHost.querySelector<HTMLElement>('.ui-notice')
+    expect(notice?.textContent).toContain('no PTT key is assigned')
+    expect(notice?.textContent).not.toContain('virtual_ptt_no_key')
+  })
+
+  it('keeps the hold button available for release while a hold survives', async () => {
+    // Страховка review-110 №4: если ручное удержание ещё активно (рассинхрон
+    // после выключения режима или снятия клавиши), кнопка отпускает его,
+    // а не блокируется выключенным режимом.
+    const { host } = await mountPanel(labSettings({}, {}, {
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    emitPttState({ enabled: false, key_configured: false, manual_hold: true, pressed: true })
+    await flush()
+    const holdBtn = pttRoot(host).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    expect(holdBtn?.disabled).toBe(false)
+    expect(holdBtn?.getAttribute('aria-pressed')).toBe('true')
+    holdBtn?.click()
+    await flush()
+    expect(invokeMock).toHaveBeenCalledWith(LAB_SET_VIRTUAL_PTT_HOLD_COMMAND, { hold: false })
+  })
+
+  it('reflects the backend release when the mode is switched off while held', async () => {
+    // Выключение из Lab или локальным хоткеем: backend снимает ручное
+    // удержание и отпускает клавишу; события состояния и settings-changed
+    // возвращают кнопку в неактивное и недоступное состояние.
+    const { host, settings } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    emitPttState({ enabled: true, key_configured: true, manual_hold: true, pressed: true })
+    await flush()
+    const holdBtn = pttRoot(host).querySelector<HTMLButtonElement>('[data-lab-ptt-hold] button')
+    const stateLine = pttRoot(host).querySelector<HTMLElement>('[data-lab-ptt-state]')
+    expect(holdBtn?.classList.contains('lab-ptt-hold-btn--active')).toBe(true)
+    expect(stateLine?.textContent?.trim()).toBe('Key held down')
+
+    // settings-changed после выключения плюс событие состояния: удержание
+    // снято, клавиша отпущена.
+    settings.value = {
+      ...settings.value,
+      lab: labSettings({}, {}, {
+        enabled: false,
+        hotkey: { modifiers: [], key: 'F13', enabled: true },
+      }),
+    } as AppSettingsDto
+    emitPttState({ enabled: false, key_configured: true, manual_hold: false, pressed: false })
+    await flush()
+    expect(holdBtn?.classList.contains('lab-ptt-hold-btn--active')).toBe(false)
+    expect(holdBtn?.getAttribute('aria-pressed')).toBe('false')
+    expect(holdBtn?.disabled).toBe(true)
+    expect(stateLine?.textContent?.trim()).toBe('Key released')
+  })
+
+  it('shows the last SendInput failure from the state event and clears it on recovery', async () => {
+    const { host } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    emitPttState({
+      enabled: true,
+      key_configured: true,
+      pressed: false,
+      last_error: 'PTT: SendInput delivered 1 of 2 events (the target window may run with elevated rights)',
+    })
+    await flush()
+    const errorLine = pttRoot(host).querySelector<HTMLElement>('[data-lab-ptt-error]')
+    expect(errorLine?.textContent).toContain('the target window may run with elevated rights')
+    // Успешное нажатие очищает ошибку: строка исчезает.
+    emitPttState({ enabled: true, key_configured: true, pressed: true, last_error: null })
+    await flush()
+    expect(pttRoot(host).querySelector('[data-lab-ptt-error]')).toBeNull()
+  })
+
+  it('warns about the indeterminate key state even without last_error and clears it on recovery', async () => {
+    // Review-110 №5: частично доставленный батч отпускания оставляет долг
+    // неотпущенных клавиш; предупреждение показывается и без last_error.
+    const { host } = await mountPanel(labSettings({}, {}, {
+      enabled: true,
+      hotkey: { modifiers: [], key: 'F13', enabled: true },
+    }))
+    emitPttState({ enabled: true, key_configured: true, pressed: false, unreleased_keys: true })
+    await flush()
+    const warning = pttRoot(host).querySelector<HTMLElement>('[data-lab-ptt-warning]')
+    expect(warning).not.toBeNull()
+    expect(warning?.textContent).toContain('The key may remain down in the system')
+    // last_error отсутствует — строка ошибки не показывается, предупреждение самостоятельное.
+    expect(pttRoot(host).querySelector('[data-lab-ptt-error]')).toBeNull()
+
+    // Ошибка и долг одновременно: обе строки видны.
+    emitPttState({
+      enabled: true,
+      key_configured: true,
+      unreleased_keys: true,
+      last_error: 'PTT: SendInput delivered 1 of 2 events (the target window may run with elevated rights)',
+    })
+    await flush()
+    expect(pttRoot(host).querySelector('[data-lab-ptt-error]')).not.toBeNull()
+    expect(pttRoot(host).querySelector('[data-lab-ptt-warning]')).not.toBeNull()
+
+    // Подтверждённое отпускание снимает долг: предупреждение исчезает,
+    // сохранённая ошибка остаётся, пока успешное нажатие её не очистит.
+    emitPttState({
+      enabled: true,
+      key_configured: true,
+      unreleased_keys: false,
+      last_error: 'PTT: SendInput delivered 1 of 2 events (the target window may run with elevated rights)',
+    })
+    await flush()
+    expect(pttRoot(host).querySelector('[data-lab-ptt-warning]')).toBeNull()
+    expect(pttRoot(host).querySelector('[data-lab-ptt-error]')).not.toBeNull()
+  })
+
+  it('rolls the delay draft back to the confirmed value when the save fails', async () => {
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === SAVE_LAB_SETTINGS_COMMAND) throw 'ipc down'
+      if (command === 'get_intercept_settings') return interceptSettings()
+      if (command === LAB_GET_VIRTUAL_PTT_STATE_COMMAND) return pttSettings()
+      return undefined
+    })
+    const { host } = await mountPanel(labSettings())
+    const delay = pttRoot(host).querySelector<HTMLInputElement>('#lab-ptt-delay')
+    delay!.value = '700'
+    delay!.dispatchEvent(new Event('input'))
+    delay!.dispatchEvent(new Event('change'))
+    await flush()
+    expect(host.querySelector<HTMLElement>('.ui-notice')?.textContent).toContain('Failed to save Lab settings')
+    // Черновик сброшен, поле возвращается к подтверждённым 200 мс.
+    expect(delay!.value).toBe('200')
   })
 })

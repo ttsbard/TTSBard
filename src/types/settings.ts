@@ -42,6 +42,7 @@ export interface EditorHotkeySettingsDto {
   edit_next_incoming: HotkeyDto
   toggle_virtual_mic: HotkeyDto
   toggle_vban: HotkeyDto
+  toggle_virtual_ptt: HotkeyDto
 }
 
 export interface HotkeySettingsDto {
@@ -707,12 +708,68 @@ export interface LabTurnTakingSettingsDto {
 }
 
 /**
+ * Experimental Push-to-Talk emulation (ROADMAP-153): the backend holds a
+ * user-assigned key or combination while combat audio plays. Off by default
+ * with no key assigned — legacy profiles without the section load with these
+ * defaults and nothing is synthesized until the user opts in.
+ */
+export interface VirtualPttSettingsDto {
+  enabled: boolean
+  /**
+   * The PTT key or combination, stored like every other hotkey. Single keys
+   * (including F13–F24, CapsLock, Right Alt, NumPad) are allowed without
+   * modifiers. Unlike the `hotkeys.*` bindings this section serializes the
+   * nested `enabled` flag unconditionally; it plays no role here — the
+   * section switch plus a non-empty key decide whether PTT holds.
+   */
+  hotkey: {
+    modifiers: HotkeyModifier[]
+    key: string
+    enabled: boolean
+  }
+  /** Release delay after the last combat source ends, in milliseconds (0–2000). */
+  release_delay_ms: number
+}
+
+/**
  * Lab panel settings (TASK-130). Modular by design: future experiments add
  * their own subsection next to `background_input` without touching it.
  */
 export interface LabSettingsDto {
   background_input: LabBackgroundInputSettingsDto
   turn_taking: LabTurnTakingSettingsDto
+  virtual_ptt: VirtualPttSettingsDto
+}
+
+/**
+ * Runtime snapshot of the virtual PTT controller (ROADMAP-153), pushed with
+ * the `virtual-ptt://state` event and returned by `lab_get_virtual_ptt_state`.
+ */
+export interface VirtualPttStateDto {
+  /** The feature switch (`lab.virtual_ptt.enabled`). */
+  enabled: boolean
+  /** A non-empty, resolvable PTT key is configured. */
+  key_configured: boolean
+  /** The combination is currently held down. */
+  pressed: boolean
+  /** The Lab manual toggle holds PTT. */
+  manual_hold: boolean
+  /** Number of active combat sources (`PttLease` holders). */
+  active_sources: number
+  /** A release timer is counting down the configured delay. */
+  release_pending: boolean
+  /** Configured release delay, in milliseconds. */
+  release_delay_ms: number
+  /**
+   * Keys of a previously sent combination may still be down in the OS: a
+   * `SendInput` batch was delivered only partially and the bounded retries
+   * (final one at shutdown) have not confirmed a release yet. While set, the
+   * OS key state is indeterminate — the UI shows a warning even without
+   * `last_error`, and a confirmed release clears it.
+   */
+  unreleased_keys: boolean
+  /** Last `SendInput` failure, cleared by the next successful press. */
+  last_error: string | null
 }
 
 // ============================================================================

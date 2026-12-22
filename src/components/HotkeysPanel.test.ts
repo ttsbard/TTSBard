@@ -380,14 +380,31 @@ describe('HotkeysPanel per-hotkey enable switch', () => {
     expect(turnTaking.querySelector('.hotkey-value')?.classList.contains('disabled')).toBe(true)
   })
 
+  it('places turn_taking_local after toggle_vban under the single main-window subgroup separator', async () => {
+    const { getRow } = await mountHotkeysPanel()
+    const vban = getRow('toggle_vban')!
+    const turnTakingLocal = getRow('turn_taking_local')!
+    const ptt = getRow('toggle_virtual_ptt')!
+    // Порядок: сразу после toggle_vban, перед PTT-тогглом — две последние
+    // строки группы основного окна под одной чертой.
+    expect(turnTakingLocal.previousElementSibling).toBe(vban)
+    expect(turnTakingLocal.nextElementSibling).toBe(ptt)
+    // Единственный разделитель подгруппы остаётся на строке turn_taking_local.
+    expect(turnTakingLocal.classList.contains('hotkey-subgroup')).toBe(true)
+    expect(vban.classList.contains('hotkey-subgroup')).toBe(false)
+    expect(ptt.classList.contains('hotkey-subgroup')).toBe(false)
+    expect(turnTakingLocal.parentElement!.querySelectorAll('.hotkey-subgroup')).toHaveLength(1)
+  })
+
   it('renders one accessible toggle per hotkey row', async () => {
     const { container } = await mountHotkeysPanel()
     const toggles = container.querySelectorAll('.toggle-switch input')
 
-    expect(toggles).toHaveLength(26)
+    expect(toggles).toHaveLength(27)
     expect(container.querySelectorAll('input[data-hotkey="no_focus_capture"]')).toHaveLength(1)
     expect(container.querySelectorAll('input[data-hotkey="turn_taking"]')).toHaveLength(1)
     expect(container.querySelectorAll('input[data-hotkey="turn_taking_local"]')).toHaveLength(1)
+    expect(container.querySelectorAll('input[data-hotkey="toggle_virtual_ptt"]')).toHaveLength(1)
     for (const toggle of Array.from(toggles)) {
       expect(toggle.getAttribute('aria-label')).toBeTruthy()
     }
@@ -1441,6 +1458,56 @@ describe('HotkeysPanel ROADMAP-152 rules and legacy unknown keys', () => {
     expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey', {
       name: 'toggle_minimal_mode',
       hotkey: { modifiers: ['ctrl'], key: 'K', enabled: true },
+    })
+  })
+
+  /// ROADMAP-153: строка тоггла PTT живёт в группе «Основного окна», но
+  /// сохраняется по editor-пути; правило печатных клавиш локальных действий
+  /// действует и для неё.
+  it('renders the virtual PTT row as a main-window-local action saved through the editor command', async () => {
+    const bus = setupNativeRecorderMock()
+    const { getRow, getErrorMessage, mockedInvoke } = await mountHotkeysPanel()
+    let nextId = 500
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
+      return undefined
+    })
+
+    const row = getRow('toggle_virtual_ptt')
+    expect(row).not.toBeNull()
+    expect(row!.textContent).toContain('Toggle the virtual Push-to-Talk')
+
+    // Bare printable key: rejected by the main-window-local rule before any IPC.
+    const recordBtn = row!.querySelector('.record-btn') as HTMLButtonElement
+    recordBtn.click()
+    await flushAsync()
+    bus.emit({
+      kind: 'completed',
+      session: nextId,
+      combo: {
+        modifiers: { ctrl: false, alt: false, shift: true, win: false },
+        key: { name: 'P', vk: 80, extended: false },
+      },
+    })
+    await flushAsync()
+    expect(mockedInvoke).not.toHaveBeenCalledWith('set_editor_hotkey', expect.anything())
+    expect(getErrorMessage()?.classList.contains('warning')).toBe(true)
+
+    // Alt+P is free of stored bindings and accepted through the editor path.
+    recordBtn.click()
+    await flushAsync()
+    bus.emit({
+      kind: 'completed',
+      session: nextId,
+      combo: {
+        modifiers: { ctrl: false, alt: true, shift: false, win: false },
+        key: { name: 'P', vk: 80, extended: false },
+      },
+    })
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('set_editor_hotkey', {
+      actionId: 'toggle_virtual_ptt',
+      hotkey: { modifiers: ['alt'], key: 'P', enabled: true },
     })
   })
 })

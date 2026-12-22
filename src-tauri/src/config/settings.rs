@@ -2712,6 +2712,22 @@ impl SettingsManager {
         &self,
         update: impl FnOnce(&mut AppSettings) -> Result<()>,
     ) -> Result<()> {
+        self.update_settings_atomically_after(update, |_| {})
+    }
+
+    /// [`Self::update_settings_atomically`] with a post-commit hook: after the
+    /// disk write and the cache refresh succeeded, `after_commit` runs while
+    /// the shared config writer lock is still held. Side effects ordered here
+    /// (applying a controller, deleting a storage file the new state freed)
+    /// are serialized with every concurrent settings transaction — they can
+    /// never interleave with another read-modify-write and so always follow
+    /// the persisted-save order (ревью-110 №1). A failing `update` still skips
+    /// the hook.
+    fn update_settings_atomically_after(
+        &self,
+        update: impl FnOnce(&mut AppSettings) -> Result<()>,
+        after_commit: impl FnOnce(&AppSettings),
+    ) -> Result<()> {
         let path = self.settings_path();
         let _guard = persistence::config_write_lock().lock();
 
@@ -2727,7 +2743,9 @@ impl SettingsManager {
             serde_json::to_string_pretty(&settings).context("Failed to serialize settings")?;
         persistence::write_json_atomically(&path, &content)
             .context("Failed to write settings file")?;
-        *self.cache.write() = settings;
+        *self.cache.write() = settings.clone();
+
+        after_commit(&settings);
 
         Ok(())
     }
@@ -3464,6 +3482,48 @@ impl SettingsManager {
             app_settings.lab = settings.sanitized();
             Ok(())
         })
+    }
+
+    /// One read → mutate → persist → refresh-cache transaction scoped to the
+    /// Lab section (ревью-110 №1). The stored section is read from the
+    /// settings file *inside* the transaction — never from a snapshot taken
+    /// before it — and the closure changes only the fields it owns on that
+    /// fresh copy. Overlapping Lab commands therefore cannot resurrect each
+    /// other's older state: a delayed volume save never restores a sound
+    /// selection another command has already replaced and deleted.
+    ///
+    /// `after_commit` runs once the disk write and the cache refresh
+    /// succeeded, still under the shared config writer lock — see
+    /// [`Self::update_settings_atomically_after`]. Ordered there, the
+    /// controller applies and the freed managed copies are deleted exactly in
+    /// persisted-save order, and a same-file re-pick never loses its copy to
+    /// a concurrent deletion (the pick's copy lands inside the same
+    /// transaction, so a deletion can never fall between its file write and
+    /// its settings write).
+    ///
+    /// The closure may veto by returning an error: nothing is persisted, the
+    /// hook does not run. Returns the sanitized section exactly as persisted.
+    pub fn update_lab_settings<A>(
+        &self,
+        update: impl FnOnce(&mut crate::config::LabSettings) -> Result<()>,
+        after_commit: A,
+    ) -> Result<crate::config::LabSettings>
+    where
+        A: FnOnce(&crate::config::LabSettings),
+    {
+        let mut saved = None;
+        self.update_settings_atomically_after(
+            |app_settings| {
+                let mut lab = std::mem::take(&mut app_settings.lab);
+                update(&mut lab)?;
+                lab = lab.sanitized();
+                saved = Some(lab.clone());
+                app_settings.lab = lab;
+                Ok(())
+            },
+            move |app_settings| after_commit(&app_settings.lab),
+        )?;
+        Ok(saved.expect("update_lab_settings: transaction succeeded"))
     }
 
     // ========== Logging Settings ==========
@@ -9480,6 +9540,7 @@ mod tests {
                 path: Some("sounds/background-input/turn-taking-1a2b3c4d5e6f7a8b.wav".to_string()),
                 display_name: Some("one-sec.mp3".to_string()),
             },
+            virtual_ptt: crate::config::lab::VirtualPttSettings::default(),
         };
         manager.set_lab_settings(desired.clone()).unwrap();
 
@@ -9494,6 +9555,161 @@ mod tests {
         assert_eq!(disk.lab, desired, "cache and disk must agree");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ревью-110 №1: `update_lab_settings` читает секцию внутри транзакции и
+    /// меняет только поля замыкания — остальной Lab (выделения звуков,
+    /// громкость, комбинация) остаётся как сохранён, а after_commit видит
+    /// ровно то, что пережило санитизацию, уже после обновления кэша.
+    #[test]
+    fn update_lab_settings_changes_only_closure_fields_and_hook_sees_persisted_section() {
+        let dir = lab_txn_tmp_dir("update-lab-basics");
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let mut seed = crate::config::LabSettings::default();
+        seed.background_input.ready.path = Some(r"D:\Sounds\legacy.wav".to_string());
+        seed.background_input.volume_percent = 55;
+        seed.virtual_ptt.enabled = false;
+        manager.set_lab_settings(seed).unwrap();
+
+        let hook_saw = std::sync::Mutex::new(None);
+        let saved = manager
+            .update_lab_settings(
+                |lab| {
+                    // Узкое тело set_lab_virtual_ptt_enabled: меняется только
+                    // переключатель; устаревший снимок остального Lab не
+                    // участвует по построению.
+                    lab.virtual_ptt.enabled = true;
+                    lab.virtual_ptt.release_delay_ms = 9999;
+                    Ok(())
+                },
+                |persisted| {
+                    *hook_saw.lock().unwrap() = Some(persisted.clone());
+                    // Кэш уже обновлён: after_commit видит свою запись.
+                    assert_eq!(manager.load().unwrap().lab.virtual_ptt.enabled, true);
+                },
+            )
+            .unwrap();
+
+        assert!(saved.virtual_ptt.enabled);
+        assert_eq!(
+            saved.virtual_ptt.release_delay_ms, 2000,
+            "the persisted section is sanitized before the hook"
+        );
+        assert_eq!(
+            saved.background_input.ready.path.as_deref(),
+            Some(r"D:\Sounds\legacy.wav"),
+            "the selection is untouched by the narrow change"
+        );
+        assert_eq!(saved.background_input.volume_percent, 55);
+        let hook_saw = hook_saw.into_inner().unwrap().expect("hook ran once");
+        assert_eq!(hook_saw, saved);
+
+        let disk: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk.lab, saved, "cache, hook and disk must agree");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ревью-110 №1: after_commit выполняется, пока общий замок записи
+    /// конфигурации ещё удержан транзакцией — попутные эффекты (применение
+    /// контроллера, удаление копий) сериализованы с любыми параллельными
+    /// сохранениями и идут в порядке фиксации.
+    #[test]
+    fn update_lab_settings_after_commit_runs_while_config_lock_is_held() {
+        let dir = lab_txn_tmp_dir("update-lab-hook-lock");
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let hook = std::thread::spawn(move || {
+            manager
+                .update_lab_settings(
+                    |lab| {
+                        lab.virtual_ptt.enabled = true;
+                        Ok(())
+                    },
+                    |_persisted| {
+                        let _ = entered_tx.send(());
+                        release_rx
+                            .recv_timeout(std::time::Duration::from_secs(5))
+                            .expect("test thread releases the hook");
+                    },
+                )
+                .expect("transaction succeeds");
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("hook entered");
+        // Замок ещё удержан транзакцией: сторонний писатель не может войти.
+        let concurrent = persistence::config_write_lock().try_lock();
+        assert!(
+            concurrent.is_err(),
+            "after_commit must run while the config writer lock is still held"
+        );
+        release_tx.send(()).expect("release the hook");
+        hook.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Отказ замыкания ветоирует транзакцию: ни диск, ни кэш не меняются,
+    /// after_commit не запускается.
+    #[test]
+    fn update_lab_settings_veto_skips_persist_and_hook() {
+        let dir = lab_txn_tmp_dir("update-lab-veto");
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let mut seed = crate::config::LabSettings::default();
+        seed.background_input.volume_percent = 40;
+        manager.set_lab_settings(seed).unwrap();
+
+        let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_flag = std::sync::Arc::clone(&hook_ran);
+        let veto = manager
+            .update_lab_settings(
+                |lab| {
+                    lab.background_input.volume_percent = 90;
+                    Err(anyhow::anyhow!("vetoed"))
+                },
+                move |_persisted| {
+                    hook_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                },
+            )
+            .expect_err("the closure veto must surface");
+        assert!(veto.to_string().contains("vetoed"));
+
+        let after = manager.load().unwrap().lab;
+        assert_eq!(
+            after.background_input.volume_percent, 40,
+            "a vetoed transaction must not touch the stored volume"
+        );
+        let disk: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk.lab.background_input.volume_percent, 40);
+        assert!(
+            !hook_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "the hook must not run for a vetoed transaction"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Уникальный временный config-каталог для транзакционных тестов Lab.
+    fn lab_txn_tmp_dir(name: &str) -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ttsbard-lab-txn-{name}-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
     }
 
     // ==================== Editor font tests ====================

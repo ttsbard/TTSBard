@@ -112,6 +112,7 @@ function mockSettings(): AppSettingsDto {
         edit_next_incoming: { modifiers: [], key: '' },
         toggle_virtual_mic: { modifiers: [], key: '' },
         toggle_vban: { modifiers: [], key: '' },
+        toggle_virtual_ptt: { modifiers: [], key: '' },
       },
     },
     vtube_studio: {
@@ -122,7 +123,7 @@ function mockSettings(): AppSettingsDto {
       typingAction: { outputMode: 'Event', parameterName: 'TTSBardTyping', startHotkeyId: '', stopHotkeyId: '', startHotkeyName: '', stopHotkeyName: '', itemFileName: '', itemType: '' },
     },
     vrchat: { enabled: false, start_on_boot: false, host: '127.0.0.1', port: 9000 },
-    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 }, turn_taking: { enabled: false, path: null, display_name: null } },
+    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 }, turn_taking: { enabled: false, path: null, display_name: null }, virtual_ptt: { enabled: false, hotkey: { modifiers: [], key: '', enabled: false }, release_delay_ms: 200 } },
   }
 }
 

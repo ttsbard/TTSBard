@@ -24,7 +24,7 @@ pub use hotkeys::{
 };
 pub use lab::{
     is_managed_sound_path, managed_sound_file_name, LabSettings, LabSoundCue, TurnTakingSettings,
-    MANAGED_SOUNDS_DIR,
+    VirtualPttSettings, MANAGED_SOUNDS_DIR,
 };
 pub use persistence::{backup_json_copy, config_write_lock, replace_file_atomically};
 pub use recovery::{

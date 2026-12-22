@@ -28,6 +28,7 @@ use crate::config::{
 };
 use crate::playback::{EnqueueOutcome, PlaybackManager, TURN_TAKING_CLIP_ID_PREFIX};
 use cpal::traits::DeviceTrait;
+use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -73,28 +74,31 @@ fn parse_cue_kind(cue: &str) -> Result<&'static str, String> {
     }
 }
 
-/// Read the current Lab settings from the manager (sync snapshot); the
-/// anyhow error fits the persist_blocking closure signature.
-fn load_lab(manager: &SettingsManager) -> anyhow::Result<LabSettings> {
-    Ok(manager.load()?.lab)
-}
-
-/// Merge a `save_lab_settings` payload into the stored Lab section: only the
-/// fields the panel edits through this command — the two enable switches, the
-/// turn-taking switch and the common volume — are taken from the payload. The
-/// sound selections (`path`/`display_name`) stay as stored: they are owned
+/// Merge a `save_lab_settings` payload into the stored Lab section, in
+/// place: only the fields the panel edits through this command — the two
+/// enable switches, the turn-taking switch, the common volume and the
+/// virtual-PTT section (ROADMAP-153) — are taken from the payload. The sound
+/// selections (`path`/`display_name`) stay as stored: they are owned
 /// exclusively by the pick/reset commands, so a save racing a delayed
 /// `settings-changed` on the frontend cannot resurrect a stale selection
-/// whose managed copy is already deleted.
-fn merge_saved_fields(mut stored: LabSettings, incoming: LabSettings) -> LabSettings {
-    let turn_taking_enabled = incoming.turn_taking.enabled;
-    let incoming = incoming.background_input;
-    let background = &mut stored.background_input;
-    background.ready.enabled = incoming.ready.enabled;
-    background.done.enabled = incoming.done.enabled;
-    background.volume_percent = incoming.volume_percent;
-    stored.turn_taking.enabled = turn_taking_enabled;
-    stored
+/// whose managed copy is already deleted. Runs inside the persist
+/// transaction on the freshly read section (ревью-110 №1), so an overlapping
+/// pick that landed first is never rolled back by a stale snapshot.
+fn apply_panel_fields(stored: &mut LabSettings, incoming: &LabSettings) {
+    stored.background_input.ready.enabled = incoming.background_input.ready.enabled;
+    stored.background_input.done.enabled = incoming.background_input.done.enabled;
+    stored.background_input.volume_percent = incoming.background_input.volume_percent;
+    stored.turn_taking.enabled = incoming.turn_taking.enabled;
+    // ROADMAP-153: PTT-комбинация не имеет файлового жизненного цикла, её
+    // устаревание при гонке сохранений безвредно — берём секцию целиком.
+    stored.virtual_ptt = incoming.virtual_ptt.clone();
+}
+
+/// Apply the persisted virtual-PTT snapshot to the shared controller. The
+/// controller emits its own state event when something actually changed
+/// (release of the held combination, error), so the Lab UI stays in sync.
+fn apply_virtual_ptt_settings(lab: &LabSettings) {
+    crate::virtual_ptt::controller().apply_settings(&lab.virtual_ptt);
 }
 
 /// Content hash of a copied file: FNV-1a, rendered as 16 hex digits. Not a
@@ -121,13 +125,11 @@ fn managed_copy_still_in_use(lab: &LabSettings, path: &str) -> bool {
 
 /// Best-effort delete of a confirmed app-owned managed copy. Legacy absolute
 /// paths and anything outside the managed directory are never touched.
-fn delete_managed_copy_if_unused(lab: &LabSettings, path: &str) {
-    if let Ok(root) = crate::paths::data_root() {
-        delete_managed_copy_at_root(lab, path, &root);
-    }
-}
-
-/// Pure-root variant of [`delete_managed_copy_if_unused`] for tests.
+/// Вызывается в after_commit persist-транзакции Lab (ревью-110 №1): проверка
+/// «копия ещё используется?» выполняется на сохранённой секции под замком
+/// транзакции, поэтому параллельный выбор того же файла либо уже виден
+/// (удаление пропущено), либо ещё не сохранён (его транзакция воссоздаст
+/// копию — копирование идёт внутри той же транзакции, что и ссылка).
 fn delete_managed_copy_at_root(lab: &LabSettings, path: &str, root: &Path) {
     if !is_managed_sound_path(path) || managed_copy_still_in_use(lab, path) {
         return;
@@ -146,23 +148,22 @@ fn delete_managed_copy_at_root(lab: &LabSettings, path: &str, root: &Path) {
     }
 }
 
-/// Copy a picked file into the managed storage. Returns the relative path of
-/// the managed copy. The decode check has already happened by the time this
-/// runs; copy failures keep the previous selection untouched.
-fn copy_into_managed_storage(cue: &str, source: &str) -> Result<String, String> {
-    let bytes = std::fs::read(source).map_err(|_| "lab_sound_file_unreadable".to_string())?;
-    copy_bytes_into_managed_storage(cue, &bytes, source)
-}
-
-/// Copy already-read bytes into the managed storage under the data root. The
-/// bytes are the same ones the caller validated, so what was checked is
-/// exactly what gets stored (ревью 002: выбор клипа проверяется тем же
-/// декодером, что боевой вызов, и на тех же байтах). A failed rename removes
-/// the temp file, so no orphan copy is left behind.
-fn copy_bytes_into_managed_storage(
+/// Copy already-read bytes into the managed storage under `root`. The bytes
+/// are the same ones the caller validated, so what was checked is exactly
+/// what gets stored (ревью 002: выбор клипа проверяется тем же декодером,
+/// что боевой вызов, и на тех же байтах). A failed rename removes the temp
+/// file, so no orphan copy is left behind. Вызывается внутри persist-
+/// транзакции Lab (ревью-110 №1): файл копии и ссылка на него появляются
+/// атомарно по отношению к конкурирующим транзакциям — удаление освобождённой
+/// копии не может попасть между записью файла и сохранением ссылки. Чтение
+/// исходных байтов выполняется вызывающей стороной до транзакции, на
+/// blocking-потоке (доработка №1): медленный источник не задерживает общую
+/// блокировку конфигурации.
+fn copy_bytes_into_managed_storage_at_root(
     cue: &str,
     bytes: &[u8],
     source: &str,
+    root: &Path,
 ) -> Result<String, String> {
     let extension = Path::new(source)
         .extension()
@@ -172,9 +173,6 @@ fn copy_bytes_into_managed_storage(
         "{MANAGED_SOUNDS_DIR}/{}",
         managed_sound_file_name(cue, &extension, &content_hash_hex(bytes))
     );
-    let Ok(root) = crate::paths::data_root() else {
-        return Err("lab_sound_storage_unavailable".to_string());
-    };
     let target = root.join(&relative);
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
@@ -203,7 +201,11 @@ fn copy_bytes_into_managed_storage(
 
 /// Persist the panel-editable fields of the Lab section: the enable switches
 /// and the common volume come from the payload, the sound selections stay as
-/// stored (see [`merge_saved_fields`]). Future Lab experiments reuse this
+/// stored (see [`apply_panel_fields`]). The merge runs inside the persist
+/// transaction on the freshly read section (ревью-110 №1), and the
+/// virtual-PTT controller is applied in the same transaction, while the
+/// config writer lock is still held — overlapping Lab commands apply the
+/// controller in persisted-save order. Future Lab experiments reuse this
 /// command or add their own beside it — background-input settings stay
 /// untouched.
 #[tauri::command]
@@ -213,8 +215,15 @@ pub async fn save_lab_settings(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     super::persist_blocking(settings_manager.inner(), move |manager| {
-        let stored = load_lab(manager)?;
-        manager.set_lab_settings(merge_saved_fields(stored, settings).sanitized())
+        manager
+            .update_lab_settings(
+                |stored| {
+                    apply_panel_fields(stored, &settings);
+                    Ok(())
+                },
+                apply_virtual_ptt_settings,
+            )
+            .map(|_| ())
     })
     .await
     .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
@@ -223,13 +232,51 @@ pub async fn save_lab_settings(
     Ok(())
 }
 
-/// Pick a sound file for one cue (ROADMAP-148): decode the original, copy it
-/// into the managed storage under the data root, store the relative path plus
-/// the original name and free the cue's previous managed copy once the new
-/// selection is confirmed. Any failure returns before any settings mutation,
-/// so the previous selection stays. On success the relative managed path is
-/// returned so the frontend can sync its local state immediately instead of
-/// waiting for `settings-changed` with the previous selection still applied.
+/// Узкое переключение виртуального PTT (ревью-110 №1): локальный хоткей
+/// главного окна меняет только `lab.virtual_ptt.enabled`. Остальной Lab
+/// (громкость, выделения звуков, комбинация) не пересылается, поэтому
+/// устаревший снимок фронтенда физически не может откатить параллельные
+/// сохранения — как это делал бы полный payload `save_lab_settings`.
+/// Контроллер применяется внутри транзакции, в порядке фактического
+/// сохранения.
+#[tauri::command]
+pub async fn set_lab_virtual_ptt_enabled(
+    enabled: bool,
+    settings_manager: State<'_, SettingsManager>,
+    app_handle: AppHandle,
+) -> Result<(), String> {
+    super::persist_blocking(settings_manager.inner(), move |manager| {
+        manager
+            .update_lab_settings(
+                |stored| {
+                    stored.virtual_ptt.enabled = enabled;
+                    Ok(())
+                },
+                apply_virtual_ptt_settings,
+            )
+            .map(|_| ())
+    })
+    .await
+    .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
+
+    super::emit_settings_changed(&app_handle);
+    Ok(())
+}
+
+/// Pick a sound file for one cue (ROADMAP-148): read and decode-validate the
+/// original bytes on a blocking worker, then in one persist transaction copy
+/// those bytes into the managed storage under the data root, store the
+/// relative path plus the original name and delete the cue's previous managed
+/// copy once the new selection is confirmed (ревью-110 №1). Any failure
+/// returns before any settings mutation, so the previous selection stays; the
+/// copy lives inside the transaction, so a concurrent deletion can never fall
+/// between the copy's file write and the settings write, and the freed-copy
+/// deletion is serialized with every other Lab transaction. The source read
+/// stays outside the transaction (доработка №1): a slow source delays only
+/// this pick, never the shared config writer lock. On success the relative
+/// managed path is returned so the frontend can sync its local state
+/// immediately instead of waiting for `settings-changed` with the previous
+/// selection still applied.
 #[tauri::command]
 pub async fn lab_pick_sound(
     cue: String,
@@ -242,15 +289,23 @@ pub async fn lab_pick_sound(
     if source.is_empty() {
         return Err("lab_sound_file_unreadable".to_string());
     }
-    // Проверка декодированием до любой работы с хранилищем и настройками —
-    // вместе с копированием на blocking-потоке, чтобы не задерживать runtime.
-    let managed_cue = cue.to_string();
+    // Корень данных и исходные байты — до транзакции, на blocking-потоке
+    // (доработка №1): медленный источник не держит общую блокировку
+    // конфигурации. Проверка декодированием идёт на тех же байтах, что будут
+    // сохранены: `prepare_embedded_cue_source` строит ровно тот же
+    // `Decoder::new(Cursor::new(bytes))`, что и боевой
+    // `prepare_local_cue_source` (ревью 002), поэтому множество форматов
+    // проверки и боевого вызова совпадают по построению.
+    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     let managed_source = source.clone();
-    let copied = tauri::async_runtime::spawn_blocking(move || {
+    let picked_bytes = tauri::async_runtime::spawn_blocking(move || {
+        let bytes =
+            std::fs::read(&managed_source).map_err(|_| "lab_sound_file_unreadable".to_string())?;
         let decode_probe = AtomicBool::new(false);
-        crate::audio::prepare_local_cue_source(&decode_probe, &managed_source)
+        crate::audio::prepare_embedded_cue_source(&decode_probe, &bytes)
+            .map(|_| ())
             .map_err(|failure| format!("lab_sound_{}", failure.as_str()))?;
-        copy_into_managed_storage(&managed_cue, &managed_source)
+        Ok::<Vec<u8>, String>(bytes)
     })
     .await
     .map_err(|e| format!("lab_sound_thread_failed: {e}"))??;
@@ -259,44 +314,76 @@ pub async fn lab_pick_sound(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| "lab_sound_file_unreadable".to_string())?;
-    let managed_path = copied.clone();
     let pick_cue = cue.to_string();
-    // The closure returns the cue's previously referenced path so the freed
-    // managed copy can be deleted after the save is confirmed.
-    let previous_copy: Option<String> =
-        super::persist_blocking(settings_manager.inner(), move |manager| {
-            let mut lab = load_lab(manager)?;
-            let slot = match pick_cue.as_str() {
-                "ready" => &mut lab.background_input.ready,
-                _ => &mut lab.background_input.done,
-            };
-            let enabled = slot.enabled;
-            let previous = slot.path.clone();
-            *slot = crate::config::LabSoundCue {
-                enabled,
-                path: Some(copied.clone()),
-                display_name: Some(display_name.clone()),
-            };
-            manager.set_lab_settings(lab.sanitized())?;
-            Ok(previous)
-        })
-        .await
-        .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
-
-    // The new selection is confirmed: the previous managed copy (if any and
-    // unused by the other cue) is deleted after the successful save.
-    if let Some(previous) = previous_copy {
-        let lab = load_lab(&settings_manager).map_err(|e| e.to_string())?;
-        delete_managed_copy_if_unused(&lab, &previous);
-    }
+    let managed_path: String = super::persist_blocking(settings_manager.inner(), move |manager| {
+        // Освобождённый копией путь и ошибка копирования идут через RefCell:
+        // замыкание мутации и after_commit — два разных замыкания одной
+        // транзакции. Код ошибки копирования возвращается без префикса, чтобы
+        // фронтенд локализовал стабильный `lab_sound_*`.
+        let freed = RefCell::new(None);
+        let sound_error = RefCell::new(None);
+        let mut new_path = None;
+        manager
+            .update_lab_settings(
+                |lab| {
+                    let slot = match pick_cue.as_str() {
+                        "ready" => &mut lab.background_input.ready,
+                        _ => &mut lab.background_input.done,
+                    };
+                    *freed.borrow_mut() = slot.path.take();
+                    // В транзакции — уже готовые проверенные байты, как в
+                    // turn-taking: файл копии появляется атомарно со ссылкой.
+                    let relative = match copy_bytes_into_managed_storage_at_root(
+                        &pick_cue,
+                        &picked_bytes,
+                        &source,
+                        &root,
+                    ) {
+                        Ok(relative) => relative,
+                        Err(code) => {
+                            *sound_error.borrow_mut() = Some(code.clone());
+                            return Err(anyhow::anyhow!(code));
+                        }
+                    };
+                    slot.path = Some(relative.clone());
+                    slot.display_name = Some(display_name.clone());
+                    new_path = Some(relative);
+                    Ok(())
+                },
+                |lab| {
+                    if let Some(previous) = freed.borrow().as_deref() {
+                        // Новое выделение уже в сохранённой секции: если оно
+                        // ссылается на тот же файл (повторный выбор того же
+                        // звука), копия остаётся.
+                        delete_managed_copy_at_root(lab, previous, &root);
+                    }
+                },
+            )
+            .map_err(|e| match sound_error.borrow().clone() {
+                Some(code) => anyhow::anyhow!(code),
+                None => anyhow::anyhow!(e),
+            })?;
+        new_path.ok_or_else(|| anyhow::anyhow!("lab pick transaction produced no path"))
+    })
+    .await
+    .map_err(|e| {
+        // Код копирования/хранилища доходит до фронтенда без префикса.
+        if e.starts_with("lab_sound_") {
+            e
+        } else {
+            format!("Не удалось сохранить настройки Lab: {}", e)
+        }
+    })?;
     super::emit_settings_changed(&app_handle);
     Ok(managed_path)
 }
 
-/// Reset one cue back to the built-in sound: the selection fields are cleared,
-/// the settings are persisted and only then the confirmed app-owned managed
-/// copy is removed (when the other cue does not reference it). The enable
-/// switch is preserved, legacy absolute paths and user sources stay on disk.
+/// Reset one cue back to the built-in sound: the selection fields are cleared
+/// and the settings are persisted in one transaction (ревью-110 №1); only
+/// then — still inside the same transaction, serialized with concurrent Lab
+/// commands — the confirmed app-owned managed copy is removed (when the other
+/// cue and the turn-taking clip do not reference it). The enable switch is
+/// preserved, legacy absolute paths and user sources stay on disk.
 #[tauri::command]
 pub async fn lab_reset_sound(
     cue: String,
@@ -304,29 +391,33 @@ pub async fn lab_reset_sound(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let cue = parse_cue_kind(&cue)?;
+    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     let reset_cue = cue.to_string();
-    // The closure returns the previously referenced path; the freed managed
-    // copy is deleted only after the reset save is confirmed.
-    let freed_copy: Option<String> =
-        super::persist_blocking(settings_manager.inner(), move |manager| {
-            let mut lab = load_lab(manager)?;
-            let slot = match reset_cue.as_str() {
-                "ready" => &mut lab.background_input.ready,
-                _ => &mut lab.background_input.done,
-            };
-            let previous = slot.path.clone();
-            slot.path = None;
-            slot.display_name = None;
-            manager.set_lab_settings(lab.sanitized())?;
-            Ok(previous)
-        })
-        .await
-        .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
-
-    if let Some(previous) = freed_copy {
-        let lab = load_lab(&settings_manager).map_err(|e| e.to_string())?;
-        delete_managed_copy_if_unused(&lab, &previous);
-    }
+    // Освобождённая копия удаляется в after_commit той же транзакции:
+    // повторный выбор того же файла параллельной командой сериализован
+    // с удалением — ссылка либо ещё не сохранена (и копия воссоздаётся
+    // новой транзакцией), либо уже видна и удаление её пропускает.
+    super::persist_blocking(settings_manager.inner(), move |manager| {
+        let freed = RefCell::new(None);
+        manager.update_lab_settings(
+            |lab| {
+                let slot = match reset_cue.as_str() {
+                    "ready" => &mut lab.background_input.ready,
+                    _ => &mut lab.background_input.done,
+                };
+                *freed.borrow_mut() = slot.path.take();
+                slot.display_name = None;
+                Ok(())
+            },
+            |lab| {
+                if let Some(previous) = freed.borrow().as_deref() {
+                    delete_managed_copy_at_root(lab, previous, &root);
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
     super::emit_settings_changed(&app_handle);
     Ok(())
 }
@@ -396,6 +487,26 @@ pub fn lab_stop_preview() -> Result<(), String> {
     Ok(())
 }
 
+// ==================== Виртуальный PTT (ROADMAP-153) ====================
+
+/// Снимок состояния виртуального PTT для Lab. Устройства/файлы не читает —
+/// только shared-состояние контроллера, поэтому безопасно вызывать часто.
+#[tauri::command]
+pub fn lab_get_virtual_ptt_state() -> crate::virtual_ptt::VirtualPttStateDto {
+    crate::virtual_ptt::controller().state_dto()
+}
+
+/// Ручное удержание PTT («Зажать PTT» в Lab, ROADMAP-153). Пока удержание
+/// активно, клавиша зажата независимо от наличия воспроизведения; снятие
+/// тоггла отпускает её с настроенной задержкой, если боевых источников нет.
+/// Отказ возвращает стабильный код (`virtual_ptt_disabled` /
+/// `virtual_ptt_no_key`), который фронтенд локализует. Состояние после
+/// изменения уходит событием `virtual-ptt://state`.
+#[tauri::command]
+pub fn lab_set_virtual_ptt_hold(hold: bool) -> Result<(), String> {
+    crate::virtual_ptt::controller().set_manual_hold(hold)
+}
+
 // ==================== Занять очередь в разговоре (TASK-131) ====================
 
 /// Managed-copy name prefix of the turn-taking clip: the same managed
@@ -440,11 +551,13 @@ fn validate_turn_taking_clip_bytes(bytes: &[u8]) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Pick a clip file for the turn-taking command: decode the original, copy it
-/// into the managed storage under the data root and store the relative path
-/// plus the original name. Any failure returns before any settings mutation,
-/// so the previous selection stays; the freed previous copy is deleted only
-/// after the new selection is confirmed. The enable switch is preserved.
+/// Pick a clip file for the turn-taking command: decode the original, then in
+/// one persist transaction copy the already-read bytes into the managed
+/// storage under the data root and store the relative path plus the original
+/// name (ревью-110 №1). Any failure returns before any settings mutation, so
+/// the previous selection stays; the copy and the freed-copy deletion live
+/// inside the transaction, serialized with concurrent Lab commands. The
+/// enable switch is preserved.
 #[tauri::command]
 pub async fn lab_turn_taking_pick_sound(
     path: String,
@@ -458,14 +571,15 @@ pub async fn lab_turn_taking_pick_sound(
     // Проверка тем же декодером, что при боевом вызове, на тех же байтах,
     // которые будут сохранены, — до любой работы с хранилищем и настройками
     // (ревью 002). Ошибка оставляет прошлую рабочую запись и исходник
-    // пользователя нетронутыми и не оставляет бесхозной копии. Работа на
-    // blocking-потоке, чтобы не задерживать runtime.
+    // пользователя нетронутыми и не оставляет бесхозной копии. Чтение файла
+    // и проверка идут на blocking-потоке, чтобы не задерживать runtime;
+    // копирование уходит внутрь persist-транзакции.
     let managed_source = source.clone();
-    let copied = tauri::async_runtime::spawn_blocking(move || {
+    let copied_bytes = tauri::async_runtime::spawn_blocking(move || {
         let bytes =
             std::fs::read(&managed_source).map_err(|_| "lab_sound_file_unreadable".to_string())?;
         validate_turn_taking_clip_bytes(&bytes).map_err(str::to_string)?;
-        copy_bytes_into_managed_storage(TURN_TAKING_CUE, &bytes, &managed_source)
+        Ok::<_, String>(bytes)
     })
     .await
     .map_err(|e| format!("lab_sound_thread_failed: {e}"))??;
@@ -474,62 +588,90 @@ pub async fn lab_turn_taking_pick_sound(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| "lab_sound_file_unreadable".to_string())?;
-    let managed_path = copied.clone();
-    // The closure returns the previously referenced path so the freed managed
-    // copy can be deleted after the save is confirmed.
-    let previous_copy: Option<String> =
-        super::persist_blocking(settings_manager.inner(), move |manager| {
-            let mut lab = load_lab(manager)?;
-            let previous = lab.turn_taking.path.clone();
-            lab.turn_taking = TurnTakingSettings {
-                enabled: lab.turn_taking.enabled,
-                path: Some(copied),
-                display_name: Some(display_name),
-            };
-            manager.set_lab_settings(lab.sanitized())?;
-            Ok(previous)
-        })
-        .await
-        .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
-
-    // The new selection is confirmed: the previous managed copy (if any and
-    // unused) is deleted after the successful save.
-    if let Some(previous) = previous_copy {
-        let lab = load_lab(&settings_manager).map_err(|e| e.to_string())?;
-        delete_managed_copy_if_unused(&lab, &previous);
-    }
+    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    let managed_path: String = super::persist_blocking(settings_manager.inner(), move |manager| {
+        let freed = RefCell::new(None);
+        let sound_error = RefCell::new(None);
+        let mut new_path = None;
+        manager
+            .update_lab_settings(
+                |lab| {
+                    *freed.borrow_mut() = lab.turn_taking.path.take();
+                    let relative = match copy_bytes_into_managed_storage_at_root(
+                        TURN_TAKING_CUE,
+                        &copied_bytes,
+                        &source,
+                        &root,
+                    ) {
+                        Ok(relative) => relative,
+                        Err(code) => {
+                            *sound_error.borrow_mut() = Some(code.clone());
+                            return Err(anyhow::anyhow!(code));
+                        }
+                    };
+                    lab.turn_taking = TurnTakingSettings {
+                        enabled: lab.turn_taking.enabled,
+                        path: Some(relative.clone()),
+                        display_name: Some(display_name.clone()),
+                    };
+                    new_path = Some(relative);
+                    Ok(())
+                },
+                |lab| {
+                    if let Some(previous) = freed.borrow().as_deref() {
+                        delete_managed_copy_at_root(lab, previous, &root);
+                    }
+                },
+            )
+            .map_err(|e| match sound_error.borrow().clone() {
+                Some(code) => anyhow::anyhow!(code),
+                None => anyhow::anyhow!(e),
+            })?;
+        new_path.ok_or_else(|| anyhow::anyhow!("turn-taking pick transaction produced no path"))
+    })
+    .await
+    .map_err(|e| {
+        // Код копирования/хранилища доходит до фронтенда без префикса.
+        if e.starts_with("lab_sound_") {
+            e
+        } else {
+            format!("Не удалось сохранить настройки Lab: {}", e)
+        }
+    })?;
     super::emit_settings_changed(&app_handle);
     Ok(managed_path)
 }
 
 /// Reset the turn-taking clip: the selection fields are cleared and the
-/// settings are persisted; only then the confirmed app-owned managed copy is
-/// removed. The enable switch is preserved, the user's original file and
-/// legacy absolute paths stay on disk. There is no built-in sound: a cleared
-/// clip simply stays silent until a new file is picked.
+/// settings are persisted in one transaction (ревью-110 №1); the confirmed
+/// app-owned managed copy is removed in the same transaction's post-commit
+/// hook, serialized with concurrent Lab commands. The enable switch is
+/// preserved, the user's original file and legacy absolute paths stay on
+/// disk. There is no built-in sound: a cleared clip simply stays silent until
+/// a new file is picked.
 #[tauri::command]
 pub async fn lab_turn_taking_reset_sound(
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    // The closure returns the previously referenced path; the freed managed
-    // copy is deleted only after the reset save is confirmed.
-    let freed_copy: Option<String> =
-        super::persist_blocking(settings_manager.inner(), move |manager| {
-            let mut lab = load_lab(manager)?;
-            let previous = lab.turn_taking.path.clone();
-            lab.turn_taking.path = None;
-            lab.turn_taking.display_name = None;
-            manager.set_lab_settings(lab.sanitized())?;
-            Ok(previous)
-        })
-        .await
-        .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
-
-    if let Some(previous) = freed_copy {
-        let lab = load_lab(&settings_manager).map_err(|e| e.to_string())?;
-        delete_managed_copy_if_unused(&lab, &previous);
-    }
+    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    super::persist_blocking(settings_manager.inner(), move |manager| {
+        let freed = RefCell::new(None);
+        manager.update_lab_settings(
+            |lab| {
+                *freed.borrow_mut() = lab.turn_taking.path.take();
+                lab.turn_taking.display_name = None;
+                Ok(())
+            },
+            |lab| {
+                if let Some(previous) = freed.borrow().as_deref() {
+                    delete_managed_copy_at_root(lab, previous, &root);
+                }
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
     super::emit_settings_changed(&app_handle);
     Ok(())
 }
@@ -841,7 +983,9 @@ mod tests {
         incoming.turn_taking.path =
             Some("sounds/background-input/removed-9c8d7e6f5a4b3c2d.wav".to_string());
 
-        let merged = merge_saved_fields(stored, incoming).sanitized();
+        let mut merged = stored;
+        apply_panel_fields(&mut merged, &incoming);
+        let merged = merged.sanitized();
         assert!(!merged.background_input.ready.enabled);
         assert_eq!(
             merged.background_input.ready.path.as_deref(),
@@ -872,7 +1016,8 @@ mod tests {
         stored_off.turn_taking.enabled = true;
         stored_off.turn_taking.path = Some("sounds/background-input/turn-taking-1a2b.wav".into());
         let incoming_off = LabSettings::default();
-        let merged_off = merge_saved_fields(stored_off, incoming_off).sanitized();
+        apply_panel_fields(&mut stored_off, &incoming_off);
+        let merged_off = stored_off.sanitized();
         assert!(!merged_off.turn_taking.enabled);
         assert_eq!(
             merged_off.turn_taking.path.as_deref(),
@@ -887,10 +1032,55 @@ mod tests {
         let mut incoming = LabSettings::default();
         incoming.background_input.volume_percent = 255;
         incoming.background_input.ready.enabled = true;
-        let merged = merge_saved_fields(LabSettings::default(), incoming).sanitized();
+        let mut merged = LabSettings::default();
+        apply_panel_fields(&mut merged, &incoming);
+        let merged = merged.sanitized();
         assert!(merged.background_input.ready.enabled);
         assert_eq!(merged.background_input.ready.path, None);
         assert_eq!(merged.background_input.volume_percent, 100);
+    }
+
+    /// ROADMAP-153: секция virtual_ptt берётся из payload целиком
+    /// (переключатель, комбинация, задержка) — у комбинации нет файлового
+    /// жизненного цикла, как у выделений звуков.
+    #[test]
+    fn lab_save_merge_takes_virtual_ptt_from_payload() {
+        let mut stored = LabSettings::default();
+        stored.virtual_ptt.enabled = true;
+        stored.virtual_ptt.hotkey = crate::config::Hotkey {
+            modifiers: vec![crate::config::HotkeyModifier::Alt],
+            key: "F14".to_string(),
+            enabled: true,
+        };
+        stored.virtual_ptt.release_delay_ms = 500;
+
+        let mut incoming = LabSettings::default();
+        incoming.virtual_ptt.enabled = true;
+        incoming.virtual_ptt.hotkey = crate::config::Hotkey {
+            modifiers: Vec::new(),
+            key: "F13".to_string(),
+            enabled: true,
+        };
+        incoming.virtual_ptt.release_delay_ms = 120;
+
+        apply_panel_fields(&mut stored, &incoming);
+        let merged = stored.sanitized();
+        assert!(merged.virtual_ptt.enabled);
+        assert_eq!(merged.virtual_ptt.hotkey.key, "F13");
+        assert!(merged.virtual_ptt.hotkey.modifiers.is_empty());
+        assert_eq!(merged.virtual_ptt.release_delay_ms, 120);
+    }
+
+    /// Задержка из payload санитизируется при сохранении Lab.
+    #[test]
+    fn lab_save_merge_sanitizes_virtual_ptt_delay_from_payload() {
+        let mut incoming = LabSettings::default();
+        incoming.virtual_ptt.enabled = true;
+        incoming.virtual_ptt.release_delay_ms = 42_000;
+        let mut merged = LabSettings::default();
+        apply_panel_fields(&mut merged, &incoming);
+        let merged = merged.sanitized();
+        assert_eq!(merged.virtual_ptt.release_delay_ms, 2000);
     }
 
     /// Удаление затрагивает только подтверждённые собственные копии: legacy
@@ -1201,5 +1391,368 @@ mod tests {
         assert!(!should_trigger_local_turn_taking(false, false));
         assert!(!should_trigger_local_turn_taking(true, true));
         assert!(!should_trigger_local_turn_taking(true, false));
+    }
+
+    // ── Ревью-110 №1: конкурирующие транзакции Lab ──
+
+    /// Уникальный временный каталог с config- и data-корнями для транзакций.
+    struct LabTxnFixture {
+        config_dir: std::path::PathBuf,
+        data_root: std::path::PathBuf,
+    }
+
+    fn txn_fixture(name: &str) -> LabTxnFixture {
+        let base = std::env::temp_dir().join(format!(
+            "ttsbard-lab-race-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(base.join("config").join(MANAGED_SOUNDS_DIR)).unwrap();
+        std::fs::create_dir_all(base.join(MANAGED_SOUNDS_DIR)).unwrap();
+        LabTxnFixture {
+            config_dir: base.join("config"),
+            data_root: base,
+        }
+    }
+
+    /// Managed-относительный путь, который `copy_bytes_into_managed_storage_at_root`
+    /// даст байтам `bytes` для сигнала `cue`.
+    fn managed_rel_path(cue: &str, bytes: &[u8]) -> String {
+        format!(
+            "{MANAGED_SOUNDS_DIR}/{}",
+            managed_sound_file_name(cue, "wav", &content_hash_hex(bytes))
+        )
+    }
+
+    /// Готовит менеджер с seed-состоянием: ready ссылается на managed-копию A
+    /// (файл существует), громкость 50, PTT выключен.
+    fn seed_with_selection(
+        fixture: &LabTxnFixture,
+    ) -> (SettingsManager, String, std::path::PathBuf) {
+        let manager = SettingsManager::with_config_dir(fixture.config_dir.clone()).unwrap();
+        let path_a = managed_rel_path("ready", b"old-bytes");
+        let mut seed = LabSettings::default();
+        seed.background_input.ready = crate::config::LabSoundCue {
+            enabled: true,
+            path: Some(path_a.clone()),
+            display_name: Some("old.wav".to_string()),
+        };
+        seed.background_input.volume_percent = 50;
+        manager.set_lab_settings(seed).unwrap();
+        let file_a = fixture.data_root.join(&path_a);
+        std::fs::write(&file_a, b"old-bytes").unwrap();
+        (manager, path_a, file_a)
+    }
+
+    /// Тело команды выбора звука (лабораторная копия `lab_pick_sound`):
+    /// исходные байты читаются до транзакции, копирование и удаление
+    /// освобождённой копии — внутри одной транзакции.
+    fn pick_ready_transaction(
+        manager: &SettingsManager,
+        source: &Path,
+        root: &Path,
+    ) -> anyhow::Result<String> {
+        // Доработка №1: чтение источника — до транзакции.
+        let picked_bytes =
+            std::fs::read(source).map_err(|_| anyhow::anyhow!("lab_sound_file_unreadable"))?;
+        let freed = RefCell::new(None);
+        let mut new_path = None;
+        manager.update_lab_settings(
+            |lab| {
+                let slot = &mut lab.background_input.ready;
+                *freed.borrow_mut() = slot.path.take();
+                let relative = copy_bytes_into_managed_storage_at_root(
+                    "ready",
+                    &picked_bytes,
+                    &source.to_string_lossy(),
+                    root,
+                )
+                .map_err(anyhow::Error::msg)?;
+                slot.path = Some(relative.clone());
+                slot.display_name = Some("new.wav".to_string());
+                new_path = Some(relative);
+                Ok(())
+            },
+            |lab| {
+                if let Some(previous) = freed.borrow().as_deref() {
+                    delete_managed_copy_at_root(lab, previous, root);
+                }
+            },
+        )?;
+        new_path.ok_or_else(|| anyhow::anyhow!("pick transaction produced no path"))
+    }
+
+    /// Ревью-110 №1, требуемый тест: сохранение громкости и выбор нового
+    /// файла B с удалением копии A перекрываются, у стороны громкости барьер
+    /// стоит между чтением и записью (замыкание мутации держит замок). В обоих
+    /// порядках завершения сохраняются B, новая громкость и существующий файл
+    /// B; копия A удаляется, и путь A не воскресает.
+    #[test]
+    fn lab_pick_and_panel_save_converge_in_both_orders() {
+        for volume_opens_first in [true, false] {
+            let fixture = txn_fixture("pick-volume");
+            let (manager, _path_a, file_a) = seed_with_selection(&fixture);
+            let source_b = fixture.data_root.join("user-b.wav");
+            std::fs::write(&source_b, b"new-bytes").unwrap();
+
+            let hold = std::time::Duration::from_millis(50);
+            let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+
+            let mgr_v = manager.clone();
+            let volume_opens = volume_opens_first;
+            let volume = std::thread::spawn(move || {
+                if !volume_opens {
+                    // Порядок «pick первым»: дать его транзакции время
+                    // закоммититься до входа в замок.
+                    std::thread::sleep(hold);
+                }
+                mgr_v
+                    .update_lab_settings(
+                        |lab| {
+                            lab.background_input.volume_percent = 70;
+                            if volume_opens {
+                                // Барьер между чтением и записью: замок
+                                // конфигурации удержан, пока pick успевает
+                                // дойти до него и встать в очередь.
+                                let _ = inside_tx.send(());
+                                std::thread::sleep(hold);
+                            }
+                            Ok(())
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            });
+
+            let mgr_p = manager.clone();
+            let root = fixture.data_root.clone();
+            let src = source_b.clone();
+            let pick = std::thread::spawn(move || {
+                if volume_opens {
+                    // Ждём, пока громкость войдёт в замок, чтобы попытка pick'а
+                    // встала в очередь на неё.
+                    let _ = inside_rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                pick_ready_transaction(&mgr_p, &src, &root)
+            });
+
+            volume.join().unwrap().unwrap();
+            let picked = pick.join().unwrap().unwrap();
+            let expected_b = managed_rel_path("ready", b"new-bytes");
+            assert_eq!(picked, expected_b);
+
+            let after = manager.load().unwrap().lab;
+            assert_eq!(
+                after.background_input.ready.path.as_deref(),
+                Some(expected_b.as_str()),
+                "selection B must survive the overlapping volume save (volume_first={volume_opens_first})"
+            );
+            assert!(after.background_input.ready.enabled);
+            assert_eq!(
+                after.background_input.ready.display_name.as_deref(),
+                Some("new.wav")
+            );
+            assert_eq!(
+                after.background_input.volume_percent, 70,
+                "the new volume must survive the overlapping pick (volume_first={volume_opens_first})"
+            );
+            assert!(
+                !file_a.exists(),
+                "the freed copy A must be removed (volume_first={volume_opens_first})"
+            );
+            assert!(
+                fixture.data_root.join(&expected_b).exists(),
+                "the existing file of the new copy B must stay"
+            );
+
+            let _ = std::fs::remove_dir_all(&fixture.data_root);
+        }
+    }
+
+    /// Ревью-110 №1, согласование удаления с выбором того же файла: повторный
+    /// выбор того же исходника тем же сигналом (freed == новый путь) плюс
+    /// перекрывающийся дубль команды. В обоих порядках завершения ссылка
+    /// сохраняется и файл существует: проверка «копия ещё используется?»
+    /// выполняется под замком на сохранённой секции, а копирование — внутри
+    /// той же транзакции, поэтому удаление не может попасть между записью
+    /// файла и сохранением ссылки.
+    #[test]
+    fn lab_same_file_repick_never_loses_copy_in_both_orders() {
+        for first_opens_first in [true, false] {
+            let fixture = txn_fixture("same-file");
+            let manager = SettingsManager::with_config_dir(fixture.config_dir.clone()).unwrap();
+            // Текущее выделение ready — копия A с байтами shared-bytes.
+            let path_a = managed_rel_path("ready", b"shared-bytes");
+            let mut seed = LabSettings::default();
+            seed.background_input.ready = crate::config::LabSoundCue {
+                enabled: true,
+                path: Some(path_a.clone()),
+                display_name: Some("shared.wav".to_string()),
+            };
+            manager.set_lab_settings(seed).unwrap();
+            let file_a = fixture.data_root.join(&path_a);
+            std::fs::write(&file_a, b"shared-bytes").unwrap();
+
+            // Источник — пользовательский файл с теми же байтами: тот же
+            // content-hash → тот же managed-путь A. Наши команды пользовательские
+            // источники не удаляют.
+            let source = fixture.data_root.join("user-shared.wav");
+            std::fs::write(&source, b"shared-bytes").unwrap();
+
+            let hold = std::time::Duration::from_millis(50);
+            let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+
+            let make_pick = |opens_first: bool,
+                             inside_tx: Option<std::sync::mpsc::Sender<()>>,
+                             inside_rx: Option<std::sync::mpsc::Receiver<()>>|
+             -> std::thread::JoinHandle<anyhow::Result<()>> {
+                let mgr = manager.clone();
+                let root = fixture.data_root.clone();
+                let src = source.clone();
+                std::thread::spawn(move || {
+                    if opens_first {
+                        // Барьер между чтением и записью: замыкание держит
+                        // замок, пока дубль успевает дойти до него.
+                        if let Some(tx) = inside_tx {
+                            let _ = tx.send(());
+                        }
+                        std::thread::sleep(hold);
+                    } else if let Some(rx) = inside_rx {
+                        // Дубль ждёт входа первой транзакции в замок.
+                        let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    // Доработка №1: чтение источника — до транзакции.
+                    let picked_bytes = std::fs::read(&src)
+                        .map_err(|_| anyhow::anyhow!("lab_sound_file_unreadable"))?;
+                    let freed = RefCell::new(None);
+                    mgr.update_lab_settings(
+                        |lab| {
+                            let slot = &mut lab.background_input.ready;
+                            *freed.borrow_mut() = slot.path.take();
+                            let relative = copy_bytes_into_managed_storage_at_root(
+                                "ready",
+                                &picked_bytes,
+                                &src.to_string_lossy(),
+                                &root,
+                            )
+                            .map_err(anyhow::Error::msg)?;
+                            slot.path = Some(relative.clone());
+                            slot.display_name = Some("shared.wav".to_string());
+                            Ok(())
+                        },
+                        |lab| {
+                            if let Some(previous) = freed.borrow().as_deref() {
+                                delete_managed_copy_at_root(lab, previous, &root);
+                            }
+                        },
+                    )
+                    .map(|_| ())
+                    .map_err(anyhow::Error::msg)
+                })
+            };
+
+            let (first, second) = if first_opens_first {
+                (
+                    make_pick(true, Some(inside_tx), None),
+                    make_pick(false, None, Some(inside_rx)),
+                )
+            } else {
+                (
+                    make_pick(false, None, None),
+                    make_pick(true, Some(inside_tx), None),
+                )
+            };
+
+            first.join().unwrap().unwrap();
+            second.join().unwrap().unwrap();
+
+            let after = manager.load().unwrap().lab;
+            assert_eq!(
+                after.background_input.ready.path.as_deref(),
+                Some(path_a.as_str()),
+                "the same-file re-pick keeps the reference (first_opens={first_opens_first})"
+            );
+            assert!(after.background_input.ready.enabled);
+            assert_eq!(
+                after.background_input.ready.display_name.as_deref(),
+                Some("shared.wav")
+            );
+            assert!(
+                file_a.exists(),
+                "the shared copy must exist after both transactions (first_opens={first_opens_first})"
+            );
+
+            let _ = std::fs::remove_dir_all(&fixture.data_root);
+        }
+    }
+
+    /// Ревью-110 №1: узкое включение PTT (тело `set_lab_virtual_ptt_enabled`)
+    /// и выбор файла перекрываются — в обоих порядках завершения сохраняются
+    /// и переключатель, и новое выделение; полный payload фронтенда не нужен
+    /// и ничего не откатывает.
+    #[test]
+    fn lab_ptt_enable_and_pick_converge_in_both_orders() {
+        for enable_opens_first in [true, false] {
+            let fixture = txn_fixture("ptt-pick");
+            let (manager, _path_a, file_a) = seed_with_selection(&fixture);
+            let source_b = fixture.data_root.join("user-b.wav");
+            std::fs::write(&source_b, b"new-bytes").unwrap();
+
+            let hold = std::time::Duration::from_millis(50);
+            let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+
+            let mgr_e = manager.clone();
+            let enable_opens = enable_opens_first;
+            let enable = std::thread::spawn(move || {
+                if !enable_opens {
+                    std::thread::sleep(hold);
+                }
+                mgr_e
+                    .update_lab_settings(
+                        |lab| {
+                            lab.virtual_ptt.enabled = true;
+                            if enable_opens {
+                                let _ = inside_tx.send(());
+                                std::thread::sleep(hold);
+                            }
+                            Ok(())
+                        },
+                        |_| {},
+                    )
+                    .map(|_| ())
+            });
+
+            let mgr_p = manager.clone();
+            let root = fixture.data_root.clone();
+            let src = source_b.clone();
+            let pick = std::thread::spawn(move || {
+                if enable_opens {
+                    let _ = inside_rx.recv_timeout(std::time::Duration::from_secs(5));
+                }
+                pick_ready_transaction(&mgr_p, &src, &root)
+            });
+
+            enable.join().unwrap().unwrap();
+            pick.join().unwrap().unwrap();
+
+            let after = manager.load().unwrap().lab;
+            let expected_b = managed_rel_path("ready", b"new-bytes");
+            assert!(
+                after.virtual_ptt.enabled,
+                "the narrow PTT enable must survive the pick (enable_first={enable_opens_first})"
+            );
+            assert_eq!(
+                after.background_input.ready.path.as_deref(),
+                Some(expected_b.as_str()),
+                "the pick must survive the narrow PTT enable (enable_first={enable_opens_first})"
+            );
+            assert!(!file_a.exists());
+            assert!(fixture.data_root.join(&expected_b).exists());
+
+            let _ = std::fs::remove_dir_all(&fixture.data_root);
+        }
     }
 }
