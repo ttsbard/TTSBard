@@ -45,7 +45,7 @@
 
 | ID вкладки | Компонент | Связанные поверхности |
 |---|---|---|
-| `general` | `src/components/settings/SettingsGeneral.vue` | Язык, блок «Запуск и поведение окна» (автозапуск при входе в Windows, старт свёрнутым в трей, действие при сворачивании и при закрытии кнопкой `×`), поведение окон, кнопки дополнительных окон (скрытие в заголовке), папки, диагностика, карточка «Обновления» (см. ниже); `DataTransferModal.vue` в том же каталоге |
+| `general` | `src/components/settings/SettingsGeneral.vue` | Язык, блок «Запуск приложения» (автозапуск при входе в Windows, трей, компактный режим, окно управления), «Поведение окон» (сворачивание, закрытие кнопкой `×`, скрытие кнопок дополнительных окон, исключение из захвата), папки, диагностика, карточка «Обновления» (см. ниже); `DataTransferModal.vue` в том же каталоге |
 | `interface` | `src/components/settings/SettingsInterface.vue` | Тема и внешний вид окон |
 | `editor` | `src/components/settings/SettingsEditor.vue` | `EditorFontSettings.vue` в том же каталоге; карточка преобразования чисел сразу после шрифтов |
 | `network` | `src/components/settings/SettingsNetwork.vue` | Сетевые формы |

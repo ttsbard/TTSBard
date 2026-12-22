@@ -182,7 +182,7 @@ window while remembering Mono as the compact view.
 
 Minimizing does not stop speech or integrations.
 
-- **Autostart.** Under Settings → General → Startup and window behavior you can
+- **Autostart.** Under Settings → General → Application startup you can
   enable **Launch at Windows sign-in** (per-user) and **Start minimized to tray**.
   Manual launch always opens the window in the chosen mode.
 - **Minimize.** Under **When minimizing**, choose whether `—` and system minimize

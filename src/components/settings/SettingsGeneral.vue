@@ -670,7 +670,7 @@ watch(loggingSettings, (newSettings) => {
       </div>
     </section>
 
-    <!-- Startup and window behavior (ROADMAP-150) -->
+    <!-- Application startup -->
     <section class="settings-group ui-section" data-startup-window-section>
       <h3 class="settings-group-title ui-group-title">{{ t('general.groups.startup_window') }}</h3>
 
@@ -748,51 +748,6 @@ watch(loggingSettings, (newSettings) => {
         <span class="setting-hint ui-hint ui-hint--choice">{{ t('general.startup.minimized.hint') }}</span>
       </div>
 
-      <div class="window-actions">
-        <label class="ui-label" for="minimize-action">{{ t('general.minimize_action.label') }}</label>
-        <select
-          id="minimize-action"
-          class="ui-select"
-          :value="hideOnMinimize ? 'tray' : 'taskbar'"
-          :disabled="hideOnMinimizeSaving"
-          @change="onMinimizeActionChange"
-        >
-          <option value="taskbar">{{ t('general.minimize_action.taskbar') }}</option>
-          <option value="tray">{{ t('general.minimize_action.tray') }}</option>
-        </select>
-
-        <label class="ui-label" for="close-action">{{ t('general.close_action.label') }}</label>
-        <select
-          id="close-action"
-          class="ui-select"
-          :value="closeToTray ? 'tray' : 'exit'"
-          :disabled="closeToTraySaving"
-          @change="onCloseActionChange"
-        >
-          <option value="tray">{{ t('general.close_action.tray') }}</option>
-          <option value="exit">{{ t('general.close_action.exit') }}</option>
-        </select>
-      </div>
-      <div class="ui-hint">{{ t('general.close_action.hint') }}</div>
-    </section>
-
-    <!-- Window behavior -->
-    <section class="settings-group ui-section">
-      <h3 class="settings-group-title ui-group-title">{{ t('general.groups.window') }}</h3>
-
-      <div class="general-row">
-        <label class="ui-choice-label setting-label">
-          <input
-            :checked="showPlaybackOnStart"
-            @change="toggleShowPlaybackOnStart"
-            type="checkbox"
-            class="ui-choice-input"
-          />
-          <span>{{ t('general.show_playback.label') }}</span>
-        </label>
-        <span class="setting-hint ui-hint">{{ t('general.show_playback.hint') }}</span>
-      </div>
-
       <div class="general-row">
         <label class="ui-choice-label setting-label">
           <input
@@ -810,21 +765,50 @@ watch(loggingSettings, (newSettings) => {
       <div class="general-row">
         <label class="ui-choice-label setting-label">
           <input
-            :checked="excludeFromCapture"
+            :checked="showPlaybackOnStart"
+            @change="toggleShowPlaybackOnStart"
             type="checkbox"
             class="ui-choice-input"
-            @change="toggleExcludeFromCapture"
           />
-          <span>{{ t('general.exclude_capture.label') }}</span>
+          <span>{{ t('general.show_playback.label') }}</span>
         </label>
-        <span class="setting-hint ui-hint">{{ t('general.exclude_capture.hint') }}</span>
-        <span class="setting-warning"><AlertTriangle :size="14" /> {{ t('general.restart_required') }}</span>
+        <span class="setting-hint ui-hint">{{ t('general.show_playback.hint') }}</span>
       </div>
     </section>
 
-    <!-- Additional window buttons -->
-    <section class="settings-group ui-section">
-      <h3 class="settings-group-title ui-group-title">{{ t('general.groups.window_buttons') }}</h3>
+    <!-- Window behavior -->
+    <section class="settings-group ui-section window-behavior">
+      <h3 class="settings-group-title ui-group-title">{{ t('general.groups.window') }}</h3>
+
+      <div class="window-actions">
+        <label class="ui-label" for="minimize-action">{{ t('general.minimize_action.label') }}</label>
+        <select
+          id="minimize-action"
+          class="ui-select"
+          :value="hideOnMinimize ? 'tray' : 'taskbar'"
+          :disabled="hideOnMinimizeSaving"
+          @change="onMinimizeActionChange"
+        >
+          <option value="taskbar">{{ t('general.minimize_action.taskbar') }}</option>
+          <option value="tray">{{ t('general.minimize_action.tray') }}</option>
+        </select>
+
+        <label class="ui-label" for="close-action">{{ t('general.close_action.label') }}</label>
+        <select
+          id="close-action"
+          aria-describedby="close-action-hint"
+          class="ui-select"
+          :value="closeToTray ? 'tray' : 'exit'"
+          :disabled="closeToTraySaving"
+          @change="onCloseActionChange"
+        >
+          <option value="tray">{{ t('general.close_action.tray') }}</option>
+          <option value="exit">{{ t('general.close_action.exit') }}</option>
+        </select>
+      </div>
+      <div id="close-action-hint" class="ui-hint ui-hint--choice">
+        {{ closeToTray ? t('general.close_action.hint') : t('general.close_action.exit_hint') }}
+      </div>
 
       <div class="general-row">
         <label class="ui-choice-label setting-label">
@@ -838,6 +822,19 @@ watch(loggingSettings, (newSettings) => {
           <span>{{ t('general.hide_extra_window_buttons.label') }}</span>
         </label>
         <span class="setting-hint ui-hint ui-hint--choice">{{ t('general.hide_extra_window_buttons.hint') }}</span>
+      </div>
+      <div class="general-row">
+        <label class="ui-choice-label setting-label">
+          <input
+            :checked="excludeFromCapture"
+            type="checkbox"
+            class="ui-choice-input"
+            @change="toggleExcludeFromCapture"
+          />
+          <span>{{ t('general.exclude_capture.label') }}</span>
+        </label>
+        <span class="setting-hint ui-hint">{{ t('general.exclude_capture.hint') }}</span>
+        <span class="setting-warning"><AlertTriangle :size="14" /> {{ t('general.restart_required') }}</span>
       </div>
     </section>
 
@@ -1125,11 +1122,12 @@ watch(loggingSettings, (newSettings) => {
   margin-bottom: 0;
 }
 
-[data-startup-window-section] {
+.window-behavior {
   container-type: inline-size;
 }
 
-[data-startup-window-section] .general-row {
+[data-startup-window-section] .general-row:not(:last-child),
+.window-behavior > .ui-hint {
   margin-bottom: 0.625rem;
 }
 
