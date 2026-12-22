@@ -973,3 +973,19 @@ describe('turn_taking_local main-window hotkey', () => {
     cmEditor.remove()
   })
 })
+
+describe('titlebar close button (ROADMAP-150)', () => {
+  it('renders close button with accessible label next to minimize and invokes close_main_window_by_button', async () => {
+    await mountShell()
+    await flushPromises()
+
+    const closeBtn = document.querySelector<HTMLButtonElement>('.titlebar-btn.close')
+    expect(closeBtn).toBeTruthy()
+    expect(closeBtn!.getAttribute('title')).toBeTruthy()
+    expect(closeBtn!.getAttribute('aria-label')).toBeTruthy()
+
+    closeBtn!.click()
+    await flushPromises()
+    expect(countInvokes('close_main_window_by_button')).toBe(1)
+  })
+})

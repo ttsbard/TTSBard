@@ -248,6 +248,14 @@ async function minimizeWindow() {
   }
 }
 
+async function closeWindow() {
+  try {
+    await invoke('close_main_window_by_button')
+  } catch (e) {
+    debugLog('[App] Failed to close main window via titlebar button:', e)
+  }
+}
+
 // Floating window visibility state
 const soundpanelVisible = ref(false)
 const playbackVisible = ref(false)
@@ -727,6 +735,12 @@ onUnmounted(() => {
         <button class="titlebar-btn minimize" @click="minimizeWindow" :title="t('shell.minimize')" :aria-label="t('shell.minimize')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="5" y1="12" x2="19" y2="12" />
+          </svg>
+        </button>
+        <button class="titlebar-btn close" @click="closeWindow" :title="t('shell.close')" :aria-label="t('shell.close')">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <line x1="6" y1="6" x2="18" y2="18" />
+            <line x1="18" y1="6" x2="6" y2="18" />
           </svg>
         </button>
       </div>

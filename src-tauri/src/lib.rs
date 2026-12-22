@@ -1,6 +1,7 @@
 mod ai;
 mod assets;
 pub mod audio;
+pub mod autostart;
 mod capture;
 mod commands;
 mod config;
@@ -853,6 +854,11 @@ pub fn run() {
             get_show_playback_on_start,
             set_start_compact,
             set_hide_on_minimize,
+            commands::window::get_autostart_status,
+            commands::window::set_launch_at_startup,
+            commands::window::set_start_minimized_to_tray,
+            commands::window::set_close_to_tray,
+            commands::window::close_main_window_by_button,
             set_hide_extra_window_buttons,
             // Window appearance commands
             get_main_appearance,

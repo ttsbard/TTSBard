@@ -1041,6 +1041,8 @@ pub struct GeneralSettingsDto {
     pub show_playback_on_start: bool,
     pub start_compact: bool,
     pub hide_on_minimize: bool,
+    pub start_minimized_to_tray: bool,
+    pub close_to_tray: bool,
 }
 
 impl GeneralSettingsDto {
@@ -1057,6 +1059,8 @@ impl GeneralSettingsDto {
             show_playback_on_start: config.show_playback_on_start,
             start_compact: config.start_compact,
             hide_on_minimize: config.hide_on_minimize,
+            start_minimized_to_tray: config.start_minimized_to_tray,
+            close_to_tray: config.close_to_tray,
         }
     }
 }
@@ -2019,6 +2023,8 @@ mod tests {
             show_playback_on_start: false,
             start_compact: false,
             hide_on_minimize: true,
+            start_minimized_to_tray: false,
+            close_to_tray: true,
         };
 
         let editor = EditorSettingsDto {
@@ -2498,6 +2504,8 @@ mod tests {
             show_playback_on_start: false,
             start_compact: false,
             hide_on_minimize: false,
+            start_minimized_to_tray: false,
+            close_to_tray: true,
         };
 
         let editor = EditorSettingsDto {

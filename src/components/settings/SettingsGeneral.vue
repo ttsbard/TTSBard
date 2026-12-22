@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, nextTick } from 'vue';
+import { ref, computed, watch, onMounted, onUnmounted, nextTick } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDirectoryDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
@@ -39,6 +39,24 @@ const showPlaybackOnStart = ref(false);
 const startCompact = ref(false);
 const hideOnMinimize = ref(false);
 const hideOnMinimizeSaving = ref(false);
+// Registry-backed autostart state. `null` means the state is unknown (a read
+// failed or has not completed yet); it must never be presented as "off".
+const launchAtStartup = ref<boolean | null>(null);
+const launchAtStartupSaving = ref(false);
+const startMinimizedToTray = ref(false);
+const startMinimizedSaving = ref(false);
+const closeToTray = ref(true);
+const closeToTraySaving = ref(false);
+const autostartReadError = ref(false);
+// A write could not be verified against the registry: keep the requested
+// value visible, offer a re-check, never silently roll back.
+const autostartIndeterminate = ref(false);
+const autostartBlockedByWindows = ref(false);
+// The registered command points to another executable or misses the
+// `--autostart` flag: the explicit one-step repair action is offered.
+const autostartEntryMismatch = ref(false);
+const autostartRefreshing = ref(false);
+let autostartStatusToken = 0;
 const hideExtraWindowButtons = ref(false);
 const hideExtraWindowButtonsSaving = ref(false);
 const folderOpening = ref(false);
@@ -321,8 +339,6 @@ function onOutputPlacementChange(event: Event) {
   }
 }
 
-onMounted(refreshDataInfo);
-
 async function toggleExcludeFromCapture() {
   try {
     const newValue = !(windowsSettings.value?.global.exclude_from_capture ?? false);
@@ -388,19 +404,198 @@ async function toggleShowPlaybackOnStart() {
   }
 }
 
-async function toggleHideOnMinimize() {
-  if (hideOnMinimizeSaving.value) return;
-  const previousValue = hideOnMinimize.value;
+interface AutostartStatusDto {
+  registered: boolean;
+  blocked_by_windows: boolean;
+  matches_current_exe: boolean;
+  has_autostart_flag: boolean;
+}
+
+interface AutostartWriteOutcome {
+  status: AutostartStatusDto | null;
+  verified: boolean;
+  foreign_entry_kept: boolean;
+}
+
+/** Apply a registry-confirmed status; the caller stays responsible for tokens. */
+function applyAutostartStatus(status: AutostartStatusDto) {
+  autostartReadError.value = false;
+  autostartIndeterminate.value = false;
+  autostartBlockedByWindows.value = status.registered && status.blocked_by_windows;
+  autostartEntryMismatch.value =
+    status.registered && (!status.matches_current_exe || !status.has_autostart_flag);
+  launchAtStartup.value = status.registered;
+}
+
+/**
+ * Read the registration state from the registry. Answers are token-guarded:
+ * a late response from an earlier read never overwrites a newer one, and a
+ * failed read turns the checkbox unknown instead of "off".
+ */
+async function refreshAutostartStatus(): Promise<boolean> {
+  const token = ++autostartStatusToken;
+  autostartRefreshing.value = true;
+  try {
+    const status = await invoke<AutostartStatusDto>('get_autostart_status');
+    if (token !== autostartStatusToken) return false;
+    applyAutostartStatus(status);
+    return true;
+  } catch (e) {
+    if (token !== autostartStatusToken) return false;
+    console.warn('Failed to read autostart status', e);
+    launchAtStartup.value = null;
+    autostartReadError.value = true;
+    autostartIndeterminate.value = false;
+    autostartBlockedByWindows.value = false;
+    autostartEntryMismatch.value = false;
+    return false;
+  } finally {
+    if (token === autostartStatusToken) {
+      autostartRefreshing.value = false;
+    }
+  }
+}
+
+// The registry is re-read when the section opens (onMounted), when the window
+// regains focus or visibility again (the user may have enabled or disabled the
+// entry in Windows Settings / Task Manager) and after every change (the write
+// outcome carries a fresh registry read).
+function onWindowRegainedFocus() {
+  if (launchAtStartupSaving.value) return;
+  void refreshAutostartStatus();
+}
+
+onMounted(() => {
+  window.addEventListener('focus', onWindowRegainedFocus, { passive: true });
+  document.addEventListener('visibilitychange', onWindowRegainedFocus, { passive: true });
+  void refreshDataInfo();
+  void refreshAutostartStatus();
+});
+
+onUnmounted(() => {
+  window.removeEventListener('focus', onWindowRegainedFocus);
+  document.removeEventListener('visibilitychange', onWindowRegainedFocus);
+});
+
+async function settleLaunchAtStartupOutcome(outcome: AutostartWriteOutcome, requested: boolean) {
+  if (outcome.foreign_entry_kept) {
+    showMessage(t('general.startup.foreign_entry_kept'), 'warning');
+  }
+  if (outcome.status) {
+    applyAutostartStatus(outcome.status);
+    return;
+  }
+  // The write could not be verified: keep the requested value visible and
+  // ask for a re-check — no false rollback.
+  launchAtStartup.value = requested;
+  autostartIndeterminate.value = true;
+}
+
+async function toggleLaunchAtStartup() {
+  if (launchAtStartupSaving.value || launchAtStartup.value === null) return;
+  const previousValue = launchAtStartup.value;
   const newValue = !previousValue;
+  launchAtStartup.value = newValue;
+  launchAtStartupSaving.value = true;
+  try {
+    const outcome = await invoke<AutostartWriteOutcome>('set_launch_at_startup', { value: newValue });
+    await settleLaunchAtStartupOutcome(outcome, newValue);
+  } catch (e) {
+    // The registry operation itself failed. Verify against the registry
+    // before reporting: the change may have landed anyway, and the state
+    // must never be presented from a stale optimistic value alone.
+    const confirmed = await refreshAutostartStatus();
+    if (!confirmed) {
+      // The verification read failed too: indeterminate, no rollback. The
+      // requested value stays visible with the indeterminate warning row.
+      launchAtStartup.value = newValue;
+      autostartReadError.value = false;
+      autostartIndeterminate.value = true;
+      return;
+    }
+    if (launchAtStartup.value !== newValue) {
+      // Confirmed the requested value did not land: restore what the registry
+      // holds and report the failure.
+      showMessage(presentCommandError(e, t('general.error.save')), 'error');
+    }
+  } finally {
+    launchAtStartupSaving.value = false;
+  }
+}
+
+/** One-step repair of a mismatched entry: rewrite it for the current install. */
+async function fixAutostartEntry() {
+  if (launchAtStartupSaving.value) return;
+  launchAtStartupSaving.value = true;
+  try {
+    const outcome = await invoke<AutostartWriteOutcome>('set_launch_at_startup', { value: true });
+    await settleLaunchAtStartupOutcome(outcome, true);
+    if (!outcome.status) {
+      showMessage(t('general.startup.indeterminate'), 'warning');
+    }
+  } catch (e) {
+    showMessage(presentCommandError(e, t('general.error.save')), 'error');
+    await refreshAutostartStatus();
+  } finally {
+    launchAtStartupSaving.value = false;
+  }
+}
+
+async function toggleStartMinimizedToTray() {
+  if (startMinimizedSaving.value || launchAtStartup.value !== true) return;
+  const previousValue = startMinimizedToTray.value;
+  const newValue = !previousValue;
+  startMinimizedToTray.value = newValue;
+  startMinimizedSaving.value = true;
+  try {
+    await invoke('set_start_minimized_to_tray', { value: newValue });
+  } catch (e) {
+    startMinimizedToTray.value = previousValue;
+    showMessage(presentCommandError(e, t('general.error.save')), 'error');
+  } finally {
+    startMinimizedSaving.value = false;
+  }
+}
+
+async function onMinimizeActionChange(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const newValue = select.value === 'tray';
+  if (hideOnMinimizeSaving.value) {
+    select.value = hideOnMinimize.value ? 'tray' : 'taskbar';
+    return;
+  }
+  const previousValue = hideOnMinimize.value;
   hideOnMinimize.value = newValue;
   hideOnMinimizeSaving.value = true;
   try {
     await invoke('set_hide_on_minimize', { value: newValue });
   } catch (e) {
     hideOnMinimize.value = previousValue;
+    select.value = previousValue ? 'tray' : 'taskbar';
     showMessage(presentCommandError(e, t('general.error.save')), 'error');
   } finally {
     hideOnMinimizeSaving.value = false;
+  }
+}
+
+async function onCloseActionChange(event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const newValue = select.value === 'tray';
+  if (closeToTraySaving.value) {
+    select.value = closeToTray.value ? 'tray' : 'exit';
+    return;
+  }
+  const previousValue = closeToTray.value;
+  closeToTray.value = newValue;
+  closeToTraySaving.value = true;
+  try {
+    await invoke('set_close_to_tray', { value: newValue });
+  } catch (e) {
+    closeToTray.value = previousValue;
+    select.value = previousValue ? 'tray' : 'exit';
+    showMessage(presentCommandError(e, t('general.error.save')), 'error');
+  } finally {
+    closeToTraySaving.value = false;
   }
 }
 
@@ -420,12 +615,22 @@ async function toggleHideExtraWindowButtons() {
   }
 }
 
-// Watch for settings changes from composables
+// Watch for settings changes from composables. The autostart checkbox is
+// deliberately absent here: registration lives in the registry, and a settings
+// snapshot refresh must never flip it (ROADMAP-150 review 002).
 watch(generalSettings, (newSettings) => {
   if (!newSettings) return;
   showPlaybackOnStart.value = newSettings.show_playback_on_start ?? false;
   startCompact.value = newSettings.start_compact ?? false;
-  hideOnMinimize.value = newSettings.hide_on_minimize ?? false;
+  if (!hideOnMinimizeSaving.value) {
+    hideOnMinimize.value = newSettings.hide_on_minimize ?? false;
+  }
+  if (!startMinimizedSaving.value) {
+    startMinimizedToTray.value = newSettings.start_minimized_to_tray ?? false;
+  }
+  if (!closeToTraySaving.value) {
+    closeToTray.value = newSettings.close_to_tray ?? true;
+  }
 }, { immediate: true });
 
 watch(windowsSettings, (newSettings) => {
@@ -465,6 +670,112 @@ watch(loggingSettings, (newSettings) => {
       </div>
     </section>
 
+    <!-- Startup and window behavior (ROADMAP-150) -->
+    <section class="settings-group ui-section" data-startup-window-section>
+      <h3 class="settings-group-title ui-group-title">{{ t('general.groups.startup_window') }}</h3>
+
+      <div class="general-row">
+        <label class="ui-choice-label setting-label">
+          <input
+            type="checkbox"
+            class="ui-choice-input"
+            data-setting="launch_at_startup"
+            :checked="launchAtStartup === true"
+            :indeterminate="launchAtStartup === null"
+            :disabled="launchAtStartup === null || launchAtStartupSaving"
+            @change="toggleLaunchAtStartup"
+          />
+          <span>{{ t('general.startup.launch.label') }}</span>
+        </label>
+        <!-- Unknown state (failed read): an error with a retry action, never "off". -->
+        <div v-if="autostartReadError" class="startup-status-row" role="status">
+          <AlertTriangle :size="14" />
+          <span class="startup-status-text">{{ t('general.startup.read_failed') }}</span>
+          <button
+            type="button"
+            class="ui-button ui-button--compact startup-action-button"
+            :disabled="autostartRefreshing"
+            @click="refreshAutostartStatus"
+          >
+            {{ t('general.startup.retry') }}
+          </button>
+        </div>
+        <!-- Unverified write: the requested value stays visible, no false rollback. -->
+        <div v-else-if="autostartIndeterminate" class="startup-status-row" role="status">
+          <AlertTriangle :size="14" />
+          <span class="startup-status-text">{{ t('general.startup.indeterminate') }}</span>
+          <button
+            type="button"
+            class="ui-button ui-button--compact startup-action-button"
+            :disabled="autostartRefreshing"
+            @click="refreshAutostartStatus"
+          >
+            {{ t('general.startup.retry') }}
+          </button>
+        </div>
+        <!-- A system block and an entry mismatch are independent facts and can
+             warn together: the blocked warning never hides the repair action. -->
+        <template v-else>
+          <span v-if="autostartBlockedByWindows" class="setting-warning" role="status">
+            <AlertTriangle :size="14" /> {{ t('general.startup.blocked_by_windows') }}
+          </span>
+          <template v-if="autostartEntryMismatch">
+            <span class="setting-hint ui-hint">{{ t('general.startup.exe_mismatch') }}</span>
+            <button
+              type="button"
+              class="ui-button ui-button--compact startup-action-button"
+              :disabled="launchAtStartupSaving"
+              @click="fixAutostartEntry"
+            >
+              {{ t('general.startup.fix') }}
+            </button>
+          </template>
+        </template>
+      </div>
+
+      <div class="general-row">
+        <label class="ui-choice-label setting-label" :class="{ 'setting-label--disabled': launchAtStartup !== true }">
+          <input
+            type="checkbox"
+            class="ui-choice-input"
+            data-setting="start_minimized_to_tray"
+            :checked="startMinimizedToTray"
+            :disabled="launchAtStartup !== true || launchAtStartupSaving || startMinimizedSaving"
+            @change="toggleStartMinimizedToTray"
+          />
+          <span>{{ t('general.startup.minimized.label') }}</span>
+        </label>
+        <span class="setting-hint ui-hint ui-hint--choice">{{ t('general.startup.minimized.hint') }}</span>
+      </div>
+
+      <div class="window-actions">
+        <label class="ui-label" for="minimize-action">{{ t('general.minimize_action.label') }}</label>
+        <select
+          id="minimize-action"
+          class="ui-select"
+          :value="hideOnMinimize ? 'tray' : 'taskbar'"
+          :disabled="hideOnMinimizeSaving"
+          @change="onMinimizeActionChange"
+        >
+          <option value="taskbar">{{ t('general.minimize_action.taskbar') }}</option>
+          <option value="tray">{{ t('general.minimize_action.tray') }}</option>
+        </select>
+
+        <label class="ui-label" for="close-action">{{ t('general.close_action.label') }}</label>
+        <select
+          id="close-action"
+          class="ui-select"
+          :value="closeToTray ? 'tray' : 'exit'"
+          :disabled="closeToTraySaving"
+          @change="onCloseActionChange"
+        >
+          <option value="tray">{{ t('general.close_action.tray') }}</option>
+          <option value="exit">{{ t('general.close_action.exit') }}</option>
+        </select>
+      </div>
+      <div class="ui-hint">{{ t('general.close_action.hint') }}</div>
+    </section>
+
     <!-- Window behavior -->
     <section class="settings-group ui-section">
       <h3 class="settings-group-title ui-group-title">{{ t('general.groups.window') }}</h3>
@@ -494,20 +805,6 @@ watch(loggingSettings, (newSettings) => {
         </label>
         <span class="setting-hint ui-hint">{{ t('general.start_compact.hint') }}</span>
         <span class="setting-hint ui-hint">{{ t('general.start_compact.view_hint') }}</span>
-      </div>
-
-      <div class="general-row">
-        <label class="ui-choice-label setting-label">
-          <input
-            :checked="hideOnMinimize"
-            :disabled="hideOnMinimizeSaving"
-            @change="toggleHideOnMinimize"
-            type="checkbox"
-            class="ui-choice-input"
-          />
-          <span>{{ t('general.hide_on_minimize.label') }}</span>
-        </label>
-        <span class="setting-hint ui-hint">{{ t('general.hide_on_minimize.hint') }}</span>
       </div>
 
       <div class="general-row">
@@ -828,6 +1125,37 @@ watch(loggingSettings, (newSettings) => {
   margin-bottom: 0;
 }
 
+[data-startup-window-section] {
+  container-type: inline-size;
+}
+
+[data-startup-window-section] .general-row {
+  margin-bottom: 0.625rem;
+}
+
+.window-actions {
+  display: grid;
+  grid-template-columns: max-content 12.5rem;
+  align-items: center;
+  gap: 0.5rem var(--ui-row-label-gap-side);
+}
+
+.window-actions .ui-select {
+  width: 100%;
+  min-width: 0;
+}
+
+@container (max-width: 26rem) {
+  .window-actions {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 0.25rem;
+  }
+
+  .window-actions select + label {
+    margin-top: 0.375rem;
+  }
+}
+
 .output-placement-row {
   display: flex;
   align-items: center;
@@ -862,6 +1190,38 @@ watch(loggingSettings, (newSettings) => {
   font-size: var(--ui-text-size-hint);
   font-weight: var(--ui-text-weight-hint);
   color: var(--warning-text-bright);
+}
+
+/* Status row for a failed read / unverified write: icon + wrapping text +
+   retry action. Not indented like .setting-warning so the action button keeps
+   room on a narrow width; the text wraps inside the card. */
+.startup-status-row {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.4rem var(--ui-row-label-gap-side);
+  margin-top: 0.5rem;
+  font-size: var(--ui-text-size-hint);
+  font-weight: var(--ui-text-weight-hint);
+  color: var(--warning-text-bright);
+}
+
+.startup-status-row svg {
+  flex: 0 0 auto;
+  margin-top: 0.15em;
+}
+
+.startup-status-text {
+  overflow-wrap: anywhere;
+}
+
+.startup-action-button {
+  flex: 0 0 auto;
+}
+
+/* One-step repair button under the mismatch hint. */
+.general-row > .startup-action-button {
+  margin-top: 0.4rem;
 }
 
 .logging-controls-row {

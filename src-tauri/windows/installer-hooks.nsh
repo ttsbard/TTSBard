@@ -35,3 +35,45 @@
       Pop $R0
   ${EndIf}
 !macroend
+
+; Clean up only TTSBard's own per-user autostart entry on full uninstall
+; (ROADMAP-150 review 002). The `Run` value is deleted only when it still
+; starts with the quoted absolute path of the executable this installer
+; installed ($INSTDIR\${MAINBINARYNAME}.exe) and nothing else follows except
+; arguments after a space. A value pointing elsewhere (another copy), a missing
+; or unreadable one, and an unparsable one all stay untouched: the entry and
+; the system StartupApproved choice belong to the user, and unclear ownership
+; must never delete it. Updates ($UpdateMode = 1) always preserve both the
+; registration and its StartupApproved block state.
+!macro NSIS_HOOK_POSTUNINSTALL
+  ${If} $UpdateMode <> 1
+    Push $R0
+    Push $R1
+    Push $R2
+    Push $R3
+    ReadRegStr $R0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TTSBard"
+    ${IfNot} ${Errors}
+      ; The app always writes `"$INSTDIR\...\${MAINBINARYNAME}.exe" --autostart`
+      ; with a quoted path, so prefix comparison identifies its own entry.
+      ; NSIS string comparison is case-insensitive, which absorbs drive-letter
+      ; and directory-case differences.
+      StrCpy $R1 '"$INSTDIR\${MAINBINARYNAME}.exe"'
+      StrLen $R2 $R1
+      StrCpy $R3 $R0 $R2 0
+      ${If} $R3 == $R1
+        ; The remainder must be empty (bare own path) or start with a space
+        ; (arguments); anything else means unclear ownership.
+        StrCpy $R3 $R0 1 $R2
+        ${If} $R3 == " "
+        ${OrIf} $R0 == $R1
+          DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TTSBard"
+          DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "TTSBard"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    Pop $R3
+    Pop $R2
+    Pop $R1
+    Pop $R0
+  ${EndIf}
+!macroend

@@ -27,6 +27,8 @@ function createSettings(overrides?: Partial<GeneralSettingsDto>): GeneralSetting
     show_playback_on_start: false,
     start_compact: false,
     hide_on_minimize: false,
+    start_minimized_to_tray: false,
+    close_to_tray: true,
     ...overrides,
   }
 }

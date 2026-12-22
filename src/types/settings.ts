@@ -442,6 +442,8 @@ export interface GeneralSettingsDto {
   show_playback_on_start: boolean
   start_compact: boolean
   hide_on_minimize: boolean
+  start_minimized_to_tray: boolean
+  close_to_tray: boolean
 }
 
 // ============================================================================

@@ -2142,6 +2142,12 @@ pub struct AppSettings {
     /// Скрывать свёрнутое главное окно с панели задач (в трей)
     #[serde(default)]
     pub hide_on_minimize: bool,
+    /// При автозапуске открывать главное окно свёрнутым в трей (ROADMAP-150)
+    #[serde(default)]
+    pub start_minimized_to_tray: bool,
+    /// Скрывать главное окно в трей при нажатии кнопки закрытия × (ROADMAP-150)
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     /// Проверка обновлений через GitHub Releases (ROADMAP-141). Backend-only
     /// секция расписания (только переключатели и интервал): в IPC DTO не
     /// выводится, фронтенд получает её через `get_update_status` /
@@ -2184,6 +2190,8 @@ impl Default for AppSettings {
             show_playback_on_start: false,
             start_compact: false,
             hide_on_minimize: false,
+            start_minimized_to_tray: false,
+            close_to_tray: true,
             updates: UpdateSettings::default(),
         }
     }
@@ -4261,6 +4269,21 @@ impl SettingsManager {
     /// Set hide main window on minimize
     pub fn set_hide_on_minimize(&self, value: bool) -> Result<()> {
         self.update_field("/hide_on_minimize", &value)
+    }
+
+    /// Set start minimized to tray preference
+    pub fn set_start_minimized_to_tray(&self, value: bool) -> Result<()> {
+        self.update_field("/start_minimized_to_tray", &value)
+    }
+
+    /// Get close-button action (`true` = hide to tray, `false` = exit)
+    pub fn get_close_to_tray(&self) -> bool {
+        self.cache.read().close_to_tray
+    }
+
+    /// Set close-button action (`true` = hide to tray, `false` = exit)
+    pub fn set_close_to_tray(&self, value: bool) -> Result<()> {
+        self.update_field("/close_to_tray", &value)
     }
 
     // ========== Update Check Settings (ROADMAP-141) ==========
@@ -6404,6 +6427,43 @@ mod tests {
                 .expect("round-trip deserialize");
         assert!(round.hide_on_minimize);
         assert!(round.show_playback_on_start);
+    }
+
+    #[test]
+    fn roadmap_150_startup_and_close_defaults_and_legacy_profile() {
+        let defaults = AppSettings::default();
+        assert!(!defaults.start_minimized_to_tray);
+        assert!(!defaults.hide_on_minimize);
+        assert!(defaults.close_to_tray);
+
+        // Legacy profile without the new fields: autostart flags default false,
+        // close_to_tray defaults true (hide to tray), and existing hide_on_minimize
+        // is preserved.
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("start_minimized_to_tray");
+        obj.remove("close_to_tray");
+        obj.insert("hide_on_minimize".into(), serde_json::Value::Bool(true));
+
+        let loaded: AppSettings = serde_json::from_value(value).unwrap();
+        assert!(!loaded.start_minimized_to_tray);
+        assert!(loaded.hide_on_minimize);
+        assert!(loaded.close_to_tray);
+
+        // Autostart registration is not a settings field (ROADMAP-150 review 002):
+        // it lives only in the registry. A legacy profile that still carries the
+        // extra `launch_at_startup` key must deserialize without error, must not
+        // lose any other stored value, and `update_field` writes must keep the
+        // unknown key on disk.
+        let mut legacy = serde_json::to_value(&defaults).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.insert("launch_at_startup".into(), serde_json::Value::Bool(true));
+        obj.insert("start_minimized_to_tray".into(), serde_json::Value::Bool(true));
+        obj.insert("close_to_tray".into(), serde_json::Value::Bool(false));
+        let loaded: AppSettings =
+            serde_json::from_value(legacy).expect("profile with the legacy key must deserialize");
+        assert!(loaded.start_minimized_to_tray);
+        assert!(!loaded.close_to_tray);
     }
 
     // ==================== UI Language tests ====================

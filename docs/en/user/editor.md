@@ -150,15 +150,20 @@ window while remembering Mono as the compact view.
 
 Minimizing does not stop speech or integrations.
 
-- **Minimize** leaves the window on the taskbar and an icon in the tray.
-  The hide-from-taskbar-on-minimize setting under Settings → General is off
-  by default; enable it for tray-only hiding at the next minimize. It persists.
+- **Autostart.** Under Settings → General → Startup and window behavior you can
+  enable **Launch at Windows sign-in** (per-user) and **Start minimized to tray**.
+  Manual launch always opens the window in the chosen mode.
+- **Minimize.** Under **When minimizing**, choose whether `—` and system minimize
+  keep the window on the taskbar (default) or hide it to the tray. Applies immediately.
+- **Close button (`×`).** Normal and compact title bars include `×` next to
+  minimize. Under **When closing with ×**, choose **Hide to tray** (default) or
+  **Exit app**. When hidden, TTSBard keeps running and you can exit from the tray menu.
 - **Restore** via the tray icon/menu or starting TTSBard again from Start/a
   shortcut. The same window, text and queue return. If a disconnected monitor
   leaves the window off-screen or mostly invisible, it is centered on the
   primary monitor. Startup performs the same check and saves the recovered position.
-- **Quit** with Alt+F4 in the main window, the system close command or tray
-  **Quit**. The title bar has no close button. All exit paths save data normally.
+- **Quit** with `Alt+F4` in the main window, the system close command or tray
+  **Quit** always exits and saves data regardless of the `×` setting.
 - **One instance** runs per Windows session. A second launch asks the existing
   instance to show its window and exits.
 

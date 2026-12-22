@@ -603,6 +603,109 @@ pub async fn set_hide_on_minimize(
     Ok(())
 }
 
+/// Read the current per-user Windows autostart registration & approval state.
+#[tauri::command]
+pub async fn get_autostart_status() -> Result<crate::autostart::AutostartStatusDto, String> {
+    tauri::async_runtime::spawn_blocking(crate::autostart::read_autostart_status)
+        .await
+        .map_err(|e| format!("Failed to read autostart status: {}", e))?
+}
+
+/// Enable or disable per-user Windows autostart.
+///
+/// The registry is the single source of truth: nothing is written to
+/// `settings.json` after the registry change, so a failed settings save can
+/// never leave the UI checkbox and Windows in disagreement (ROADMAP-150
+/// review 002). The returned outcome carries a fresh post-write registry read;
+/// `verified: false` means the state is indeterminate — the UI must not roll
+/// back its optimistic value on it. A disable request never deletes an entry
+/// pointing to another executable; see
+/// [`crate::autostart::AutostartWriteOutcome::foreign_entry_kept`].
+#[tauri::command]
+pub async fn set_launch_at_startup(
+    value: bool,
+) -> Result<crate::autostart::AutostartWriteOutcome, String> {
+    tauri::async_runtime::spawn_blocking(move || crate::autostart::apply_autostart_registration(value))
+        .await
+        .map_err(|e| format!("Failed to update autostart registration: {}", e))?
+}
+
+/// Set whether autostart launches the main window hidden in the tray.
+#[tauri::command]
+pub async fn set_start_minimized_to_tray(
+    value: bool,
+    app_handle: AppHandle,
+    settings_manager: State<'_, SettingsManager>,
+) -> Result<(), String> {
+    super::persist_blocking(settings_manager.inner(), move |mgr| {
+        mgr.set_start_minimized_to_tray(value)
+    })
+    .await?;
+    super::emit_settings_changed(&app_handle);
+    Ok(())
+}
+
+/// Set what the titlebar close button (`×`) does: `true` hides to tray, `false` exits.
+#[tauri::command]
+pub async fn set_close_to_tray(
+    value: bool,
+    app_handle: AppHandle,
+    settings_manager: State<'_, SettingsManager>,
+) -> Result<(), String> {
+    super::persist_blocking(settings_manager.inner(), move |mgr| {
+        mgr.set_close_to_tray(value)
+    })
+    .await?;
+    super::emit_settings_changed(&app_handle);
+    Ok(())
+}
+
+/// Decide the titlebar close (`×`) action from `close_to_tray`:
+/// `true` -> `Hide`, `false` -> `Close`.
+pub(crate) fn titlebar_close_action(close_to_tray: bool) -> TitlebarCloseAction {
+    if close_to_tray {
+        TitlebarCloseAction::Hide
+    } else {
+        TitlebarCloseAction::Close
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TitlebarCloseAction {
+    Hide,
+    Close,
+}
+
+/// Handle a click on the custom titlebar close button (`×`).
+/// Keep the webview alive for the editor flush when quitting from the titlebar.
+#[tauri::command]
+pub async fn close_main_window_by_button(
+    app_handle: AppHandle,
+    settings_manager: State<'_, SettingsManager>,
+) -> Result<(), String> {
+    match titlebar_close_action(settings_manager.get_close_to_tray()) {
+        TitlebarCloseAction::Hide => {
+            let window = app_handle
+                .get_webview_window("main")
+                .ok_or_else(|| "Main window not found".to_string())?;
+            info!("Main window hidden to tray via titlebar close button");
+            window.hide().map_err(|e| e.to_string())
+        }
+        TitlebarCloseAction::Close => super::quit_app(app_handle).await,
+    }
+}
+
+#[cfg(test)]
+mod titlebar_tests {
+    use super::{titlebar_close_action, TitlebarCloseAction};
+
+    #[test]
+    fn titlebar_close_respects_tray_preference() {
+        assert_eq!(titlebar_close_action(true), TitlebarCloseAction::Hide);
+        assert_eq!(titlebar_close_action(false), TitlebarCloseAction::Close);
+    }
+}
+
 /// Get all hotkey settings
 #[tauri::command]
 pub async fn get_hotkey_settings(

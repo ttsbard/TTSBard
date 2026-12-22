@@ -60,6 +60,8 @@ function createSettings(hideExtra = false): AppSettingsDto {
       show_playback_on_start: false,
       start_compact: false,
       hide_on_minimize: false,
+      start_minimized_to_tray: false,
+      close_to_tray: true,
     },
     logging: {
       level: 'info',
@@ -139,15 +141,22 @@ function getIntervalSelect(root: HTMLElement): HTMLSelectElement {
 async function mountGeneralSettings(
   initialHideButtons = false,
   status: UpdateStatusDto | null = cardStatus(),
+  invokeOverride?: (cmd: string, args?: unknown) => Promise<unknown>,
 ) {
   container = document.createElement('div')
   document.body.appendChild(container)
 
   const settingsRef = ref<AppSettingsDto | null>(createSettings(initialHideButtons))
   const mockedInvoke = vi.mocked(invoke)
-  mockedInvoke.mockImplementation(async (cmd) => {
+  mockedInvoke.mockImplementation(async (cmd, args) => {
+    if (invokeOverride) {
+      return invokeOverride(cmd, args)
+    }
     if (cmd === 'storage_get_data_info') {
       return { path: 'C:\\data', is_default: true }
+    }
+    if (cmd === 'get_autostart_status') {
+      return { registered: false, blocked_by_windows: false, matches_current_exe: false, has_autostart_flag: false }
     }
     return undefined
   })
@@ -770,5 +779,423 @@ describe('SettingsGeneral audio output placement (ROADMAP-143)', () => {
     await flushAsync()
     expect(localStorage.getItem('app-output-controls-placement')).toBe('titlebar')
     expect(select.value).toBe('titlebar')
+  })
+})
+
+describe('SettingsGeneral startup and window behavior (ROADMAP-150 review 002)', () => {
+  interface AutostartStatus {
+    registered: boolean
+    blocked_by_windows: boolean
+    matches_current_exe: boolean
+    has_autostart_flag: boolean
+  }
+  interface AutostartWriteOutcome {
+    status: AutostartStatus | null
+    verified: boolean
+    foreign_entry_kept: boolean
+  }
+
+  const status = (overrides: Partial<AutostartStatus> = {}): AutostartStatus => ({
+    registered: true,
+    blocked_by_windows: false,
+    matches_current_exe: true,
+    has_autostart_flag: true,
+    ...overrides,
+  })
+  const unregistered = (): AutostartStatus =>
+    status({ registered: false, matches_current_exe: false, has_autostart_flag: false })
+  const applied = (
+    registryStatus: AutostartStatus,
+    overrides: Partial<AutostartWriteOutcome> = {},
+  ): AutostartWriteOutcome => ({
+    status: registryStatus,
+    verified: true,
+    foreign_entry_kept: false,
+    ...overrides,
+  })
+
+  function getLaunchCheckbox(root: HTMLElement): HTMLInputElement {
+    const input = root.querySelector<HTMLInputElement>('input[data-setting="launch_at_startup"]')
+    if (!input) throw new Error('launch_at_startup checkbox not found')
+    return input
+  }
+
+  function getMinimizedCheckbox(root: HTMLElement): HTMLInputElement {
+    const input = root.querySelector<HTMLInputElement>('input[data-setting="start_minimized_to_tray"]')
+    if (!input) throw new Error('start_minimized_to_tray checkbox not found')
+    return input
+  }
+
+  const sectionOf = (root: HTMLElement) => root.querySelector('[data-startup-window-section]')!
+
+  it('renders defaults, gates start_minimized_to_tray on confirmed registration, and rolls back on a failed write', async () => {
+    let failAutostart = false
+    const { container, settingsRef, onShowMessage, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          return unregistered()
+        }
+        if (cmd === 'set_launch_at_startup') {
+          if (failAutostart) throw new Error('registry denied')
+          return applied(status())
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    const minimizedCheckbox = getMinimizedCheckbox(container)
+    const minimizeSelect = container.querySelector<HTMLSelectElement>('#minimize-action')!
+    const closeSelect = container.querySelector<HTMLSelectElement>('#close-action')!
+
+    expect(launchCheckbox.checked).toBe(false)
+    expect(minimizedCheckbox.checked).toBe(false)
+    expect(minimizedCheckbox.disabled).toBe(true)
+    expect(minimizeSelect.value).toBe('taskbar')
+    expect(closeSelect.value).toBe('tray')
+
+    // Failed registry write: the re-read confirms nothing landed, the checkbox
+    // rolls back to the registry-confirmed value and an error is shown.
+    failAutostart = true
+    launchCheckbox.checked = true
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(false)
+    expect(minimizedCheckbox.disabled).toBe(true)
+    expect(onShowMessage).toHaveBeenCalledWith(expect.any(String), 'error')
+
+    // Succeeding retry enables start_minimized_to_tray.
+    failAutostart = false
+    launchCheckbox.checked = true
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(true)
+    expect(minimizedCheckbox.disabled).toBe(false)
+
+    // Changing minimize and close selects invokes the expected commands and
+    // never touches the registry-backed registration state.
+    minimizeSelect.value = 'tray'
+    minimizeSelect.dispatchEvent(new Event('change'))
+    closeSelect.value = 'exit'
+    closeSelect.dispatchEvent(new Event('change'))
+    await flushAsync()
+    expect(invoke).toHaveBeenCalledWith('set_hide_on_minimize', { value: true })
+    expect(invoke).toHaveBeenCalledWith('set_close_to_tray', { value: false })
+    expect(launchCheckbox.checked).toBe(true)
+
+    // A settings snapshot refresh must not flip the registration checkbox:
+    // the registry is the only source for it.
+    settingsRef.value = createSettings(false)
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(true)
+    await unmount()
+  })
+
+  it('disables the dependent checkbox while the registration write is in flight', async () => {
+    const gate = deferred<AutostartWriteOutcome>()
+    const { container, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          return unregistered()
+        }
+        if (cmd === 'set_launch_at_startup') {
+          return gate.promise
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    const minimizedCheckbox = getMinimizedCheckbox(container)
+    expect(minimizedCheckbox.disabled).toBe(true)
+
+    launchCheckbox.checked = true
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+
+    // Confirmed registration only — the dependent checkbox is locked while
+    // the registration write is still unverified.
+    expect(launchCheckbox.checked).toBe(true)
+    expect(minimizedCheckbox.disabled).toBe(true)
+
+    gate.resolve(applied(status()))
+    await flushAsync()
+    expect(minimizedCheckbox.disabled).toBe(false)
+    await unmount()
+  })
+
+  it('shows the system-block warning and the repair action together when both apply', async () => {
+    const { container, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          // Registered, blocked by Windows, and pointing at another exe:
+          // both facts are reported at once.
+          return status({ blocked_by_windows: true, matches_current_exe: false })
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const section = sectionOf(container)
+    // The blocked warning stays and the mismatch repair action remains
+    // available next to it.
+    expect(section.querySelector('[role="status"]')?.textContent).toBeTruthy()
+    expect(section.querySelector('button.startup-action-button')).not.toBeNull()
+    await unmount()
+  })
+
+  it('shows an unknown state with a retry action when the registry read fails, never "off"', async () => {
+    let failRead = true
+    const { container, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          if (failRead) throw new Error('registry read denied')
+          return unregistered()
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    const minimizedCheckbox = getMinimizedCheckbox(container)
+
+    // A failed read leaves the checkbox unknown (indeterminate + disabled),
+    // never presented as the confirmed "off" state.
+    expect(launchCheckbox.disabled).toBe(true)
+    expect(launchCheckbox.indeterminate).toBe(true)
+    expect(minimizedCheckbox.disabled).toBe(true)
+    const statusRow = sectionOf(container).querySelector('[role="status"]')!
+    expect(statusRow.textContent?.trim()).toBeTruthy()
+    expect(statusRow.querySelector('button')).not.toBeNull()
+
+    // The retry action re-reads the registry and restores the section.
+    failRead = false
+    statusRow.querySelector('button')!.dispatchEvent(new Event('click'))
+    await flushAsync()
+    expect(launchCheckbox.disabled).toBe(false)
+    expect(launchCheckbox.indeterminate).toBe(false)
+    expect(sectionOf(container).querySelector('[role="status"]')).toBeNull()
+    await unmount()
+  })
+
+  it('keeps the requested value as indeterminate when a write cannot be verified, without rollback', async () => {
+    let failWrite = false
+    let failVerify = false
+    const { container, onShowMessage, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          if (failVerify) throw new Error('verification read denied')
+          return unregistered()
+        }
+        if (cmd === 'set_launch_at_startup') {
+          if (failWrite) throw new Error('registry write denied')
+          return applied(status())
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    expect(launchCheckbox.checked).toBe(false)
+
+    // The write fails and the verification read fails too: the state is
+    // indeterminate, the requested value stays visible (the change may have
+    // landed) and no false rollback happens.
+    failWrite = true
+    failVerify = true
+    launchCheckbox.checked = true
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+    // The requested value stays visible with the indeterminate status row and
+    // a retry action; no error-driven rollback happens.
+    expect(launchCheckbox.checked).toBe(true)
+    expect(sectionOf(container).querySelector('[role="status"]')?.querySelector('button')).not.toBeNull()
+    expect(onShowMessage).not.toHaveBeenCalledWith(expect.any(String), 'error')
+
+    // A later successful re-read settles the state (the write had failed).
+    failVerify = false
+    sectionOf(container)
+      .querySelector('[role="status"]')!
+      .querySelector('button')!
+      .dispatchEvent(new Event('click'))
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(false)
+    expect(launchCheckbox.indeterminate).toBe(false)
+    await unmount()
+  })
+
+  it('does not roll back when a write errors after the registry read confirms the change', async () => {
+    let failWrite = true
+    let registeredInRegistry = false
+    const { container, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          return registeredInRegistry ? status() : unregistered()
+        }
+        if (cmd === 'set_launch_at_startup') {
+          // The write landed, then the command failed on a later step.
+          registeredInRegistry = true
+          if (failWrite) throw new Error('post-write step failed')
+          return applied(status())
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    expect(launchCheckbox.checked).toBe(false)
+
+    launchCheckbox.checked = true
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+
+    // The re-read confirms the registration: the confirmed value stays, no
+    // rollback to the stale pre-write value.
+    expect(launchCheckbox.checked).toBe(true)
+    expect(launchCheckbox.indeterminate).toBe(false)
+    await unmount()
+  })
+
+  it('keeps a foreign autostart entry on disable and reports it instead of deleting', async () => {
+    let foreign = true
+    const { container, onShowMessage, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          return foreign ? status({ matches_current_exe: false }) : unregistered()
+        }
+        if (cmd === 'set_launch_at_startup') {
+          // The backend keeps an entry pointing to another executable and
+          // reports it instead of deleting another copy's registration.
+          return foreign
+            ? applied(status({ matches_current_exe: false }), { foreign_entry_kept: true })
+            : applied(unregistered())
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    expect(launchCheckbox.checked).toBe(true)
+
+    // Disabling does not remove a foreign entry: the checkbox stays registered
+    // and the user is told the entry was left untouched.
+    launchCheckbox.checked = false
+    launchCheckbox.dispatchEvent(new Event('change'))
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(true)
+    expect(onShowMessage).toHaveBeenCalledWith(expect.any(String), 'warning')
+    await unmount()
+  })
+
+  it('repairs a mismatched entry in one step from the fix action', async () => {
+    let repaired = false
+    const { container, mockedInvoke, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          return repaired ? status() : status({ has_autostart_flag: false })
+        }
+        if (cmd === 'set_launch_at_startup') {
+          repaired = true
+          return applied(status())
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    expect(launchCheckbox.checked).toBe(true)
+
+    // Mismatch (registered, but the command misses the --autostart flag):
+    // a hint plus the explicit one-step repair action.
+    const fixButton = sectionOf(container).querySelector('button.startup-action-button')
+    expect(fixButton).not.toBeNull()
+
+    fixButton!.dispatchEvent(new Event('click'))
+    await flushAsync()
+    expect(mockedInvoke).toHaveBeenCalledWith('set_launch_at_startup', { value: true })
+    expect(launchCheckbox.checked).toBe(true)
+    expect(sectionOf(container).querySelector('button.startup-action-button')).toBeNull()
+    await unmount()
+  })
+
+  it('ignores a late autostart answer after a newer read wins', async () => {
+    const firstRead = deferred<AutostartStatus>()
+    const secondRead = deferred<AutostartStatus>()
+    let readIndex = 0
+    const { container, unmount } = await mountGeneralSettings(
+      false,
+      cardStatus(),
+      async (cmd: string) => {
+        if (cmd === 'get_autostart_status') {
+          readIndex += 1
+          return readIndex === 1 ? firstRead.promise : secondRead.promise
+        }
+        if (cmd === 'storage_get_data_info') {
+          return { path: 'C:\\data', is_default: true }
+        }
+        return undefined
+      },
+    )
+
+    const launchCheckbox = getLaunchCheckbox(container)
+    // The initial mount read is still pending: unknown state, not "off".
+    expect(launchCheckbox.disabled).toBe(true)
+    expect(launchCheckbox.indeterminate).toBe(true)
+
+    // A focus-triggered re-read starts while the first one is pending.
+    window.dispatchEvent(new Event('focus'))
+    await flushAsync()
+
+    // The newer read resolves first with a registered entry.
+    secondRead.resolve(status())
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(true)
+    expect(launchCheckbox.disabled).toBe(false)
+
+    // The stale first answer resolves late and must not overwrite the newer one.
+    firstRead.resolve(unregistered())
+    await flushAsync()
+    expect(launchCheckbox.checked).toBe(true)
+    await unmount()
   })
 })

@@ -597,8 +597,15 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
                 main_window.set_size(tauri::Size::Physical(tauri::PhysicalSize { width, height }));
             info!(width, height, "Main window started in compact mode");
         }
-        let _ = main_window.show();
-        info!("Main window shown");
+        if should_show_main_window_on_startup(
+            crate::autostart::is_autostart_launch(),
+            settings.start_minimized_to_tray,
+        ) {
+            let _ = main_window.show();
+            info!("Main window shown");
+        } else {
+            info!("Main window kept hidden in tray (autostart + start_minimized_to_tray)");
+        }
     }
 
     // Auto-show playback control window on start if setting enabled
@@ -1140,6 +1147,15 @@ fn ensure_main_window_visible(
         );
         recover_main_window_to_primary(window, windows_manager, action);
     }
+}
+
+/// Pure predicate: show the main window at startup unless launched with `--autostart`
+/// while `start_minimized_to_tray` is enabled.
+pub(crate) fn should_show_main_window_on_startup(
+    autostart_launch: bool,
+    start_minimized_to_tray: bool,
+) -> bool {
+    !(autostart_launch && start_minimized_to_tray)
 }
 
 /// Show (restore) the main webview window: show, unminimize, and focus.
@@ -2223,5 +2239,13 @@ mod tests {
             app_state.tts_registry.lock().get("elevenlabs").is_none(),
             "ElevenLabs is registered by init_tts_provider only; the helper must not duplicate it"
         );
+    }
+
+    #[test]
+    fn startup_hides_main_window_only_when_autostart_and_start_minimized_are_both_active() {
+        assert!(super::should_show_main_window_on_startup(false, false));
+        assert!(super::should_show_main_window_on_startup(false, true));
+        assert!(super::should_show_main_window_on_startup(true, false));
+        assert!(!super::should_show_main_window_on_startup(true, true));
     }
 }
