@@ -5,6 +5,7 @@
 mod constants;
 pub mod dto;
 mod hotkeys;
+mod lab;
 mod persistence;
 mod recovery;
 mod settings;
@@ -18,6 +19,9 @@ pub use dto::{
     VrchatSettingsDto, VtsHotkeyInfoDto,
 };
 pub use hotkeys::{EditorHotkeySettings, Hotkey, HotkeyModifier, HotkeySettings};
+pub use lab::{
+    is_managed_sound_path, managed_sound_file_name, LabSettings, LabSoundCue, MANAGED_SOUNDS_DIR,
+};
 pub use persistence::{backup_json_copy, config_write_lock, replace_file_atomically};
 pub use recovery::{
     normalize_detected_locale, normalize_detected_theme, BackupOutcome, SettingsFailureStage,

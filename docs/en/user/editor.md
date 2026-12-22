@@ -4,6 +4,8 @@
 
 For initial TTS configuration, start with the [user guide](guide.md).
 
+To type a message while the game stays active, try [background input on Windows](../experimental/background-input.md).
+
 ## Global shortcuts
 
 | Default | Action |

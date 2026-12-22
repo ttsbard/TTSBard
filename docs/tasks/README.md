@@ -13,4 +13,4 @@ decision или профильной документации. Каталог н
 
 ## Текущие задачи
 
-Нет текущих задач.
+- [TASK-130 — Панель Lab и звуки фонового ввода](130-lab-background-input.md) — `planned`, [ROADMAP-148](../roadmap/active/148-no-focus-editor.md).

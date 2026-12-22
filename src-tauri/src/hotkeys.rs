@@ -62,7 +62,8 @@ fn should_register(hotkey: &Hotkey) -> bool {
 /// `toggle_minimal_mode` are main-window-local keymap bindings, so none of them
 /// belongs here.
 #[cfg(target_os = "windows")]
-const OS_REGISTERED_GLOBAL_NAMES: [&str; 6] = [
+const OS_REGISTERED_GLOBAL_NAMES: [&str; 7] = [
+    "no_focus_capture",
     "sound_panel",
     "main_window",
     "playback_pause",
@@ -256,7 +257,23 @@ pub fn handle_main_window(app_handle: AppHandle) {
 /// Unified action runner for Intercept bindings.
 /// Dispatches a string action to the corresponding handler.
 pub fn run_action(app_handle: &AppHandle, action: &str) {
+    // While a no-focus capture session owns the keyboard, ordinary bound
+    // actions must not fire from queued intercept events. Only the capture
+    // action itself is allowed to run.
+    if crate::capture::is_active() && action != "no_focus_capture" {
+        tracing::debug!(action, "Intercept action suppressed during text capture");
+        return;
+    }
+
     match action {
+        "no_focus_capture" => {
+            if let Err(error) = crate::capture::arm_from_foreground(
+                app_handle,
+                crate::capture::CaptureStart::Intercept,
+            ) {
+                tracing::warn!(error = %error, "No-focus capture action ignored");
+            }
+        }
         "show_main_window" => {
             handle_main_window(app_handle.clone());
         }
@@ -308,10 +325,12 @@ fn register_hotkey_internal(
 
     // Register the handler
     let app_handle_clone = app_handle.clone();
+    let capture_shortcut = name == "no_focus_capture";
     global_shortcut.on_shortcut(shortcut, move |_app, _shortcut, event| {
         if event.state != ShortcutState::Pressed {
             return;
         }
+        if crate::capture::is_active() && !capture_shortcut { return; }
         handler(app_handle_clone.clone());
     })?;
     track_shortcut(shortcut);
@@ -337,6 +356,23 @@ fn register_binding_by_name(
             let app_state_sp = app_state.clone();
             register_hotkey_internal(app_handle, app_state, name, shortcut, move |app_handle| {
                 handle_sound_panel(app_state_sp.clone(), app_handle);
+            })
+        }
+        "no_focus_capture" => {
+            register_hotkey_internal(app_handle, app_state, name, shortcut, |app| {
+                // While a session is active, the automatic WM_HOTKEY repeats
+                // of a chord the player still holds must neither cancel nor
+                // restart it: only a release seen since arming re-arms the
+                // cancel gesture (a fresh re-press).
+                if crate::capture::is_active() && !crate::capture::hotkey_cancel_allowed() {
+                    return;
+                }
+                if let Err(error) = crate::capture::arm_from_foreground(
+                    &app,
+                    crate::capture::CaptureStart::GlobalHotkey,
+                ) {
+                    tracing::warn!(error = %error, "No-focus capture hotkey ignored");
+                }
             })
         }
         "main_window" => {
@@ -789,7 +825,7 @@ mod tests {
         assert!(register_all_listed_bindings(|_| Ok(())).is_ok());
     }
 
-    /// Only the six module-owned global shortcuts are registered with the OS;
+    /// Only the seven module-owned global shortcuts are registered with the OS;
     /// OCR and the main-window-local bindings must never be released by a
     /// per-binding toggle.
     #[cfg(target_os = "windows")]

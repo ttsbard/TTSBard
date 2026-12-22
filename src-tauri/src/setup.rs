@@ -1298,9 +1298,14 @@ fn init_hooks(
 ) -> Result<(), Box<dyn std::error::Error>> {
     use crate::soundpanel::initialize_soundpanel_hook;
 
-    let hook_manager = initialize_soundpanel_hook(soundpanel_state.clone(), app_handle);
+    let hook_manager = initialize_soundpanel_hook(soundpanel_state.clone(), app_handle.clone());
     *app_state.soundpanel_hook.lock() = Some(hook_manager);
     info!("[SOUNDPANEL] Keyboard hook initialized");
+
+    // The no-focus capture controller shares the single keyboard hook above
+    // and owns only session bookkeeping, translation and bounded lifecycle.
+    crate::capture::initialize(app_handle);
+    info!("[CAPTURE] No-focus capture controller initialized");
 
     Ok(())
 }

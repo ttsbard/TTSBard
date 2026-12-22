@@ -173,6 +173,7 @@ pub(crate) fn intercept_action_label(action: &str) -> String {
         "playback_stop" => "Остановить",
         "playback_repeat" => "Повторить",
         "ocr_capture" => "OCR: захват области",
+        "no_focus_capture" => "Захват текста без фокуса",
         other => other,
     }
     .to_string()
@@ -192,6 +193,7 @@ pub(crate) fn global_binding_label(name: &str) -> &'static str {
         "return_previous_window" => "Возврат в предыдущее окно",
         "toggle_minimal_mode" => "Компактный режим",
         "ocr_capture" => "OCR: захват области",
+        "no_focus_capture" => "Захват текста без фокуса",
         _ => "другой глобальный хоткей",
     }
 }

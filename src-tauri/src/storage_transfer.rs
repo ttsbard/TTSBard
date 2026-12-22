@@ -159,6 +159,20 @@ pub(crate) fn build_transfer_plan(
             target_dir: ac_target,
             files,
         });
+
+        // Управляемые копии звуков Lab (ROADMAP-148) живут в корне данных;
+        // без них относительные пути в настройках теряют смысл после переноса.
+        let sounds_src = source_root.join(crate::config::MANAGED_SOUNDS_DIR);
+        let sounds_tgt = target_root.join(crate::config::MANAGED_SOUNDS_DIR);
+        let sounds_files = collect_files(&sounds_src, &sounds_tgt)?;
+        if !sounds_files.is_empty() {
+            total_bytes += sounds_files.iter().map(|f| f.size).sum::<u64>();
+            units.push(CopyUnit {
+                source_dir: sounds_src,
+                target_dir: sounds_tgt,
+                files: sounds_files,
+            });
+        }
     }
 
     Ok(TransferPlan {
@@ -1049,6 +1063,35 @@ mod tests {
         assert!(plan.models_migrated);
         // a.wav(7) + b.wav(7) + m.onnx(10) = 24
         assert_eq!(plan.total_bytes, 24);
+    }
+
+    /// Управляемые копии звуков Lab (`sounds/background-input/`) лежат в корне
+    /// данных и переносятся целиком вместе с остальными файлами: относительные
+    /// пути в настройках остаются действительными после переноса.
+    #[test]
+    fn plan_includes_managed_lab_sound_copies() {
+        let root = tmp_dir("plan-lab-sounds");
+        let src = source_with_data(&root);
+        let managed_rel = "sounds/background-input/ready-1a2b3c4d5e6f7a8b.wav";
+        write_bytes(&src.join(managed_rel), b"lab-sound");
+        let target = root.join("dst");
+        let config = root.join("cfg");
+        std::fs::create_dir_all(&config).unwrap();
+
+        let plan =
+            build_transfer_plan(&src, &target, &src.join("audio_cache"), false, &config).unwrap();
+
+        // Юнит звуков собирается от своего каталога, поэтому имя файла внутри
+        // юнита — без префикса managed-каталога.
+        let managed_name = std::path::Path::new(managed_rel).file_name().unwrap();
+        assert!(
+            plan.units
+                .iter()
+                .any(|unit| unit.source_dir.ends_with("background-input")
+                    && unit.files.iter().any(|file| file.rel == managed_name)),
+            "managed lab sound copy must be part of the transfer plan"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -244,6 +244,7 @@ pub(crate) async fn prepare_shutdown(app_handle: &AppHandle) -> bool {
     save_state_before_exit(app_handle).await;
 
     {
+        crate::capture::shutdown();
         let mut hook_guard = state.soundpanel_hook.lock();
         if let Some(ref mut hook_manager) = *hook_guard {
             hook_manager.stop();

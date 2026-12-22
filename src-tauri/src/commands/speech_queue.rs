@@ -197,6 +197,11 @@ pub fn submit_speech(
     queue: State<'_, SpeechQueueState>,
     text: String,
 ) -> Result<AcceptedJob, CommandError> {
+    // Optional manual input check. Never change the user's audio settings.
+    if cfg!(debug_assertions) && std::env::var("TTSBARD_SILENT_EDITOR").as_deref() == Ok("1") {
+        tracing::info!(target: "ttsbard_lib::capture", "Silent submission accepted");
+        return Ok(AcceptedJob { job_id: Uuid::new_v4() });
+    }
     let prefix = crate::preprocessor::parse_prefix(&text);
     if prefix.twitch_only {
         return Err(CommandError::new(

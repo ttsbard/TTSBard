@@ -255,6 +255,21 @@
       "type": "primary"
     }
   },
+  "lab": {
+    "background_input": {
+      "ready": {
+        "enabled": true,
+        "path": "C:\\Sounds\\ready.wav",
+        "display_name": null
+      },
+      "done": {
+        "enabled": false,
+        "path": "C:\\Sounds\\done.mp3",
+        "display_name": null
+      },
+      "volume_percent": 80
+    }
+  },
   "logging": {
     "enabled": true,
     "level": "info",
@@ -351,6 +366,13 @@
         "shift"
       ],
       "key": "P"
+    },
+    "no_focus_capture": {
+      "modifiers": [
+        "ctrl",
+        "shift"
+      ],
+      "key": "F8"
     },
     "editor": {
       "edit_word": {

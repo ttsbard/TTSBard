@@ -224,6 +224,7 @@ pub struct HotkeySettings {
     pub return_previous_window: Hotkey,
     pub toggle_minimal_mode: Hotkey,
     pub ocr_capture: Hotkey,
+    pub no_focus_capture: Hotkey,
     #[serde(default)]
     pub editor: EditorHotkeySettings,
 }
@@ -240,6 +241,7 @@ impl Default for HotkeySettings {
             return_previous_window: Hotkey::default_return_previous_window(),
             toggle_minimal_mode: Hotkey::default_toggle_minimal_mode(),
             ocr_capture: Hotkey::default_ocr_capture(),
+            no_focus_capture: Hotkey::default_no_focus_capture(),
             editor: EditorHotkeySettings::default(),
         }
     }
@@ -248,7 +250,7 @@ impl Default for HotkeySettings {
 impl HotkeySettings {
     /// Names accepted by `set_hotkey` / `reset_hotkey_to_default` and by the
     /// per-hotkey enable command.
-    pub const GLOBAL_HOTKEY_NAMES: [&'static str; 9] = [
+    pub const GLOBAL_HOTKEY_NAMES: [&'static str; 10] = [
         "main_window",
         "sound_panel",
         "playback_pause",
@@ -258,6 +260,7 @@ impl HotkeySettings {
         "return_previous_window",
         "toggle_minimal_mode",
         "ocr_capture",
+        "no_focus_capture",
     ];
 
     /// Resolve a global/main-window-local hotkey by its settings name.
@@ -272,6 +275,7 @@ impl HotkeySettings {
             "return_previous_window" => Some(&self.return_previous_window),
             "toggle_minimal_mode" => Some(&self.toggle_minimal_mode),
             "ocr_capture" => Some(&self.ocr_capture),
+            "no_focus_capture" => Some(&self.no_focus_capture),
             _ => None,
         }
     }
@@ -288,6 +292,7 @@ impl HotkeySettings {
             "return_previous_window" => Some(&mut self.return_previous_window),
             "toggle_minimal_mode" => Some(&mut self.toggle_minimal_mode),
             "ocr_capture" => Some(&mut self.ocr_capture),
+            "no_focus_capture" => Some(&mut self.no_focus_capture),
             _ => None,
         }
     }
@@ -408,6 +413,15 @@ impl Hotkey {
         Self {
             modifiers: vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
             key: "P".to_string(),
+            enabled: true,
+        }
+    }
+
+    /// Create a hotkey with Ctrl+Shift+F8 (no-focus editor capture default)
+    pub fn default_no_focus_capture() -> Self {
+        Self {
+            modifiers: vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
+            key: "F8".to_string(),
             enabled: true,
         }
     }
@@ -1348,6 +1362,17 @@ mod tests {
         assert_eq!(back.editor.edit_word.key, "W");
         assert_eq!(back.editor.edit_word.modifiers.len(), 2);
         assert_eq!(back.editor.submit_continue.key, "Enter");
+    }
+
+    #[test]
+    fn legacy_profile_can_toggle_background_input_without_changing_main_binding() {
+        let mut settings: HotkeySettings = serde_json::from_str(r#"{"main_window":{"modifiers":["ctrl"],"key":"F9"}}"#).unwrap();
+        let binding = Hotkey::default_no_focus_capture();
+        assert_eq!(settings.get_global_by_name("no_focus_capture"), Some(&binding));
+        assert_eq!(settings.find_global_conflict("", &binding), Some("no_focus_capture"));
+        settings.get_global_by_name_mut("no_focus_capture").unwrap().enabled = false;
+        assert_eq!(settings.find_global_conflict("", &binding), None);
+        assert_eq!(settings.main_window.key, "F9");
     }
 
     #[test]

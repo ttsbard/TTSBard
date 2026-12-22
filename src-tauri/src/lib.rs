@@ -1,6 +1,7 @@
 mod ai;
 mod assets;
 pub mod audio;
+mod capture;
 mod commands;
 mod config;
 mod editor;
@@ -826,6 +827,19 @@ pub fn run() {
             set_editor_hotkey_enabled,
             reset_editor_hotkey,
             get_editor_hotkeys,
+            // Experimental no-focus capture commands
+            commands::capture::arm_no_focus_capture,
+            commands::capture::ack_no_focus_capture,
+            commands::capture::heartbeat_no_focus_capture,
+            commands::capture::stop_no_focus_capture,
+            commands::capture::get_no_focus_capture_state,
+            // Lab panel commands (TASK-130)
+            commands::lab::save_lab_settings,
+            commands::lab::lab_preview_sound,
+            commands::lab::lab_stop_preview,
+            // Managed lab sound storage (ROADMAP-148)
+            commands::lab::lab_pick_sound,
+            commands::lab::lab_reset_sound,
             toggle_playback_control_window,
             close_playback_control_window,
             toggle_soundpanel_window,

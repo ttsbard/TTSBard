@@ -54,6 +54,7 @@ export interface HotkeySettingsDto {
   return_previous_window: HotkeyDto
   toggle_minimal_mode: HotkeyDto
   ocr_capture: HotkeyDto
+  no_focus_capture: HotkeyDto
   editor: EditorHotkeySettingsDto
 }
 
@@ -659,6 +660,41 @@ export interface OcrSettingsDto {
 }
 
 // ============================================================================
+// Lab Settings Types (TASK-130)
+// ============================================================================
+
+/** One configurable sound cue of a Lab experiment: independent enable flag plus a sound selection. */
+export interface LabSoundCueDto {
+  enabled: boolean
+  /**
+   * Managed copy path relative to the data root (`sounds/background-input/…`,
+   * ROADMAP-148) or a legacy absolute path of a local audio file.
+   * `null` / empty — the built-in sound is used.
+   */
+  path: string | null
+  /** Original file name of a managed pick, shown in the interface; `null` for the built-in sound. */
+  display_name: string | null
+}
+
+/** Sound cues of the background-input experiment. */
+export interface LabBackgroundInputSettingsDto {
+  /** «Можно печатать» — sounds once after the accepted ACK. */
+  ready: LabSoundCueDto
+  /** «Захват завершён» — sounds once after the keyboard is released. */
+  done: LabSoundCueDto
+  /** Common volume of both cues and the preview, in percent (0–100). */
+  volume_percent: number
+}
+
+/**
+ * Lab panel settings (TASK-130). Modular by design: future experiments add
+ * their own subsection next to `background_input` without touching it.
+ */
+export interface LabSettingsDto {
+  background_input: LabBackgroundInputSettingsDto
+}
+
+// ============================================================================
 // Main App Settings DTO
 // ============================================================================
 
@@ -683,6 +719,7 @@ export interface AppSettingsDto {
   soundpanel_bindings: SoundBinding[]
   editor: EditorSettingsDto
   ocr: OcrSettingsDto
+  lab: LabSettingsDto
   ai: AiSettingsDto
   hotkeys: HotkeySettingsDto
   vtube_studio: VTubeStudioSettingsDto

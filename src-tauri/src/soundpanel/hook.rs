@@ -101,6 +101,23 @@ unsafe extern "system" fn soundpanel_keyboard_proc(
         let kb_struct = *(l_param.0 as *const KBDLLHOOKSTRUCT);
         let vk_code = kb_struct.vkCode;
 
+        // Experimental no-focus capture owns the keyboard while a session is
+        // swallowing. This check stays ahead of intercept dispatch so bound
+        // actions cannot fire from captured text.
+        if crate::capture::handle_keyboard_hook(
+            vk_code,
+            kb_struct.scanCode,
+            kb_struct.flags.0,
+            w_param.0 as u32,
+        ) {
+            return LRESULT(1);
+        }
+        // Arming and preheld releases may intentionally pass through; they
+        // must not also dispatch a discrete action or restart the capture.
+        if crate::capture::is_active() {
+            return CallNextHookEx(HHOOK::default(), n_code, w_param, l_param);
+        }
+
         match w_param.0 as u32 {
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if let Some(state) = SP_HOOK_STATE.get() {

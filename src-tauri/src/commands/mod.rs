@@ -17,8 +17,10 @@ use tracing::{debug, info, warn};
 
 pub mod ai;
 pub mod editor_submit_diagnostics;
+pub mod capture;
 pub mod history;
 pub mod input_server;
+pub mod lab;
 pub mod localization;
 pub mod logging;
 pub mod ocr;

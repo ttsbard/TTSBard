@@ -2116,6 +2116,11 @@ pub struct AppSettings {
     pub incoming: IncomingSettings,
     #[serde(default)]
     pub ocr: OcrSettings,
+    /// Настройки панели Lab (TASK-130). Секция модульная: будущие
+    /// эксперименты добавляют свои подсекции рядом, не трогая фоновый ввод.
+    /// Отсутствующая секция в старом профиле даёт выключенные сигналы.
+    #[serde(default)]
+    pub lab: crate::config::LabSettings,
     #[serde(default)]
     pub logging: LoggingSettings,
     #[serde(default)]
@@ -2169,6 +2174,7 @@ impl Default for AppSettings {
             input_server: InputServerSettings::default(),
             incoming: IncomingSettings::default(),
             ocr: OcrSettings::default(),
+            lab: crate::config::LabSettings::default(),
             logging: LoggingSettings::default(),
             storage: StorageSettings::default(),
             ai: AiSettings::default(),
@@ -3441,6 +3447,17 @@ impl SettingsManager {
         })
     }
 
+    // ========== Lab Settings (TASK-130) ==========
+
+    /// Update the whole Lab section atomically. Future Lab experiments keep
+    /// using this whole-section setter or add narrower ones beside it.
+    pub fn set_lab_settings(&self, settings: crate::config::LabSettings) -> Result<()> {
+        self.update_settings_atomically(move |app_settings| {
+            app_settings.lab = settings.sanitized();
+            Ok(())
+        })
+    }
+
     // ========== Logging Settings ==========
 
     /// Update logging settings atomically
@@ -4202,6 +4219,7 @@ impl SettingsManager {
             "return_previous_window" => super::hotkeys::Hotkey::default_return_previous_window(),
             "toggle_minimal_mode" => super::hotkeys::Hotkey::default_toggle_minimal_mode(),
             "ocr_capture" => super::hotkeys::Hotkey::default_ocr_capture(),
+            "no_focus_capture" => super::hotkeys::Hotkey::default_no_focus_capture(),
             _ => return Err(anyhow::anyhow!("Invalid hotkey name: {}", name)),
         };
         self.update_settings_atomically(|settings| {
@@ -9326,6 +9344,84 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
                 .unwrap();
         assert_eq!(disk, after, "cache and disk must agree");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ==================== Lab settings tests (TASK-130) ====================
+
+    /// Default `AppSettings` carries the canonical `LabSettings` default with
+    /// both background-input cues disabled.
+    #[test]
+    fn lab_defaults_match_domain_default() {
+        let settings = AppSettings::default();
+        assert_eq!(settings.lab, crate::config::LabSettings::default());
+        assert!(!settings.lab.background_input.ready.enabled);
+        assert!(!settings.lab.background_input.done.enabled);
+    }
+
+    /// Backward-compat (TASK-130): old settings.json without the `lab`
+    /// section must deserialize cleanly, keep the disabled defaults and
+    /// preserve the neighbouring settings.
+    #[test]
+    fn app_settings_deserializes_without_lab_section() {
+        let old_json = r#"{
+            "audio": { "speaker_device": null, "speaker_enabled": true, "speaker_volume": 80, "virtual_mic_device": null, "virtual_mic_volume": 100 },
+            "tts": { "provider": "openai", "openai": { "api_key": null, "voice": "alloy" }, "local": { "url": "http://127.0.0.1:8124" }, "fish": { "api_key": null, "voices": [], "reference_id": "", "format": "mp3", "temperature": 0.7, "sample_rate": 44100, "use_proxy": false }, "telegram": { "api_id": null, "proxy_mode": "none", "voices": [], "current_voice_id": "" }, "network": { "proxy": { "proxy_url": null }, "mtproxy": { "host": null, "port": 8888, "secret": null, "dc_id": null } } },
+            "hotkey_enabled": true,
+            "theme": "dark",
+            "twitch": { "enabled": false, "username": "", "token": "", "channel": "", "start_on_boot": false }
+        }"#;
+        let settings: AppSettings =
+            serde_json::from_str(old_json).expect("old AppSettings (without lab) must deserialize");
+        assert_eq!(settings.lab, crate::config::LabSettings::default());
+        assert_eq!(settings.audio.speaker_volume, 80);
+        assert!(!settings.twitch.enabled);
+    }
+
+    /// The Lab setter persists the whole section, keeps cache and disk in
+    /// sync, and an old profile round-trips through save/load with the
+    /// selection intact.
+    #[test]
+    fn set_lab_settings_persists_section_and_keeps_cache_in_sync() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "ttsbard-lab-section-{}-{}",
+            std::process::id(),
+            unique
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+
+        let desired = crate::config::LabSettings {
+            background_input: crate::config::lab::BackgroundInputSoundSettings {
+                ready: crate::config::lab::LabSoundCue {
+                    enabled: true,
+                    path: Some(r"C:\Sounds\ready.wav".to_string()),
+                    display_name: None,
+                },
+                done: crate::config::lab::LabSoundCue {
+                    enabled: false,
+                    path: Some(r"C:\Sounds\done.mp3".to_string()),
+                    display_name: None,
+                },
+                volume_percent: 70,
+            },
+        };
+        manager.set_lab_settings(desired.clone()).unwrap();
+
+        let after = manager.load().unwrap();
+        assert_eq!(after.lab, desired);
+        assert!(after.lab.background_input.ready.is_configured());
+        assert!(!after.lab.background_input.done.is_configured());
+
+        let disk: AppSettings =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(disk.lab, desired, "cache and disk must agree");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

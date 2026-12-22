@@ -37,7 +37,7 @@ import {
 } from '../composables/useMainWindowOutputControls'
 import { resolveEditorScopeAction } from './editor/editorScopeActions'
 import { incomingSurfaceHotkey, resolveIncomingTabTransition, type EditorHotkeyAction, type TabCycleDirection } from './editor/incomingHotkeys'
-import { Volume2, Clock, Keyboard, Twitch, ArrowDownToLine, Undo2 } from 'lucide-vue-next'
+import { Volume2, Clock, Keyboard, Twitch, ArrowDownToLine, Undo2, Crosshair, Square, RotateCcw } from 'lucide-vue-next'
 import { enterOutcomeLabel, locksEditorDuringSubmit, nextQuickMode, submitActionState, resolveKeepText } from './editor/submitAffordance'
 import type { SubmitKeepIntent } from './editor/submitAffordance'
 import RouteSelector from './editor/RouteSelector.vue'
@@ -49,6 +49,10 @@ import { useWebViewRuntimeStatus } from '../composables/useWebViewRuntimeStatus'
 import { useRuAccentRuntime } from '../composables/useRuAccentRuntime'
 import { useInputServerRuntimeStatus } from '../composables/useInputServerRuntimeStatus'
 import { t } from '../i18n'
+import { useNoFocusCapture, toggleNoFocusCapture, retryNoFocusCapture, captureStatus, captureActive, captureLayout, captureErrorKey, captureErrorDetail } from '../composables/useNoFocusCapture'
+import { isNoFocusCaptureActive } from '../composables/noFocusCaptureState'
+
+const emit = defineEmits<{ 'capture-input-request': [] }>()
 
 const { showError } = useErrorHandler()
 const { tabs, activeId, active, create: createTab, close: closeTab, select: selectTab, next: nextTab, previous: previousTab, rename: renameTab, openIncomingEdit, init: initTabs, flushSave: flushTabsSave, lastSaveError } = useEditorTabs()
@@ -711,7 +715,7 @@ watch(incomingAvailable, (available) => {
   }
 })
 
-async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'enter') {
+async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'enter', captured?: { released: Promise<void>; isCurrent: () => boolean }) {
   const currentText = text.value
   const senderTabId = activeId.value
   // D1 ownership: capture the surface that is asking for this submit. The
@@ -749,11 +753,12 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
   // still owns the keyboard, so keys meant for the previous window land in the
   // document and the stale-guard in acceptClear then refuses to clear it.
   // Lock the editor first and let it apply the lock before the first IPC.
-  const lockEditor = locksEditorDuringSubmit(decision, mode)
+  const lockEditor = !captured && locksEditorDuringSubmit(decision, mode)
   let accepted = false
   let postAcceptError = false
 
   try {
+    if (captured) await captured.released
     if (lockEditor) {
       editorLocked.value = true
       await nextTick()
@@ -767,9 +772,13 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
     accepted = true
     diagRun?.emit('submit_result', { outcome: 'ok' })
 
+    // A response for the previous capture must not clear/reconfigure a new
+    // session, even when its current document happens to contain equal text.
+    const stillCurrent = !captured || captured.isCurrent()
+
     // Pre-clear guard flags captured before acceptClear so the outcome
     // reflects the actual guard decision, not just a post-clear snapshot.
-    if (!decision.keepText) {
+    if (stillCurrent && !decision.keepText) {
       const preSender = diagRun ? tabs.value.find(tab => tab.id === senderTabId) : undefined
       const senderExists = preSender !== undefined
       const textUnchanged = preSender !== undefined && preSender.text === currentText
@@ -798,7 +807,7 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
       }
     }
 
-    if (decision.applyQuickPolicy) {
+    if (!captured && decision.applyQuickPolicy) {
       if (mode === 'collapse') {
         const hidden = await hideMainWindow()
         diagRun?.emit('handoff_result', { outcome: hidden ? 'ok' : 'error' })
@@ -815,7 +824,7 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
         // window — record the skipped handoff instead of emitting nothing.
         diagRun?.emit('handoff_result', { outcome: 'skipped' })
       }
-    } else {
+    } else if (!captured) {
       diagRun?.emit('handoff_result', { outcome: 'skipped' })
       await nextTick()
       focusEditor()
@@ -825,7 +834,7 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
     if (diagRun) {
       diagRun.emit('sync_result', syncMetadata(editorRef.value, tabs.value, senderTabId))
     }
-    if (activeId.value === senderTabId) {
+    if (stillCurrent && activeId.value === senderTabId) {
       const senderTab = tabs.value.find(t => t.id === senderTabId)
       if (senderTab?.text === '') {
         lastSubmitOutcome.value = 'accepted'
@@ -845,7 +854,7 @@ async function handleSubmit(intent: SubmitKeepIntent, source: InputSource = 'ent
     }
     debugError('[InputPanel] Failed to speak:', e)
     showError(presentCommandError(e, t('editor.error.submit')))
-    lastSubmitOutcome.value = 'error'
+    if (!captured || captured.isCurrent()) lastSubmitOutcome.value = 'error'
   } finally {
     if (lockEditor) {
       editorLocked.value = false
@@ -901,6 +910,28 @@ async function handleEsc() {
       debugError('[InputPanel] Failed to return focus:', e)
     }
   }
+}
+
+const captureControls = useNoFocusCapture({
+  getEditor: () => editorRef.value,
+  prepareEditor: async () => {
+    emit('capture-input-request')
+    showIncomingTab.value = false
+    await nextTick()
+  },
+  canCapture: () => !showIncomingTab.value && editorRef.value !== null,
+  onSubmit: (intent, released, isCurrent) => handleSubmit(intent, 'enter', { released, isCurrent }),
+})
+
+watch([activeId, showIncomingTab], () => {
+  void captureControls.cancelForEditorChange()
+})
+
+function onCaptureRootPointerDown(event: MouseEvent) {
+  if (!captureActive.value) return
+  const target = event.target as HTMLElement | null
+  if (target?.closest('[data-capture-control]')) return
+  void captureControls.cancelForUi()
 }
 
 function appendPhrase(newText: string) {
@@ -1000,6 +1031,7 @@ function toggleHistory() {
 }
 
 async function focusEditor() {
+  if (isNoFocusCaptureActive()) return
   if (showIncomingTab.value) {
     incomingTabRef.value?.focus()
     return
@@ -1198,7 +1230,7 @@ defineExpose({ focusEditor })
 </script>
 
 <template>
-  <div class="input-panel" :class="{ 'minimal-panel': isMinimalMode, 'mono-panel': isMono, 'history-open': showHistory }">
+  <div class="input-panel" :class="{ 'minimal-panel': isMinimalMode, 'mono-panel': isMono, 'history-open': showHistory }" @mousedown.capture="onCaptureRootPointerDown">
     <StatusMessage
       :message="saveStatusMessage"
       type="success"
@@ -1206,6 +1238,46 @@ defineExpose({ focusEditor })
     />
     <div class="input-group">
       <div class="textarea-wrapper" :class="{ 'minimal-wrapper': isMinimalMode, 'mono-wrapper': isMono, 'incoming-wrapper': showIncomingTab, 'tabs-hidden': !showTabs }" @keydown.capture="handleEditorScopeKeydown">
+        <div
+          v-if="captureStatus !== 'off'"
+          class="capture-hud"
+          :class="{ 'capture-hud-error': captureStatus === 'error' }"
+          data-capture-control
+          role="status"
+          aria-live="polite"
+        >
+          <Crosshair :size="14" class="capture-hud-icon" />
+          <span class="capture-hud-label">
+            <template v-if="captureStatus === 'active'">{{ t('capture.active') }}</template>
+            <template v-else-if="captureStatus === 'arming' || captureStatus === 'stopping'">{{ t('capture.armed') }}</template>
+            <template v-else>{{ captureErrorKey ? t(captureErrorKey, { detail: captureErrorDetail }) : '' }}</template>
+          </span>
+          <span v-if="captureLayout && captureStatus !== 'error'" class="capture-layout">
+            {{ t('capture.layout', { layout: captureLayout.toUpperCase() }) }}
+          </span>
+          <button
+            v-if="captureStatus === 'active' || captureStatus === 'arming' || captureStatus === 'stopping'"
+            type="button"
+            class="ui-icon-button capture-hud-btn"
+            data-capture-control
+            :title="t('capture.stop')"
+            :aria-label="t('capture.stop')"
+            @click="toggleNoFocusCapture()"
+          >
+            <Square :size="13" />
+          </button>
+          <button
+            v-else-if="captureStatus === 'error'"
+            type="button"
+            class="ui-icon-button capture-hud-btn"
+            data-capture-control
+            :title="t('capture.retry')"
+            :aria-label="t('capture.retry')"
+            @click="retryNoFocusCapture()"
+          >
+            <RotateCcw :size="13" />
+          </button>
+        </div>
         <EditorTabs
           v-if="showTabs"
           :tabs="tabs"
@@ -1399,6 +1471,55 @@ defineExpose({ focusEditor })
 .textarea-wrapper {
   position: relative;
   margin-bottom: 0;
+}
+
+.capture-hud {
+  display: flex;
+  flex-wrap: wrap;
+  margin-bottom: 6px;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.25rem 0.35rem 0.25rem 0.5rem;
+  border: 1px solid var(--color-accent);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--color-bg-elevated) 92%, transparent);
+  color: var(--color-text-primary);
+  box-shadow: var(--shadow-soft);
+  font-family: var(--font-mono);
+  font-size: var(--ui-text-size-hint);
+  backdrop-filter: blur(8px);
+}
+
+.capture-hud-error {
+  border-color: var(--danger-border);
+  color: var(--danger-text);
+}
+
+.capture-hud-icon {
+  flex-shrink: 0;
+  color: var(--color-accent);
+}
+
+.capture-hud-error .capture-hud-icon {
+  color: var(--danger-text);
+}
+
+.capture-hud-label {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.capture-layout {
+  flex-shrink: 0;
+  padding: 0.05rem 0.3rem;
+  border-radius: 4px;
+  background: var(--color-bg-field);
+  color: var(--color-text-secondary);
+}
+
+.capture-hud-btn {
+  flex-shrink: 0;
 }
 
 .textarea-wrapper.tabs-hidden :deep(.cm-editor) {

@@ -20,6 +20,7 @@ fn global_hotkey_label(name: &str) -> &'static str {
         "playback_control_window" => "окна управления воспроизведением",
         "return_previous_window" => "возврата в предыдущее окно",
         "toggle_minimal_mode" => "переключения компактного режима",
+        "no_focus_capture" => "Фоновый ввод",
         "ocr_capture" => "OCR: захвата области",
         _ => "другого хоткея",
     }

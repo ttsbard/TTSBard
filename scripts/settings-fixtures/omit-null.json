@@ -223,6 +223,21 @@
       "type": "all"
     }
   },
+  "lab": {
+    "background_input": {
+      "ready": {
+        "enabled": false,
+        "path": null,
+        "display_name": null
+      },
+      "done": {
+        "enabled": false,
+        "path": null,
+        "display_name": null
+      },
+      "volume_percent": 100
+    }
+  },
   "logging": {
     "enabled": false,
     "level": "warn",
@@ -304,6 +319,10 @@
       "key": ""
     },
     "ocr_capture": {
+      "modifiers": [],
+      "key": ""
+    },
+    "no_focus_capture": {
       "modifiers": [],
       "key": ""
     },

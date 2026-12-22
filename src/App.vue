@@ -3,7 +3,7 @@ import { ref, onMounted, onUnmounted, watch, provide, computed, nextTick } from 
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { Info, Music, MonitorPlay } from 'lucide-vue-next'
+import { Info, Crosshair, Music, MonitorPlay } from 'lucide-vue-next'
 import Sidebar from './components/Sidebar.vue'
 import InputPanel from './components/InputPanel.vue'
 import TtsPanel from './components/TtsPanel.vue'
@@ -14,6 +14,7 @@ import TwitchPanel from './components/TwitchPanel.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
 import HotkeysPanel from './components/HotkeysPanel.vue'
 import InterceptPanel from './components/InterceptPanel.vue'
+import LabPanel from './components/LabPanel.vue'
 import VTubeStudioPanel from './components/VTubeStudioPanel.vue'
 import VRChatPanel from './components/VRChatPanel.vue'
 import InputServerPanel from './components/InputServerPanel.vue'
@@ -42,6 +43,8 @@ import { getInitialCompactMode, getInitialCompactView, saveCompactViewToStorage,
 import { createMainWindowModeController, MAIN_WINDOW_MODE_KEY } from './composables/mainWindowMode'
 import { createMainWindowModeAdapter } from './composables/mainWindowModeAdapter'
 import { createAsyncCleanupScope } from './utils/asyncCleanup'
+import { isNoFocusCaptureActive } from './composables/noFocusCaptureState'
+import { captureStatus, toggleNoFocusCapture } from './composables/useNoFocusCapture'
 import { useErrorHandler } from './composables/useErrorHandler'
 import { useStartupNotifications } from './composables/useStartupNotifications'
 import {
@@ -62,7 +65,7 @@ import {
   GET_UPNP_STATUS_COMMAND,
 } from './ipc/webviewUpnp'
 
-type Panel = 'input' | 'tts' | 'audio' | 'preprocessor' | 'webview' | 'twitch' | 'input-server' | 'vtube-studio' | 'vrchat' | 'ocr' | 'settings' | 'hotkeys' | 'intercept'
+type Panel = 'input' | 'tts' | 'audio' | 'preprocessor' | 'webview' | 'twitch' | 'input-server' | 'vtube-studio' | 'vrchat' | 'ocr' | 'settings' | 'hotkeys' | 'intercept' | 'lab'
 
 const currentPanel = ref<Panel>('input')
 
@@ -216,7 +219,9 @@ provide(TELEGRAM_AUTH_KEY, telegramAuth)
 function setPanel(panel: Panel) {
   currentPanel.value = panel
   if (panel === 'input') {
-    nextTick(() => inputPanelRef.value?.focusEditor())
+    nextTick(() => {
+      if (!isNoFocusCaptureActive()) inputPanelRef.value?.focusEditor()
+    })
   }
 }
 
@@ -224,6 +229,12 @@ async function openOcrModelManagement() {
   currentPanel.value = 'settings'
   await nextTick()
   settingsPanelRef.value?.openModels('ocr')
+}
+
+function cancelCaptureForPointer(event: MouseEvent) {
+  if (captureStatus.value !== 'active' && captureStatus.value !== 'arming') return
+  if ((event.target as Element | null)?.closest('[data-capture-control]')) return
+  toggleNoFocusCapture()
 }
 
 // Custom titlebar window controls
@@ -268,6 +279,14 @@ function formatHotkeyDisplay(hotkey: { modifiers: string[]; key: string } | unde
   return mods.length > 0 ? `${mods.join('+')}+${hotkey.key}` : hotkey.key
 }
 
+const captureHotkey = computed(() => appSettings.settings.value?.hotkeys?.no_focus_capture)
+const captureTitle = computed(() => {
+  const hk = formatHotkeyDisplay(captureHotkey.value)
+  const action = captureStatus.value === 'active' || captureStatus.value === 'arming'
+    ? t('capture.stop')
+    : t('capture.start')
+  return hk ? `${action} (${hk})` : action
+})
 const soundPanelHotkey = computed(() => appSettings.settings.value?.hotkeys?.sound_panel)
 const playbackHotkey = computed(() => appSettings.settings.value?.hotkeys?.playback_control_window)
 
@@ -492,9 +511,9 @@ onMounted(async () => {
 
   void listenerScope.track(
     getCurrentWindow().onFocusChanged(async ({ payload: focused }) => {
-      if (focused && currentPanel.value === 'input') {
+      if (focused && currentPanel.value === 'input' && !isNoFocusCaptureActive()) {
         await nextTick()
-        inputPanelRef.value?.focusEditor()
+        if (!isNoFocusCaptureActive()) inputPanelRef.value?.focusEditor()
       }
     }),
   ).catch((e) => {
@@ -629,7 +648,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="app-container" :style="appStyle">
+  <div class="app-container" :style="appStyle" @mousedown.capture="cancelCaptureForPointer">
     <!-- Custom title bar (frameless window) in normal/compact, MonoModeBar in mono -->
     <div v-if="!isMono" class="app-titlebar" data-tauri-drag-region>
       <div class="titlebar-logo" data-tauri-drag-region>
@@ -661,6 +680,18 @@ onUnmounted(() => {
           :disabled="playbackPending"
         >
           <MonitorPlay :size="14" />
+        </button>
+        <button
+          class="titlebar-btn capture-window"
+          data-capture-control
+          :class="{ active: captureStatus === 'active' || captureStatus === 'arming' }"
+          @click="toggleNoFocusCapture()"
+          :title="captureTitle"
+          :aria-label="captureTitle"
+          :aria-pressed="captureStatus === 'active' || captureStatus === 'arming'"
+          :disabled="captureStatus === 'stopping'"
+        >
+          <Crosshair :size="14" />
         </button>
         <button class="titlebar-btn minimize" @click="minimizeWindow" :title="t('shell.minimize')" :aria-label="t('shell.minimize')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -704,7 +735,7 @@ onUnmounted(() => {
         <Sidebar v-if="!isMinimalMode" :current-panel="currentPanel" @set-panel="setPanel" />
 
         <main class="main-content" :class="{ 'minimal-content': isMinimalMode, 'mono-content': isMono, 'input-content': currentPanel === 'input', 'tts-content': currentPanel === 'tts' }">
-          <InputPanel ref="inputPanelRef" v-show="currentPanel === 'input'" />
+          <InputPanel ref="inputPanelRef" v-show="currentPanel === 'input'" @capture-input-request="currentPanel = 'input'" />
           <TtsPanel v-show="currentPanel === 'tts'" />
           <AudioPanel v-show="currentPanel === 'audio'" />
           <PreprocessorPanel v-show="currentPanel === 'preprocessor'" />
@@ -725,6 +756,7 @@ onUnmounted(() => {
           />
           <HotkeysPanel v-show="currentPanel === 'hotkeys'" :active="currentPanel === 'hotkeys'" />
           <InterceptPanel v-show="currentPanel === 'intercept'" :active="currentPanel === 'intercept'" />
+          <LabPanel v-show="currentPanel === 'lab'" :active="currentPanel === 'lab'" />
         </main>
       </div>
 

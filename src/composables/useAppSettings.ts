@@ -311,6 +311,11 @@ export function useEditorSettings(): ComputedRef<AppSettingsDto['editor'] | unde
   return computed(() => settings.value?.editor)
 }
 
+export function useLabSettings(): ComputedRef<AppSettingsDto['lab'] | undefined> {
+  const { settings } = useAppSettings()
+  return computed(() => settings.value?.lab)
+}
+
 export function useHotkeysSettings(): ComputedRef<AppSettingsDto['hotkeys'] | undefined> {
   const { settings } = useAppSettings()
   return computed(() => settings.value?.hotkeys)

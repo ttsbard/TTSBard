@@ -731,9 +731,260 @@ impl AudioPlayer {
     }
 }
 
+/// Failure category of a local Lab sound playback (TASK-130). The wire form
+/// is a stable code that the frontend maps to a localized phrase; raw OS or
+/// decoder text never reaches the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalCueError {
+    /// The request was cancelled (or superseded by a newer one) before the
+    /// first audible sample, or the playback was stopped mid-way. Callers
+    /// treat it as a silent success; it is never surfaced to the UI.
+    Cancelled,
+    FileUnreadable,
+    DecodeFailed,
+    /// The local output device could not be resolved (removed, invalid id,
+    /// no system default).
+    DeviceUnavailable,
+    /// The resolved local output matches the configured virtual microphone
+    /// or is an obvious virtual device: playing it would leak the cue into
+    /// a broadcast, so the playback is refused.
+    VirtualMicConflict,
+}
+
+impl LocalCueError {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancelled => "cancelled",
+            Self::FileUnreadable => "file_unreadable",
+            Self::DecodeFailed => "decode_failed",
+            Self::DeviceUnavailable => "device_unavailable",
+            Self::VirtualMicConflict => "virtual_mic_conflict",
+        }
+    }
+}
+
+/// Conservative name check for system-default outputs: if the default device
+/// carries one of these names, it almost certainly is a virtual broadcast
+/// endpoint that became the default after a device reorder. Cues must not
+/// play there when no explicit local output is configured.
+pub fn is_obvious_virtual_output_name(name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    [
+        "voicemeeter",
+        "vb-audio",
+        "virtual audio cable",
+        "cable input",
+        "voicemod",
+    ]
+    .iter()
+    .any(|marker| name.contains(marker))
+}
+
+/// Decoded cue source, ready to append to a sink.
+pub struct PreparedCueSource {
+    source: Decoder<Cursor<Vec<u8>>>,
+}
+
+/// Read and decode a local cue file with an external stop flag (TASK-130).
+/// The flag is checked before and after the file work, so a cancelled
+/// request never proceeds to device open or playback.
+pub fn prepare_local_cue_source(
+    stop: &AtomicBool,
+    path: &str,
+) -> Result<PreparedCueSource, LocalCueError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    let data = std::fs::read(path).map_err(|_| LocalCueError::FileUnreadable)?;
+    let source = Decoder::new(Cursor::new(data)).map_err(|_| LocalCueError::DecodeFailed)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    Ok(PreparedCueSource { source })
+}
+
+/// Decode an in-memory (built-in) cue sound with the same stop-flag contract
+/// as [`prepare_local_cue_source`]. The bytes are compiled into the binary
+/// (`include_bytes!`), so playback never depends on the working directory.
+pub fn prepare_embedded_cue_source(
+    stop: &AtomicBool,
+    bytes: &[u8],
+) -> Result<PreparedCueSource, LocalCueError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    let source =
+        Decoder::new(Cursor::new(bytes.to_vec())).map_err(|_| LocalCueError::DecodeFailed)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    Ok(PreparedCueSource { source })
+}
+
+/// Open the sink on the resolved output device with an external stop flag.
+/// `stop` is re-checked after the device opens, so a slow WASAPI open cannot
+/// hand a playable sink to an already-cancelled request.
+pub fn open_cue_sink(
+    stop: &AtomicBool,
+    device: &cpal::Device,
+) -> Result<(OutputDeviceStream, Sink), LocalCueError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    let (stream, sink) = open_output_sink(device).map_err(|_| LocalCueError::DeviceUnavailable)?;
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    Ok((stream, sink))
+}
+
+/// Attach the prepared source to the sink and drain it with an external stop
+/// flag (TASK-130: Lab sound cues and their preview). Blocks until the sink
+/// drains or `stop` fires, so run it on a dedicated thread. `stop` is
+/// re-checked right before the first audible sample, so a cancelled request
+/// never sounds no matter how long the preceding stages took.
+pub fn play_cue_source_in_sink(
+    stop: &AtomicBool,
+    sink: &Sink,
+    prepared: PreparedCueSource,
+    volume: f32,
+) -> Result<(), LocalCueError> {
+    if stop.load(Ordering::SeqCst) {
+        return Err(LocalCueError::Cancelled);
+    }
+    sink.set_volume(volume);
+    sink.append(prepared.source);
+    while !sink.empty() {
+        if stop.load(Ordering::SeqCst) {
+            sink.stop();
+            return Err(LocalCueError::Cancelled);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Open the sink on the resolved output device and play the prepared source
+/// with an external stop flag (TASK-130: Lab sound cues and their preview).
+/// The device is whatever the caller resolved and validated: session cues
+/// and the Lab preview always pass the speaker device (or the system
+/// default) and never the virtual microphone or VBAN.
+pub fn play_prepared_cue_source(
+    stop: &AtomicBool,
+    prepared: PreparedCueSource,
+    device: &cpal::Device,
+    volume: f32,
+) -> Result<(), LocalCueError> {
+    let (stream, sink) = open_cue_sink(stop, device)?;
+    stream.log_binding("lab-cue", None);
+    play_cue_source_in_sink(stop, &sink, prepared, volume)
+}
+
 impl Default for AudioPlayer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Idle sink без аудиоустройства для тестов отмены: очередь присоединена,
+/// звук никуда не выводится. Годится только для путей, которые отменяются
+/// до первого слышимого сэмпла.
+#[cfg(test)]
+pub(crate) fn idle_cue_test_sink() -> Sink {
+    let (controller, _mixer) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+    let (sink, queue) = Sink::new_idle();
+    controller.add(PrimedSinkQueue::new(queue));
+    sink
+}
+
+#[cfg(test)]
+mod cue_name_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn obvious_virtual_output_names_are_detected() {
+        assert!(is_obvious_virtual_output_name(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
+        assert!(is_obvious_virtual_output_name(
+            "Voicemeeter Input (VB-Audio Voicemeeter VAIO)"
+        ));
+        assert!(is_obvious_virtual_output_name("  Virtual Audio Cable  "));
+        assert!(is_obvious_virtual_output_name(
+            "Voicemod Virtual Audio Device"
+        ));
+        // Реальные выходы не совпадают с маркерами виртуальных устройств.
+        assert!(!is_obvious_virtual_output_name("Realtek Digital Output"));
+        assert!(!is_obvious_virtual_output_name(
+            "Динамики (Realtek(R) Audio)"
+        ));
+        assert!(!is_obvious_virtual_output_name("NVIDIA HDMI Output"));
+        assert!(!is_obvious_virtual_output_name(""));
+    }
+
+    #[test]
+    fn cancelled_request_is_detected_before_the_first_audible_sample() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wav = write_tiny_wav_file();
+        let wav = wav.to_str().expect("utf8 temp path");
+        // «Задержанный проигрыватель»: источник подготовлен заранее, а
+        // устройство ещё не открыто.
+        let prepared = prepare_local_cue_source(&stop, wav).expect("prepare");
+        // Пока шли подготовка и «открытие», запрос отменили: никакой звук
+        // не должен начаться — проверка стоит и перед открытием sink, и
+        // перед первым слышимым сэмплом (idle-sink не требует устройства).
+        stop.store(true, Ordering::SeqCst);
+        let sink = idle_cue_test_sink();
+        assert_eq!(
+            play_cue_source_in_sink(&stop, &sink, prepared, 1.0),
+            Err(LocalCueError::Cancelled)
+        );
+        // Повторный вызов с уже поднятым флагом отменяется ещё раньше,
+        // на подготовке источника.
+        assert!(matches!(
+            prepare_local_cue_source(&stop, wav),
+            Err(LocalCueError::Cancelled)
+        ));
+        let _ = std::fs::remove_file(wav);
+    }
+
+    /// Минимальный валидный WAV (PCM16, моно 8 кГц, 16 сэмплов) для тестов
+    /// подготовки источника сигнала.
+    fn write_tiny_wav_file() -> PathBuf {
+        let sample_rate = 8000u32;
+        let samples: Vec<i16> = (0..16).map(|i| (i as i16) * 100).collect();
+        let data_len = (samples.len() * 2) as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVE");
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        for sample in samples {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "ttsbard-lab-cue-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &bytes).expect("write tiny wav");
+        path
     }
 }
 

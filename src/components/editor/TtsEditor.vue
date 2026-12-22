@@ -19,6 +19,10 @@ import { useSpellContextMenu } from './spellContextMenu'
 import { createCompletionSources } from './completionSources'
 import { restoreEditorState, syncEditorToTab } from './tabEditorSync'
 import { matchesEditorHotkey, shouldEnterSubmit, shouldEscapeSubmit } from './keymapArbitration'
+import { applyCaptureKey } from './captureEditor'
+import { scheduleCaptureCaret } from './captureCaret'
+import type { CaptureEditorResult, CaptureKeyPayload } from '../../types/capture'
+import { isNoFocusCaptureActive, setNoFocusCaptureActive } from '../../composables/noFocusCaptureState'
 import { editorFontCssStack, toEditorFontFamily, parseEditorFontSize, EDITOR_FONT_SIZE_DEFAULT } from '../../utils/editorFont'
 import SpellContextMenu from './SpellContextMenu.vue'
 import { t } from '../../i18n'
@@ -61,6 +65,8 @@ const emit = defineEmits<{
 const editorRef = ref<HTMLDivElement>()
 const view = shallowRef<EditorView | null>(null)
 const ExternalUpdate = Annotation.define<boolean>()
+const captureActive = ref(false)
+let captureCaret: HTMLDivElement | null = null
 
 // ROADMAP-145: the input lock is a per-instance compartment, never a module
 // singleton — one editor component, one compartment, so a reconfigure always
@@ -149,6 +155,9 @@ const ttsTheme = EditorView.theme({
   },
   '&.cm-focused .cm-selectionBackground': {
     background: 'rgba(var(--rgb-accent), 0.3) !important',
+  },
+  '&.capture-active .cm-selectionBackground': {
+    background: 'rgba(var(--rgb-accent), 0.35) !important',
   },
   '.cm-selectionMatch': {
     background: 'rgba(var(--rgb-accent), 0.15) !important',
@@ -376,6 +385,9 @@ function createExtensions() {
       defaultKeymap: true,
     }),
     EditorView.updateListener.of((update) => {
+      if (captureActive.value && (update.docChanged || update.selectionSet || update.geometryChanged)) {
+        updateCaptureCaret()
+      }
       if (!update.docChanged) return
       closeMenu()
       const isExternal = update.transactions.some(tr => tr.annotation(ExternalUpdate) !== undefined)
@@ -393,6 +405,45 @@ function createState(doc: string) {
   return EditorState.create({ doc, extensions: createExtensions() })
 }
 
+function updateCaptureCaret() {
+  if (!captureActive.value || !captureCaret || !view.value || !editorRef.value) return
+  scheduleCaptureCaret(view.value, editorRef.value, captureCaret)
+}
+
+function beginCapture() {
+  if (!view.value) return
+  captureActive.value = true
+  setNoFocusCaptureActive(true)
+  view.value.dom.classList.add('capture-active')
+  if (!captureCaret && editorRef.value) {
+    captureCaret = document.createElement('div')
+    captureCaret.className = 'capture-caret'
+    captureCaret.setAttribute('aria-hidden', 'true')
+    editorRef.value.appendChild(captureCaret)
+  }
+  updateCaptureCaret()
+}
+
+function endCapture() {
+  captureActive.value = false
+  setNoFocusCaptureActive(false)
+  view.value?.dom.classList.remove('capture-active')
+  captureCaret?.remove()
+  captureCaret = null
+}
+
+function applyCapture(payload: CaptureKeyPayload): CaptureEditorResult {
+  const v = view.value
+  if (!v) return { action: 'cancel' }
+  if (payload.command === 'escape' && isMenuOpen()) {
+    closeMenu()
+    return { action: 'none' }
+  }
+  if (payload.kind === 'text') closeMenu()
+  const result = applyCaptureKey(v, payload, rep.value, usr.value)
+  return result
+}
+
 onMounted(() => {
   if (!editorRef.value) return
   const cached = props.stateCache.get(props.editorKey)
@@ -403,7 +454,7 @@ onMounted(() => {
     state,
     parent: editorRef.value,
   })
-  view.value.focus()
+  if (!isNoFocusCaptureActive()) view.value.focus()
 
   // The tab may have been edited externally while the editor was unmounted
   // (e.g. the incoming tab), so bring the restored session up to date.
@@ -421,6 +472,7 @@ onMounted(() => {
 
   v.scrollDOM.addEventListener('scroll', () => {
     closeMenu()
+    updateCaptureCaret()
   }, { passive: true })
 
   document.addEventListener('mousedown', onDocMouseDown)
@@ -440,6 +492,7 @@ function openSpellMenu() {
 
 onUnmounted(() => {
   document.removeEventListener('mousedown', onDocMouseDown)
+  endCapture()
   const v = view.value
   if (v) {
     // Keep the session (including undo/redo history) alive for the next mount.
@@ -497,6 +550,7 @@ watch([editorFontFamily, editorFontSize], () => {
 })
 
 function focus() {
+  if (isNoFocusCaptureActive()) return
   view.value?.focus()
 }
 
@@ -542,11 +596,11 @@ function diagnosticSummary(senderKey: string, expectedText: string): EditorDiagn
   }
 }
 
-defineExpose({ focus, openSpellMenu, diagnosticSummary, ownsDomFocus })
+defineExpose({ focus, openSpellMenu, diagnosticSummary, ownsDomFocus, beginCapture, endCapture, applyCapture })
 </script>
 
 <template>
-  <div ref="editorRef" class="tts-editor" :style="rootStyle" @click="view?.focus()" />
+  <div ref="editorRef" class="tts-editor" :style="rootStyle" @click="focus()" />
   <SpellContextMenu
     :visible="menuState.visible"
     :suggestions="menuState.suggestions"
@@ -562,8 +616,30 @@ defineExpose({ focus, openSpellMenu, diagnosticSummary, ownsDomFocus })
 
 <style scoped>
 .tts-editor {
+  position: relative;
   width: 100%;
   margin-bottom: 0;
+}
+
+.tts-editor :deep(.capture-caret) {
+  position: absolute;
+  width: 1.5px;
+  background: var(--color-text-primary);
+  pointer-events: none;
+  z-index: 8;
+  animation: capture-caret-blink 1.1s step-end infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tts-editor :deep(.capture-caret) {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+@keyframes capture-caret-blink {
+  0%, 49% { opacity: 1; }
+  50%, 100% { opacity: 0; }
 }
 
 .tts-editor :deep(.cm-editor) {

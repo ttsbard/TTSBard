@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onUnmounted, watch, type Component } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { Keyboard, RotateCcw, AppWindow, Music, MonitorPlay, SquarePen, ScanLine } from 'lucide-vue-next'
+import { Keyboard, RotateCcw, AppWindow, Music, MonitorPlay, SquarePen, ScanLine, Crosshair } from 'lucide-vue-next'
 import type { HotkeyDto } from '../types/settings'
 import { useAppSettings } from '../composables/useAppSettings'
 import { debugError } from '../utils/debug'
@@ -25,7 +25,7 @@ watch(() => props.active, active => {
 
 const hotkeys = computed(() => settings.value?.hotkeys)
 
-type HotkeyName = 'main_window' | 'sound_panel' | 'playback_control_window' | 'return_previous_window' | 'toggle_minimal_mode' | 'ocr_capture'
+type HotkeyName = 'main_window' | 'sound_panel' | 'playback_control_window' | 'return_previous_window' | 'toggle_minimal_mode' | 'ocr_capture' | 'no_focus_capture'
 
 const EDITOR_HOTKEY_NAMES = ['edit_word', 'submit_continue', 'submit_keep_text', 'submit_keep_focus', 'next_spelling_error', 'previous_spelling_error', 'next_tab', 'previous_tab', 'cycle_route', 'toggle_typing', 'cycle_quick_mode', 'toggle_history', 'accent_homographs', 'approve_next_incoming', 'edit_next_incoming', 'toggle_virtual_mic', 'toggle_vban'] as const
 type EditorHotkeyName = (typeof EDITOR_HOTKEY_NAMES)[number]
@@ -46,6 +46,7 @@ const GLOBAL_HOTKEY_ROWS: HotkeyRow[] = [
   { name: 'sound_panel', icon: Music },
   { name: 'playback_control_window', icon: MonitorPlay },
   { name: 'ocr_capture', icon: ScanLine },
+  { name: 'no_focus_capture', icon: Crosshair },
 ]
 
 // The output toggles are main-window-local actions (matched at the main
@@ -596,7 +597,12 @@ onUnmounted(async () => {
         <span class="section-title ui-section-title">{{ t('hotkeys.section.global') }}</span>
       </div>
 
-      <div v-for="row in GLOBAL_HOTKEY_ROWS" :key="row.name" class="hotkey-row">
+      <div
+        v-for="row in GLOBAL_HOTKEY_ROWS"
+        :key="row.name"
+        class="hotkey-row"
+        :class="{ 'hotkey-subgroup': row.name === 'no_focus_capture' }"
+      >
         <label class="toggle-switch" :title="toggleTitle(row.name)">
           <input
             type="checkbox"
@@ -660,6 +666,7 @@ onUnmounted(async () => {
           </button>
         </div>
       </div>
+
     </div>
 
     <!-- Main window local hotkey section -->

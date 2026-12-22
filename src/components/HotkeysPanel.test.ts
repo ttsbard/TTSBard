@@ -68,6 +68,7 @@ function createInitialSettings(hotkeysOverrides?: Record<string, unknown>): AppS
       return_previous_window: { key: 'B', modifiers: ['ctrl'] },
       toggle_minimal_mode: { key: 'N', modifiers: ['ctrl'] },
       ocr_capture: { key: 'O', modifiers: ['ctrl'] },
+      no_focus_capture: { key: 'F8', modifiers: ['ctrl', 'shift'] },
       editor: {
         edit_word: { key: 'E', modifiers: ['ctrl'] },
         submit_continue: { key: 'J', modifiers: ['ctrl'] },
@@ -348,11 +349,20 @@ describe('HotkeysPanel mounted lifecycle and recording', () => {
 })
 
 describe('HotkeysPanel per-hotkey enable switch', () => {
+  it('separates background capture from the other global bindings', async () => {
+    const { getRow } = await mountHotkeysPanel()
+    const capture = getRow('no_focus_capture')!
+    expect(capture.previousElementSibling).toBe(getRow('ocr_capture'))
+    expect(capture.parentElement!.querySelectorAll('.hotkey-subgroup')).toHaveLength(1)
+    expect(capture.classList.contains('hotkey-subgroup')).toBe(true)
+  })
+
   it('renders one accessible toggle per hotkey row', async () => {
     const { container } = await mountHotkeysPanel()
     const toggles = container.querySelectorAll('.toggle-switch input')
 
-    expect(toggles).toHaveLength(23)
+    expect(toggles).toHaveLength(24)
+    expect(container.querySelectorAll('input[data-hotkey="no_focus_capture"]')).toHaveLength(1)
     for (const toggle of Array.from(toggles)) {
       expect(toggle.getAttribute('aria-label')).toBeTruthy()
     }

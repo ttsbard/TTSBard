@@ -29,7 +29,7 @@ vi.mock('../utils/debug', () => ({
   debugInfo: vi.fn(),
 }))
 
-import { createAppSettings, provideAppSettings, useVrchatSettings, type VrchatSettingsDto } from './useAppSettings'
+import { createAppSettings, provideAppSettings, useLabSettings, useVrchatSettings, type VrchatSettingsDto } from './useAppSettings'
 import { useStartupNotifications } from './useStartupNotifications'
 import { useErrorHandler, ErrorLevel } from './useErrorHandler'
 import { createMainWindowModeController, type MainWindowModeController, type MainWindowModeSnapshot } from './mainWindowMode'
@@ -70,6 +70,7 @@ function mockSettings(): AppSettingsDto & { vrchat: VrchatSettingsDto } {
     soundpanel_bindings: [],
     editor: { quick: 'disabled', ai: false, ai_completion: false, autocomplete_enabled: true, number_conversion_enabled: true, spellcheck_enabled: false, spellcheck_source: 'online', editor_height: 200, typing_idle_timeout_ms: 800, typing_enabled: true, default_route: 'everywhere', keep_text_after_send: false, font_family: 'default', font_size_px: 16, homograph_accentor: { enabled: false, accentor_pack_id: null, load_on_start: false } },
     ocr: { enabled: false, model_id: null, capture_target: { type: 'all' } },
+    lab: { background_input: { ready: { enabled: false, path: null, display_name: null }, done: { enabled: false, path: null, display_name: null }, volume_percent: 100 } },
     ai: {
       provider: 'openai',
       openai: { api_key: null, use_proxy: false, model: 'gpt-4o-mini' },
@@ -89,6 +90,7 @@ function mockSettings(): AppSettingsDto & { vrchat: VrchatSettingsDto } {
       return_previous_window: { modifiers: [], key: '' },
       toggle_minimal_mode: { modifiers: [], key: '' },
       ocr_capture: { modifiers: [], key: '' },
+      no_focus_capture: { modifiers: [], key: '' },
       editor: {
         edit_word: { modifiers: [], key: '' },
         submit_continue: { modifiers: [], key: '' },
@@ -680,6 +682,53 @@ describe('useVrchatSettings', () => {
       start_on_boot: false,
       host: '127.0.0.1',
       port: 9000,
+    })
+  })
+})
+
+describe('useLabSettings', () => {
+  it('exposes the lab section with both background-input cues independent', async () => {
+    mockInvoke.mockImplementation(async (cmd: string) => {
+      if (cmd === 'is_backend_ready') return true
+      if (cmd === 'get_all_app_settings') return mockSettings()
+    })
+
+    let labSettings: ReturnType<typeof useLabSettings> | undefined
+    const renderer = createRenderer({
+      createElement: () => ({}),
+      createText: () => ({}),
+      createComment: () => ({}),
+      insert: () => {},
+      remove: () => {},
+      setText: () => {},
+      setElementText: () => {},
+      parentNode: () => null,
+      nextSibling: () => null,
+      patchProp: () => {},
+    })
+
+    const Child = {
+      setup() {
+        labSettings = useLabSettings()
+        return () => h('span')
+      },
+    }
+
+    const Root = {
+      setup() {
+        provideAppSettings()
+        return () => h(Child)
+      },
+    }
+
+    renderer.render(h(Root), {} as any)
+    await vi.waitFor(() => expect(labSettings?.value).toBeDefined())
+    expect(labSettings?.value).toEqual({
+      background_input: {
+        ready: { enabled: false, path: null, display_name: null },
+        done: { enabled: false, path: null, display_name: null },
+        volume_percent: 100,
+      },
     })
   })
 })

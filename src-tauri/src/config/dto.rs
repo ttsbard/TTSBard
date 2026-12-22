@@ -1508,6 +1508,7 @@ pub struct HotkeySettingsDto {
     pub return_previous_window: HotkeyDto,
     pub toggle_minimal_mode: HotkeyDto,
     pub ocr_capture: HotkeyDto,
+    pub no_focus_capture: HotkeyDto,
     pub editor: EditorHotkeySettingsDto,
 }
 
@@ -1523,6 +1524,7 @@ impl From<HotkeySettings> for HotkeySettingsDto {
             return_previous_window: h.return_previous_window.into(),
             toggle_minimal_mode: h.toggle_minimal_mode.into(),
             ocr_capture: h.ocr_capture.into(),
+            no_focus_capture: h.no_focus_capture.into(),
             editor: h.editor.into(),
         }
     }
@@ -1540,6 +1542,7 @@ impl From<HotkeySettingsDto> for HotkeySettings {
             return_previous_window: dto.return_previous_window.into(),
             toggle_minimal_mode: dto.toggle_minimal_mode.into(),
             ocr_capture: dto.ocr_capture.into(),
+            no_focus_capture: dto.no_focus_capture.into(),
             editor: dto.editor.into(),
         }
     }
@@ -1665,6 +1668,14 @@ pub struct VtsHotkeyInfoDto {
 pub type OcrSettingsDto = OcrSettings;
 
 // ============================================================================
+// Lab Settings DTO (TASK-130)
+// ============================================================================
+
+/// Lab panel settings DTO. Reuses the domain type verbatim: only desired
+/// state (enable switches and local file paths), no runtime status.
+pub type LabSettingsDto = crate::config::LabSettings;
+
+// ============================================================================
 // Main App Settings DTO
 // ============================================================================
 
@@ -1716,6 +1727,8 @@ pub struct AppSettingsDto {
     pub editor: EditorSettingsDto,
     /// OCR settings (persisted desired state only: `enabled`, nullable `model_id`)
     pub ocr: OcrSettingsDto,
+    /// Lab panel settings (TASK-130): per-experiment desired state only
+    pub lab: LabSettingsDto,
     /// Logging settings
     pub logging: LoggingSettingsDto,
     /// Storage settings (user paths)
@@ -1769,6 +1782,7 @@ impl AppSettingsDto {
                 homograph_accentor: params.config.editor.homograph_accentor.clone(),
             },
             ocr: params.config.ocr.clone(),
+            lab: params.config.lab.clone(),
             logging: params.config.logging.clone(),
             storage: StorageSettingsDto {
                 data_dir: params.config.storage.data_dir.clone(),
@@ -2029,6 +2043,22 @@ mod tests {
             capture_target: crate::ocr::monitors::CaptureTarget::Primary,
         };
 
+        let lab = LabSettingsDto {
+            background_input: crate::config::lab::BackgroundInputSoundSettings {
+                ready: crate::config::lab::LabSoundCue {
+                    enabled: true,
+                    path: Some(r"C:\Sounds\ready.wav".to_string()),
+                    display_name: None,
+                },
+                done: crate::config::lab::LabSoundCue {
+                    enabled: false,
+                    path: Some(r"C:\Sounds\done.mp3".to_string()),
+                    display_name: None,
+                },
+                volume_percent: 80,
+            },
+        };
+
         let logging = LoggingSettingsDto {
             enabled: true,
             level: "info".into(),
@@ -2122,6 +2152,11 @@ mod tests {
             ocr_capture: HotkeyDto {
                 modifiers: vec![HotkeyModifierDto::Ctrl, HotkeyModifierDto::Shift],
                 key: "P".into(),
+                enabled: true,
+            },
+            no_focus_capture: HotkeyDto {
+                modifiers: vec![HotkeyModifierDto::Ctrl, HotkeyModifierDto::Shift],
+                key: "F8".into(),
                 enabled: true,
             },
             editor: EditorHotkeySettingsDto {
@@ -2247,6 +2282,7 @@ mod tests {
             general,
             editor,
             ocr,
+            lab,
             logging,
             preprocessor,
             soundpanel_bindings,
@@ -2559,6 +2595,11 @@ mod tests {
                 key: String::new(),
                 enabled: true,
             },
+            no_focus_capture: HotkeyDto {
+                modifiers: vec![],
+                key: String::new(),
+                enabled: true,
+            },
             editor: EditorHotkeySettingsDto {
                 edit_word: HotkeyDto {
                     modifiers: vec![],
@@ -2665,6 +2706,22 @@ mod tests {
             },
         };
 
+        let lab = LabSettingsDto {
+            background_input: crate::config::lab::BackgroundInputSoundSettings {
+                ready: crate::config::lab::LabSoundCue {
+                    enabled: false,
+                    path: None,
+                    display_name: None,
+                },
+                done: crate::config::lab::LabSoundCue {
+                    enabled: false,
+                    path: None,
+                    display_name: None,
+                },
+                volume_percent: 100,
+            },
+        };
+
         AppSettingsDto {
             notifications: Vec::new(),
             startup_errors: Vec::new(),
@@ -2682,6 +2739,7 @@ mod tests {
             general,
             editor,
             ocr,
+            lab,
             logging,
             preprocessor,
             soundpanel_bindings: vec![SoundBinding {
