@@ -3,7 +3,7 @@ import { ref, onMounted, onUnmounted, watch, provide, computed, nextTick } from 
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { Info, Crosshair, Music, MonitorPlay } from 'lucide-vue-next'
+import { Info, Music, MonitorPlay } from 'lucide-vue-next'
 import Sidebar from './components/Sidebar.vue'
 import InputPanel from './components/InputPanel.vue'
 import TtsPanel from './components/TtsPanel.vue'
@@ -289,14 +289,6 @@ function formatHotkeyDisplay(hotkey: { modifiers: string[]; key: string } | unde
   return mods.length > 0 ? `${mods.join('+')}+${hotkey.key}` : hotkey.key
 }
 
-const captureHotkey = computed(() => appSettings.settings.value?.hotkeys?.no_focus_capture)
-const captureTitle = computed(() => {
-  const hk = formatHotkeyDisplay(captureHotkey.value)
-  const action = captureStatus.value === 'active' || captureStatus.value === 'arming'
-    ? t('capture.stop')
-    : t('capture.start')
-  return hk ? `${action} (${hk})` : action
-})
 const soundPanelHotkey = computed(() => appSettings.settings.value?.hotkeys?.sound_panel)
 const playbackHotkey = computed(() => appSettings.settings.value?.hotkeys?.playback_control_window)
 
@@ -480,8 +472,9 @@ watch(
 )
 
 // Main-window-local hotkeys match on the physical event.code with the exact
-// modifier set (`utils/localHotkeys.ts`); NumPad names fire in both Num Lock
-// states because the DOM code is physical.
+// modifier set (`utils/localHotkeys.ts`); NumPad digit events fire in both Num
+// Lock states, while Num Lock navigation passes through unsuppressed
+// (isNumpadNavigation).
 function handleReturnFocusKeydown(event: KeyboardEvent) {
   // Same recording guard as the turn-taking handler: while a hotkey recording
   // session owns the input, the local commands must not fire — including the
@@ -725,18 +718,6 @@ onUnmounted(() => {
           :disabled="playbackPending"
         >
           <MonitorPlay :size="14" />
-        </button>
-        <button
-          class="titlebar-btn capture-window"
-          data-capture-control
-          :class="{ active: captureStatus === 'active' || captureStatus === 'arming' }"
-          @click="toggleNoFocusCapture()"
-          :title="captureTitle"
-          :aria-label="captureTitle"
-          :aria-pressed="captureStatus === 'active' || captureStatus === 'arming'"
-          :disabled="captureStatus === 'stopping'"
-        >
-          <Crosshair :size="14" />
         </button>
         <button class="titlebar-btn minimize" @click="minimizeWindow" :title="t('shell.minimize')" :aria-label="t('shell.minimize')">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">

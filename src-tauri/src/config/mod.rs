@@ -19,11 +19,14 @@ pub use dto::{
     VrchatSettingsDto, VtsHotkeyInfoDto,
 };
 pub use hotkeys::{
-    is_main_window_local_action, validate_main_window_local_hotkey, EditorHotkeySettings, Hotkey,
-    HotkeyModifier, HotkeySettings,
+    is_main_window_local_action, ptt_output_conflict_message, same_combination,
+    validate_new_assignment, AssignmentRejection, AssignmentScope, ConflictOwner, ConflictView,
+    EditorHotkeySettings, Hotkey, HotkeyModifier, HotkeySettings,
 };
+#[cfg(test)]
+pub use lab::LabSoundCue;
 pub use lab::{
-    is_managed_sound_path, managed_sound_file_name, LabSettings, LabSoundCue, TurnTakingSettings,
+    is_managed_sound_path, managed_sound_file_name, LabSettings, TurnTakingSettings,
     VirtualPttSettings, MANAGED_SOUNDS_DIR,
 };
 pub use persistence::{backup_json_copy, config_write_lock, replace_file_atomically};

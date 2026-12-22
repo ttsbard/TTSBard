@@ -19,6 +19,7 @@ pub mod ai;
 pub mod capture;
 pub mod editor_submit_diagnostics;
 pub mod history;
+pub mod hotkey_status;
 pub mod input_server;
 pub mod lab;
 pub mod localization;

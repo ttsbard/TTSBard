@@ -805,11 +805,20 @@ pub fn is_main_window_local_action(name: &str) -> bool {
     )
 }
 
-/// Validate a main-window-local hotkey candidate before saving (ROADMAP-152).
+/// Legacy main-window-local validator (ROADMAP-152), kept as a test oracle.
 ///
-/// F1–F12 and NumPad keys are allowed without modifiers; printable keys,
-/// Space, Tab, and Enter require at least Ctrl, Alt, or Win (Shift alone is
-/// not enough so text typing in the editor is never broken).
+/// Production save/enable paths validate through `validate_new_assignment` /
+/// `find_contract_conflicts` (ROADMAP-154), so this copy is compiled only for
+/// tests: the parity checks below use it as the legacy oracle that the
+/// contract verdicts must agree with. The single documented divergence
+/// (disabled candidates) is pinned by
+/// `legacy_oracle_skips_disabled_but_contract_does_not`.
+///
+/// Rules for enabled candidates: F1–F12 and NumPad keys are allowed without
+/// modifiers; printable keys, Space, Tab, and Enter require at least Ctrl,
+/// Alt, or Win (Shift alone is not enough so text typing in the editor is
+/// never broken).
+#[cfg(test)]
 pub fn validate_main_window_local_hotkey(hotkey: &Hotkey) -> Result<(), String> {
     if !hotkey.enabled || hotkey.key.is_empty() {
         return Ok(());
@@ -861,6 +870,405 @@ pub fn validate_main_window_local_hotkey(hotkey: &Hotkey) -> Result<(), String> 
         );
     }
     Ok(())
+}
+
+// ═══════════════ ROADMAP-154: контрактные проверки новых назначений ═══════════════
+//
+// Чистые проверки контракта (docs/development/hotkeys-contract.md): таблица
+// раздела 2 для новых назначений и конфликты раздела 4. Чтение старых
+// профилей (serde-дефолты выше) эти функции не вызывает. Прежние
+// `find_global_conflict` / `find_duplicate` / `conflicts_with_global`
+// оставлены без изменений для нынешних вызывающих; контрактные проверки
+// подключены в `commands::window`, `commands::ocr` и `commands::hotkey_status`.
+
+/// Область нового назначения (разделы 1–2 контракта).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentScope {
+    /// Глобальная команда с регистрацией в Windows (`RegisterHotKey`),
+    /// включая отдельно управляемый `ocr_capture`.
+    Global,
+    /// Локальная команда главного окна: активное главное окно, без
+    /// регистрации в OS. Ограничение F1–F12 на неё не переносится.
+    MainWindowLocal,
+    /// Команда редактора: собственные правила, одиночная F7 остаётся валидной.
+    Editor,
+}
+
+/// Неблокирующее предупреждение для допустимого нового назначения (раздел 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentWarning {
+    /// F12 зарезервирована Windows для отладки: доступность сочетания
+    /// может зависеть от конфигурации системы.
+    F12Reserved,
+    /// Одиночная глобальная клавиша: её обычное действие в других программах
+    /// может стать недоступным.
+    BareGlobalKey,
+}
+
+impl AssignmentWarning {
+    /// Готовый русский текст предупреждения — дословно из контракта.
+    pub fn message(self) -> &'static str {
+        match self {
+            AssignmentWarning::F12Reserved => {
+                "F12 зарезервирована Windows для отладки. Доступность сочетания может зависеть от конфигурации системы"
+            }
+            AssignmentWarning::BareGlobalKey => {
+                "Одиночная глобальная клавиша: её обычное действие в других программах может стать недоступным"
+            }
+        }
+    }
+}
+
+/// Блокирующий отказ нового назначения (таблица раздела 2 контракта).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignmentRejection {
+    /// Имя клавиши вне поддерживаемого набора `parse_key_code` (включая
+    /// NumPad Enter и Num Lock вне глобальной области) — регистрация невозможна.
+    UnknownKey,
+    /// Num Lock запрещена для новых глобальных назначений — с любыми
+    /// модификаторами и без них.
+    NumLockForbidden,
+    /// Новая одиночная глобальная F12 отклоняется до вызова Windows.
+    BareF12Global,
+    /// Буквы, верхние цифры, Space, Tab и Enter требуют Ctrl, Alt или Win —
+    /// одного Shift, как и пустого набора, недостаточно.
+    TypingKeyNeedsModifier,
+    /// Новая одиночная глобальная F1–F11 требует хотя бы один из
+    /// Ctrl, Alt, Shift, Win.
+    BareFunctionKey,
+}
+
+impl AssignmentRejection {
+    /// Готовый русский текст отказа; `key` — исходное имя клавиши кандидата.
+    pub fn message(self, key: &str) -> String {
+        match self {
+            AssignmentRejection::UnknownKey => format!("Invalid key: {}", key),
+            AssignmentRejection::NumLockForbidden => {
+                "Num Lock запрещена для новых глобальных назначений — выберите другую клавишу"
+                    .to_string()
+            }
+            AssignmentRejection::BareF12Global => {
+                "Для F12 добавьте модификатор или выберите другую клавишу".to_string()
+            }
+            AssignmentRejection::TypingKeyNeedsModifier => {
+                "Для печатной клавиши, Space, Tab и Enter нужен Ctrl, Alt или Win (одного Shift недостаточно)"
+                    .to_string()
+            }
+            AssignmentRejection::BareFunctionKey => {
+                "Для новой глобальной F-клавиши нужен хотя бы один модификатор: Ctrl, Alt, Shift или Win"
+                    .to_string()
+            }
+        }
+    }
+}
+
+/// «Наборные» клавиши контракта: буквы, верхние цифры, Space, Tab, Enter.
+fn is_typing_code(code: Code) -> bool {
+    matches!(
+        code,
+        Code::KeyA
+            | Code::KeyB
+            | Code::KeyC
+            | Code::KeyD
+            | Code::KeyE
+            | Code::KeyF
+            | Code::KeyG
+            | Code::KeyH
+            | Code::KeyI
+            | Code::KeyJ
+            | Code::KeyK
+            | Code::KeyL
+            | Code::KeyM
+            | Code::KeyN
+            | Code::KeyO
+            | Code::KeyP
+            | Code::KeyQ
+            | Code::KeyR
+            | Code::KeyS
+            | Code::KeyT
+            | Code::KeyU
+            | Code::KeyV
+            | Code::KeyW
+            | Code::KeyX
+            | Code::KeyY
+            | Code::KeyZ
+            | Code::Digit0
+            | Code::Digit1
+            | Code::Digit2
+            | Code::Digit3
+            | Code::Digit4
+            | Code::Digit5
+            | Code::Digit6
+            | Code::Digit7
+            | Code::Digit8
+            | Code::Digit9
+            | Code::Space
+            | Code::Tab
+            | Code::Enter
+    )
+}
+
+/// F1–F12.
+fn is_function_code(code: Code) -> bool {
+    matches!(
+        code,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+    )
+}
+
+/// Цифры, десятичная клавиша и арифметика NumPad — единственная группа,
+/// допустимая в глобальной области без модификаторов (проверяется тестом
+/// на полноту классификации).
+#[cfg(test)]
+fn is_numpad_code(code: Code) -> bool {
+    matches!(
+        code,
+        Code::Numpad0
+            | Code::Numpad1
+            | Code::Numpad2
+            | Code::Numpad3
+            | Code::Numpad4
+            | Code::Numpad5
+            | Code::Numpad6
+            | Code::Numpad7
+            | Code::Numpad8
+            | Code::Numpad9
+            | Code::NumpadAdd
+            | Code::NumpadSubtract
+            | Code::NumpadMultiply
+            | Code::NumpadDivide
+            | Code::NumpadDecimal
+    )
+}
+
+/// Проверить НОВОЕ назначение по таблице раздела 2 контракта (чистая функция).
+///
+/// Правила применяются независимо от `enabled` («проверять до регистрации,
+/// в том числе при записи выключенной команды»); прежние сохранённые значения
+/// этот путь не проходят. Очистка (пустой ключ) всегда допустима. Цифровой
+/// режим Num Lock — правило записи, на валидность пары не влияет.
+pub fn validate_new_assignment(
+    scope: AssignmentScope,
+    hotkey: &Hotkey,
+) -> Result<Vec<AssignmentWarning>, AssignmentRejection> {
+    if hotkey.key.is_empty() {
+        return Ok(Vec::new());
+    }
+    if scope == AssignmentScope::Global && hotkey.key.to_uppercase() == "NUMLOCK" {
+        return Err(AssignmentRejection::NumLockForbidden);
+    }
+    let code = parse_key_code(&hotkey.key).map_err(|_| AssignmentRejection::UnknownKey)?;
+    if scope == AssignmentScope::Editor {
+        // Правила редактора живут в его keymap; здесь — только нечитаемые имена.
+        return Ok(Vec::new());
+    }
+    let has_ctrl_alt_win = hotkey.modifiers.iter().any(|m| {
+        matches!(
+            m,
+            HotkeyModifier::Ctrl | HotkeyModifier::Alt | HotkeyModifier::Super
+        )
+    });
+    if scope == AssignmentScope::Global {
+        if is_function_code(code) {
+            if hotkey.modifiers.is_empty() {
+                if code == Code::F12 {
+                    return Err(AssignmentRejection::BareF12Global);
+                }
+                return Err(AssignmentRejection::BareFunctionKey);
+            }
+            if code == Code::F12 {
+                return Ok(vec![AssignmentWarning::F12Reserved]);
+            }
+            return Ok(Vec::new());
+        }
+        if is_typing_code(code) && !has_ctrl_alt_win {
+            return Err(AssignmentRejection::TypingKeyNeedsModifier);
+        }
+    } else if is_typing_code(code) && !has_ctrl_alt_win {
+        // Локальное правило главного окна совпадает с глобальным ограничением
+        // для наборных клавиш; F1–F12 и NumPad без модификаторов разрешены.
+        return Err(AssignmentRejection::TypingKeyNeedsModifier);
+    }
+    // Допустимо; единственная группа без модификаторов в Global — NumPad,
+    // для неё контракт требует предупреждение об одиночной глобальной клавише.
+    if scope == AssignmentScope::Global && hotkey.modifiers.is_empty() {
+        return Ok(vec![AssignmentWarning::BareGlobalKey]);
+    }
+    Ok(Vec::new())
+}
+
+/// Порядко- и сторононезависимая маска модификаторов (раздел 2: «порядок
+/// и сторона модификаторов значения не имеют»).
+fn modifier_mask(modifiers: &[HotkeyModifier]) -> u8 {
+    let mut mask = 0u8;
+    for m in modifiers {
+        mask |= match m {
+            HotkeyModifier::Ctrl => 0b0001,
+            HotkeyModifier::Shift => 0b0010,
+            HotkeyModifier::Alt => 0b0100,
+            HotkeyModifier::Super => 0b1000,
+        };
+    }
+    mask
+}
+
+/// Физическая идентичность имени клавиши: разобранный код поддерживаемого
+/// имени либо имя в верхнем регистре (неизвестные и старые ключи). Разбор
+/// взаимно однозначен, поэтому равенство кодов равно равенству итоговых VK.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyIdentity {
+    Code(Code),
+    Legacy(String),
+}
+
+fn key_identity(key: &str) -> KeyIdentity {
+    match parse_key_code(key) {
+        Ok(code) => KeyIdentity::Code(code),
+        Err(_) => KeyIdentity::Legacy(key.to_uppercase()),
+    }
+}
+
+/// Равны ли два сочетания по контракту: та же основная клавиша (регистр
+/// не важен) и тот же набор модификаторов (порядок и сторона не важны).
+/// Разбор взаимно однозначен, так что это и равенство системной пары
+/// VK+модификаторы; NumPad Enter в наборе отсутствует.
+pub fn same_combination(a: &Hotkey, b: &Hotkey) -> bool {
+    key_identity(&a.key) == key_identity(&b.key)
+        && modifier_mask(&a.modifiers) == modifier_mask(&b.modifiers)
+}
+
+/// Кем занято сочетание (раздел 4) — раздел и идентификатор для сообщения
+/// «назвать действие и раздел».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConflictOwner {
+    /// Глобальная или локальная команда: имя в `settings.json`.
+    Global(&'static str),
+    /// Действие редактора: идентификатор из `EDITOR_ACTION_IDS`.
+    Editor(&'static str),
+}
+
+/// Нарушения раздела 4 контракта для кандидата.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidateConflicts {
+    /// Включённая обычная привязка (глобальная/локальная/редакторская) с тем
+    /// же нормализованным сочетанием. Выключенные привязки не резервируют —
+    /// при включении проверять заново тем же вызовом.
+    pub combination: Option<ConflictOwner>,
+    /// Сохранённая привязка «Перехвата» на той же основной клавише —
+    /// независимо от модификаторов, переключателей кандидата и режима;
+    /// хранится исходное имя ключа из intercept.json.
+    pub intercept_key: Option<String>,
+    /// Совпадение с выходной клавишей виртуального PTT: отправленный ввод
+    /// нельзя безопасно отличить от пользовательского.
+    pub ptt_output: bool,
+}
+
+impl CandidateConflicts {
+    /// Ни одного нарушения раздела 4. Используется только тестами.
+    #[cfg(test)]
+    pub fn is_clear(&self) -> bool {
+        self.combination.is_none() && self.intercept_key.is_none() && !self.ptt_output
+    }
+}
+
+/// Снимок остальных областей для проверки кандидата (разделы 1 и 4).
+#[derive(Debug, Clone, Copy)]
+pub struct ConflictView<'a> {
+    /// Глобальный слот, который редактирует кандидат: сам себе не конфликт,
+    /// повторное назначение той же клавиши тому же действию допустимо.
+    pub skip_global: Option<&'a str>,
+    /// Редакторский слот, который редактирует кандидат.
+    pub skip_editor: Option<&'a str>,
+    /// Имена клавиш сохранённых привязок «Перехвата» (канонические и `VK_XX`).
+    pub intercept_keys: &'a [&'a str],
+    /// Выходная клавиша виртуального PTT; передаётся только когда секция PTT
+    /// включена и клавиша назначена — выключенный PTT не синтезирует ввод,
+    /// сочетание не занято и перепроверяется при включении.
+    pub ptt_output: Option<&'a Hotkey>,
+}
+
+/// Готовое сообщение о совпадении с выходной клавишей PTT (раздел 4:
+/// «Выход PTT и собственный вход»).
+pub fn ptt_output_conflict_message() -> String {
+    "Это сочетание уже занято выходной клавишей виртуального PTT (раздел «Lab»)".to_string()
+}
+
+impl HotkeySettings {
+    /// Чистая проверка конфликтов кандидата по разделу 4 контракта.
+    ///
+    /// «Перехват» проверяется до guard'а `enabled` и для выключенного
+    /// кандидата — вердикт не зависит от порядка редактирования. Выключенный
+    /// кандидат сочетание не резервирует (сохранить можно, при включении
+    /// перепроверить тем же вызовом). Пустой ключ ни с чем не пересекается.
+    pub fn find_contract_conflicts(
+        &self,
+        candidate: &Hotkey,
+        view: ConflictView<'_>,
+    ) -> CandidateConflicts {
+        let mut result = CandidateConflicts {
+            combination: None,
+            intercept_key: None,
+            ptt_output: false,
+        };
+        // «Перехват» — по основной клавише, независимо от модификаторов,
+        // состояния режима и переключателей обеих сторон (ROADMAP-140/152).
+        {
+            use crate::soundpanel::intercept::key_vk_code;
+            if let Some(vk) = key_vk_code(&candidate.key) {
+                result.intercept_key = view
+                    .intercept_keys
+                    .iter()
+                    .find(|key| key_vk_code(key) == Some(vk))
+                    .map(|key| (*key).to_string());
+            }
+        }
+        if candidate.key.is_empty() {
+            return result;
+        }
+        if candidate.enabled {
+            for &name in &Self::GLOBAL_HOTKEY_NAMES {
+                if Some(name) == view.skip_global {
+                    continue;
+                }
+                if let Some(binding) = self.get_global_by_name(name) {
+                    if binding.enabled && same_combination(binding, candidate) {
+                        result.combination = Some(ConflictOwner::Global(name));
+                        break;
+                    }
+                }
+            }
+            if result.combination.is_none() {
+                for &id in EDITOR_ACTION_IDS {
+                    if Some(id) == view.skip_editor {
+                        continue;
+                    }
+                    if let Some(binding) = self.editor.get_by_id(id) {
+                        if binding.enabled && same_combination(binding, candidate) {
+                            result.combination = Some(ConflictOwner::Editor(id));
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(ptt) = view.ptt_output {
+                if same_combination(ptt, candidate) {
+                    result.ptt_output = true;
+                }
+            }
+        }
+        result
+    }
 }
 
 #[cfg(test)]
@@ -1893,5 +2301,696 @@ mod tests {
             enabled: false,
         };
         assert!(validate_main_window_local_hotkey(&disabled_bare_a).is_ok());
+    }
+
+    // ═══════════ ROADMAP-154: контрактные проверки новых назначений ═══════════
+
+    /// Полный набор имён, принимаемых `parse_key_code`, — основа теста
+    /// полноты классификации.
+    const KNOWN_KEY_NAMES: &[&str] = &[
+        "F1",
+        "F2",
+        "F3",
+        "F4",
+        "F5",
+        "F6",
+        "F7",
+        "F8",
+        "F9",
+        "F10",
+        "F11",
+        "F12",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+        "G",
+        "H",
+        "I",
+        "J",
+        "K",
+        "L",
+        "M",
+        "N",
+        "O",
+        "P",
+        "Q",
+        "R",
+        "S",
+        "T",
+        "U",
+        "V",
+        "W",
+        "X",
+        "Y",
+        "Z",
+        "0",
+        "1",
+        "2",
+        "3",
+        "4",
+        "5",
+        "6",
+        "7",
+        "8",
+        "9",
+        "NUMPAD0",
+        "NUMPAD1",
+        "NUMPAD2",
+        "NUMPAD3",
+        "NUMPAD4",
+        "NUMPAD5",
+        "NUMPAD6",
+        "NUMPAD7",
+        "NUMPAD8",
+        "NUMPAD9",
+        "NUMPAD_ADD",
+        "NUMPAD_SUBTRACT",
+        "NUMPAD_MULTIPLY",
+        "NUMPAD_DIVIDE",
+        "NUMPAD_DECIMAL",
+        "SPACE",
+        "ENTER",
+        "TAB",
+    ];
+
+    fn hotkey(modifiers: Vec<HotkeyModifier>, key: &str) -> Hotkey {
+        Hotkey {
+            modifiers,
+            key: key.to_string(),
+            enabled: true,
+        }
+    }
+
+    /// Каждое поддерживаемое имя разбирается и попадает ровно в одну из трёх
+    /// групп контракта: наборные (26 букв + 10 верхних цифр + Space/Tab/Enter),
+    /// F1–F12 и NumPad (цифры + арифметика + decimal). Тем самым в
+    /// `validate_new_assignment` не остаётся нерассмотренной группы клавиш.
+    #[test]
+    fn every_known_key_is_classified_exactly_once() {
+        let mut typing = 0;
+        let mut functions = 0;
+        let mut numpad = 0;
+        for name in KNOWN_KEY_NAMES {
+            let code = parse_key_code(name).unwrap_or_else(|e| panic!("{name} must parse: {e}"));
+            let groups = [
+                is_typing_code(code),
+                is_function_code(code),
+                is_numpad_code(code),
+            ];
+            assert_eq!(
+                groups.iter().filter(|g| **g).count(),
+                1,
+                "{name} must belong to exactly one contract group"
+            );
+            if is_typing_code(code) {
+                typing += 1;
+            } else if is_function_code(code) {
+                functions += 1;
+            } else {
+                numpad += 1;
+            }
+        }
+        assert_eq!(KNOWN_KEY_NAMES.len(), 66);
+        assert_eq!(typing, 39, "26 letters + 10 digits + Space/Tab/Enter");
+        assert_eq!(functions, 12);
+        assert_eq!(numpad, 15, "10 digits + 4 arithmetic + decimal");
+    }
+
+    /// Новое глобальное назначение наборных клавиш: без модификаторов и с
+    /// одним Shift отклоняется, Ctrl/Alt/Win проходит.
+    #[test]
+    fn new_global_assignment_rejects_bare_and_shift_only_typing_keys() {
+        for key in ["A", "1", "SPACE", "TAB", "ENTER"] {
+            for modifiers in [vec![], vec![HotkeyModifier::Shift]] {
+                assert_eq!(
+                    validate_new_assignment(AssignmentScope::Global, &hotkey(modifiers, key)),
+                    Err(AssignmentRejection::TypingKeyNeedsModifier),
+                    "global {key} without Ctrl/Alt/Win must be rejected"
+                );
+            }
+            for modifiers in [
+                vec![HotkeyModifier::Ctrl],
+                vec![HotkeyModifier::Alt],
+                vec![HotkeyModifier::Super],
+                vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
+            ] {
+                assert_eq!(
+                    validate_new_assignment(AssignmentScope::Global, &hotkey(modifiers, key)),
+                    Ok(Vec::new()),
+                    "global {key} with Ctrl/Alt/Win must pass"
+                );
+            }
+        }
+    }
+
+    /// Новые глобальные F-клавиши: одиночные отклоняются, с любым модификатором
+    /// проходят; одиночная F12 — с точной подсказкой контракта, с модификатором
+    /// — с предупреждением.
+    #[test]
+    fn new_global_assignment_function_key_rules() {
+        for key in ["F1", "F5", "F11"] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(vec![], key)),
+                Err(AssignmentRejection::BareFunctionKey)
+            );
+        }
+        for modifiers in [
+            vec![HotkeyModifier::Shift],
+            vec![HotkeyModifier::Ctrl],
+            vec![HotkeyModifier::Super],
+        ] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(modifiers, "F5")),
+                Ok(Vec::new()),
+                "modified F5 must pass"
+            );
+        }
+
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Global, &hotkey(vec![], "F12")),
+            Err(AssignmentRejection::BareF12Global)
+        );
+        for modifiers in [
+            vec![HotkeyModifier::Ctrl],
+            vec![HotkeyModifier::Alt],
+            vec![HotkeyModifier::Super],
+            vec![HotkeyModifier::Shift],
+        ] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(modifiers, "F12")),
+                Ok(vec![AssignmentWarning::F12Reserved]),
+                "modified F12 must carry the reserved warning"
+            );
+        }
+    }
+
+    /// Новые глобальные NumPad-клавиши: допустимы с модификаторами и без,
+    /// одиночные — с предупреждением о занятии клавиши в других программах.
+    #[test]
+    fn new_global_assignment_numpad_rules() {
+        for key in ["NUMPAD1", "NUMPAD_ADD", "NUMPAD_DECIMAL"] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(vec![], key)),
+                Ok(vec![AssignmentWarning::BareGlobalKey]),
+                "bare global {key} must warn about hijacking the key"
+            );
+        }
+        assert_eq!(
+            validate_new_assignment(
+                AssignmentScope::Global,
+                &hotkey(vec![HotkeyModifier::Ctrl], "NUMPAD9")
+            ),
+            Ok(Vec::new())
+        );
+    }
+
+    /// Num Lock запрещена для новых глобальных назначений с модификаторами
+    /// и без; нечитаемые имена (включая NumPad Enter) отклоняются; очистка
+    /// пустым ключом допустима во всех областях.
+    #[test]
+    fn new_global_assignment_rejects_num_lock_and_unknown_keys() {
+        for modifiers in [vec![], vec![HotkeyModifier::Ctrl]] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(modifiers, "NUMLOCK")),
+                Err(AssignmentRejection::NumLockForbidden)
+            );
+        }
+        // Вне глобальной области Num Lock не входит в набор имён разбора.
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::MainWindowLocal, &hotkey(vec![], "NUMLOCK")),
+            Err(AssignmentRejection::UnknownKey)
+        );
+        for key in ["F15", "NUMPAD_ENTER", "END"] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::Global, &hotkey(vec![], key)),
+                Err(AssignmentRejection::UnknownKey),
+                "{key} is outside the shortcut set"
+            );
+        }
+        for scope in [
+            AssignmentScope::Global,
+            AssignmentScope::MainWindowLocal,
+            AssignmentScope::Editor,
+        ] {
+            assert_eq!(
+                validate_new_assignment(scope, &hotkey(vec![], "")),
+                Ok(Vec::new()),
+                "clearing must always pass"
+            );
+        }
+    }
+
+    /// Правила применяются и при выключенном переключателе команды.
+    #[test]
+    fn new_global_assignment_checks_disabled_candidate_too() {
+        let mut disabled = hotkey(vec![], "A");
+        disabled.enabled = false;
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Global, &disabled),
+            Err(AssignmentRejection::TypingKeyNeedsModifier)
+        );
+        disabled = hotkey(vec![HotkeyModifier::Ctrl], "A");
+        disabled.enabled = false;
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Global, &disabled),
+            Ok(Vec::new())
+        );
+    }
+
+    /// Тексты предупреждений и отказов F12 дословно из контракта.
+    #[test]
+    fn f12_messages_match_contract_wording() {
+        assert_eq!(
+            AssignmentWarning::F12Reserved.message(),
+            "F12 зарезервирована Windows для отладки. Доступность сочетания может зависеть от конфигурации системы"
+        );
+        assert_eq!(
+            AssignmentRejection::BareF12Global.message("F12"),
+            "Для F12 добавьте модификатор или выберите другую клавишу"
+        );
+    }
+
+    /// Локальная область: ограничение F1–F12 не переносится и предупреждений
+    /// нет (наборное правило локальных закрепляет паритет-тест ниже вместе
+    /// с прежним `validate_main_window_local_hotkey`).
+    #[test]
+    fn main_window_local_scope_allows_bare_f_keys_and_numpad() {
+        for key in ["F5", "F12", "NUMPAD1", "NUMPAD_DECIMAL"] {
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::MainWindowLocal, &hotkey(vec![], key)),
+                Ok(Vec::new()),
+                "bare local {key} must pass without warnings"
+            );
+        }
+    }
+
+    /// Паритет с legacy-оракулом `validate_main_window_local_hotkey` для
+    /// включённых кандидатов по всем известным и нечитаемым именам и типовым
+    /// наборам модификаторов: контрактный валидатор отклоняет ровно те же
+    /// назначения.
+    #[test]
+    fn main_window_local_validator_agrees_with_legacy_oracle() {
+        let modifier_sets: [Vec<HotkeyModifier>; 6] = [
+            vec![],
+            vec![HotkeyModifier::Shift],
+            vec![HotkeyModifier::Ctrl],
+            vec![HotkeyModifier::Alt],
+            vec![HotkeyModifier::Super],
+            vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
+        ];
+        for name in KNOWN_KEY_NAMES.iter().copied().chain(["F15", "NUMLOCK"]) {
+            for modifiers in &modifier_sets {
+                let candidate = hotkey(modifiers.clone(), name);
+                let legacy = validate_main_window_local_hotkey(&candidate).is_ok();
+                let contract =
+                    validate_new_assignment(AssignmentScope::MainWindowLocal, &candidate).is_ok();
+                assert_eq!(
+                    legacy,
+                    contract,
+                    "disagreement for {} ({} mods)",
+                    name,
+                    modifiers.len()
+                );
+            }
+        }
+    }
+
+    /// Единственное задокументированное расхождение оракула с контрактом:
+    /// выключенный кандидат оракул пропускает (ранний Ok при `!enabled`),
+    /// контрактный путь проверяет имя и набор независимо от переключателя
+    /// («проверять до регистрации, в том числе при записи выключенной
+    /// команды»). Нечитаемые имена включённых кандидатов оба пути отклоняют
+    /// одинаково.
+    #[test]
+    fn legacy_oracle_skips_disabled_but_contract_does_not() {
+        let mut disabled_typing = hotkey(vec![], "A");
+        disabled_typing.enabled = false;
+        assert!(validate_main_window_local_hotkey(&disabled_typing).is_ok());
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::MainWindowLocal, &disabled_typing),
+            Err(AssignmentRejection::TypingKeyNeedsModifier)
+        );
+
+        let mut disabled_unknown = hotkey(vec![], "F15");
+        disabled_unknown.enabled = false;
+        assert!(validate_main_window_local_hotkey(&disabled_unknown).is_ok());
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::MainWindowLocal, &disabled_unknown),
+            Err(AssignmentRejection::UnknownKey)
+        );
+
+        for name in ["F15", "NUMLOCK", "numlock"] {
+            let enabled = hotkey(vec![], name);
+            assert!(
+                validate_main_window_local_hotkey(&enabled).is_err(),
+                "legacy oracle must reject {name}"
+            );
+            assert_eq!(
+                validate_new_assignment(AssignmentScope::MainWindowLocal, &enabled),
+                Err(AssignmentRejection::UnknownKey),
+                "contract path must reject {name}"
+            );
+        }
+    }
+
+    /// Редакторская область: одиночная F7 сохраняется, правила у редактора
+    /// свои, нечитаемые имена отклоняются.
+    #[test]
+    fn editor_scope_keeps_single_f7_and_rejects_unknown_keys() {
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Editor, &hotkey(vec![], "F7")),
+            Ok(Vec::new()),
+            "editor F7 must stay valid"
+        );
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Editor, &hotkey(vec![], "A")),
+            Ok(Vec::new()),
+            "bare keys are not rejected here"
+        );
+        assert_eq!(
+            validate_new_assignment(AssignmentScope::Editor, &hotkey(vec![], "F15")),
+            Err(AssignmentRejection::UnknownKey)
+        );
+    }
+
+    /// Равенство сочетаний не зависит от порядка и стороны модификаторов и
+    /// регистра имени; разные физические клавиши и наборы модификаторов не равны.
+    #[test]
+    fn same_combination_ignores_order_case_and_storage_form() {
+        assert!(same_combination(
+            &hotkey(vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift], "P"),
+            &hotkey(vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl], "p")
+        ));
+        // Нечитаемые имена старого профиля сравниваются по верхнему регистру.
+        assert!(same_combination(
+            &hotkey(vec![], "F15"),
+            &hotkey(vec![], "f15")
+        ));
+        assert!(!same_combination(
+            &hotkey(vec![], "F15"),
+            &hotkey(vec![], "F16")
+        ));
+        // Верхний ряд и NumPad — разные VK; лишний модификатор меняет сочетание.
+        assert!(!same_combination(
+            &hotkey(vec![], "1"),
+            &hotkey(vec![], "NUMPAD1")
+        ));
+        assert!(!same_combination(
+            &hotkey(vec![], "A"),
+            &hotkey(vec![HotkeyModifier::Ctrl], "A")
+        ));
+    }
+
+    /// Две активные глобальные команды: одинаковая пара (в любом порядке
+    /// модификаторов) отклоняется, разные наборы модификаторов и skip своего
+    /// слота чисты, выключенная привязка не резервирует. Нечитаемое имя
+    /// старого профиля сравнивается по нормализованному имени.
+    #[test]
+    fn contract_conflicts_between_two_active_globals() {
+        let settings = HotkeySettings::default();
+        // Ctrl+Shift+F3 в другом порядке модификаторов — та же пара.
+        assert_eq!(
+            settings
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl], "F3"),
+                    ConflictView {
+                        skip_global: None,
+                        skip_editor: None,
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Global("main_window"))
+        );
+        // Кандидат Ctrl+Shift+F2 (чужой слот): конфликт со sound_panel,
+        // при skip — чисто; иные модификаторы на той же клавише допустимы.
+        let candidate = hotkey(vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift], "F2");
+        let view = |skip_global: Option<&'static str>| ConflictView {
+            skip_global,
+            skip_editor: None,
+            intercept_keys: &[],
+            ptt_output: None,
+        };
+        assert_eq!(
+            settings
+                .find_contract_conflicts(&candidate, view(Some("main_window")))
+                .combination,
+            Some(ConflictOwner::Global("sound_panel"))
+        );
+        assert_eq!(
+            settings
+                .find_contract_conflicts(&candidate, view(Some("sound_panel")))
+                .combination,
+            None,
+            "re-assigning the same combination to its own slot is allowed"
+        );
+        assert_eq!(
+            settings
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Ctrl], "F2"),
+                    view(Some("main_window"))
+                )
+                .combination,
+            None,
+            "a different modifier set on the same key is allowed"
+        );
+
+        // Выключенная привязка не резервирует сочетание.
+        let mut disabled = HotkeySettings::default();
+        disabled.main_window.enabled = false;
+        assert_eq!(
+            disabled
+                .find_contract_conflicts(&candidate, view(Some("sound_panel")))
+                .combination,
+            None
+        );
+
+        // Старый профиль с нечитаемым именем: нормализованное сравнение имён.
+        let mut legacy = HotkeySettings::default();
+        legacy.main_window = hotkey(vec![HotkeyModifier::Ctrl], "F15");
+        assert_eq!(
+            legacy
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Ctrl], "f15"),
+                    view(Some("sound_panel"))
+                )
+                .combination,
+            Some(ConflictOwner::Global("main_window"))
+        );
+    }
+
+    /// Глобальная команда против редактора и обратно: одинаковое активное
+    /// сочетание отклоняется в обе стороны; свой слот (skip) чист.
+    #[test]
+    fn contract_conflicts_between_global_and_editor_both_ways() {
+        let settings = HotkeySettings::default(); // edit_word = Ctrl+E, main_window = Ctrl+Shift+F3
+
+        let global_candidate = hotkey(vec![HotkeyModifier::Ctrl], "E");
+        assert_eq!(
+            settings
+                .find_contract_conflicts(
+                    &global_candidate,
+                    ConflictView {
+                        skip_global: Some("main_window"),
+                        skip_editor: None,
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Editor("edit_word"))
+        );
+
+        let editor_candidate = hotkey(vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl], "F3");
+        assert_eq!(
+            settings
+                .find_contract_conflicts(
+                    &editor_candidate,
+                    ConflictView {
+                        skip_global: None,
+                        skip_editor: Some("edit_word"),
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Global("main_window"))
+        );
+
+        // Редактор сам себе не конфликт при skip_editor, конфликтует без него.
+        let own = hotkey(vec![HotkeyModifier::Ctrl], "E");
+        let view = |skip_editor: Option<&'static str>| ConflictView {
+            skip_global: None,
+            skip_editor,
+            intercept_keys: &[],
+            ptt_output: None,
+        };
+        assert_eq!(
+            settings
+                .find_contract_conflicts(&own, view(Some("edit_word")))
+                .combination,
+            None
+        );
+        assert_eq!(
+            settings
+                .find_contract_conflicts(&own, view(Some("accent_homographs")))
+                .combination,
+            Some(ConflictOwner::Editor("edit_word"))
+        );
+    }
+
+    /// OCR участвует как обычная глобальная привязка; локальные действия
+    /// главного окна и редактора сталкиваются в обе стороны с именем
+    /// владельца из другого раздела.
+    #[test]
+    fn contract_conflicts_cover_ocr_and_cross_scope_locals() {
+        let settings = HotkeySettings::default(); // ocr_capture = Ctrl+Shift+P
+        assert_eq!(
+            settings
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl], "P"),
+                    ConflictView {
+                        skip_global: Some("main_window"),
+                        skip_editor: None,
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Global("ocr_capture"))
+        );
+
+        let mut locals = HotkeySettings::default();
+        locals.editor.toggle_virtual_ptt = hotkey(vec![HotkeyModifier::Ctrl], "M");
+        assert_eq!(
+            locals
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Ctrl], "M"),
+                    ConflictView {
+                        skip_global: None,
+                        skip_editor: Some("toggle_virtual_ptt"),
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Global("toggle_minimal_mode"))
+        );
+        // В обратную сторону: кандидат в слот toggle_minimal_mode видит
+        // занятую редакторскую локальную команду.
+        assert_eq!(
+            locals
+                .find_contract_conflicts(
+                    &hotkey(vec![HotkeyModifier::Ctrl], "M"),
+                    ConflictView {
+                        skip_global: Some("toggle_minimal_mode"),
+                        skip_editor: None,
+                        intercept_keys: &[],
+                        ptt_output: None,
+                    }
+                )
+                .combination,
+            Some(ConflictOwner::Editor("toggle_virtual_ptt"))
+        );
+    }
+
+    /// «Перехват»: пересечение основной клавиши — независимо от модификаторов,
+    /// переключателя кандидата и формы имени (`VK_61` = NumPad 1); пустой
+    /// кандидат и чужие клавиши чисты.
+    #[test]
+    fn contract_conflicts_intercept_key_regardless_of_modifiers_and_switch() {
+        let settings = HotkeySettings::default();
+        let intercept_keys = ["NUMPAD1", "VK_61"];
+
+        let view = ConflictView {
+            skip_global: Some("main_window"),
+            skip_editor: None,
+            intercept_keys: &intercept_keys,
+            ptt_output: None,
+        };
+
+        let mut disabled = hotkey(vec![HotkeyModifier::Ctrl], "NUMPAD1");
+        disabled.enabled = false;
+        let conflicts = settings.find_contract_conflicts(&disabled, view);
+        assert_eq!(
+            conflicts.intercept_key,
+            Some("NUMPAD1".to_string()),
+            "the intercept intersection blocks even a disabled candidate"
+        );
+        assert_eq!(conflicts.combination, None);
+
+        // Форма имени не важна: VK_61 занимает тот же код NumPad 1.
+        let alias_view = ConflictView {
+            skip_global: Some("main_window"),
+            skip_editor: None,
+            intercept_keys: &["VK_61"],
+            ptt_output: None,
+        };
+        assert_eq!(
+            settings
+                .find_contract_conflicts(&hotkey(vec![], "NUMPAD1"), alias_view)
+                .intercept_key,
+            Some("VK_61".to_string())
+        );
+
+        // Чужая клавиша и пустой кандидат чисты.
+        assert!(settings
+            .find_contract_conflicts(&hotkey(vec![HotkeyModifier::Ctrl], "NUMPAD2"), view)
+            .is_clear());
+        assert!(settings
+            .find_contract_conflicts(
+                &hotkey(vec![], ""),
+                ConflictView {
+                    skip_global: None,
+                    skip_editor: None,
+                    intercept_keys: &["NUMPAD1"],
+                    ptt_output: None,
+                }
+            )
+            .is_clear());
+    }
+
+    /// Выход PTT и собственный вход: совпадение сочетания отклоняется,
+    /// пока PTT включён; выключенный кандидат чист; «Перехват» и PTT
+    /// видны в одном результате.
+    #[test]
+    fn contract_conflicts_ptt_output_key() {
+        let settings = HotkeySettings::default(); // approve_next_incoming = Ctrl+K
+        let ptt = hotkey(vec![HotkeyModifier::Ctrl], "k");
+
+        let view = ConflictView {
+            skip_global: None,
+            skip_editor: None,
+            intercept_keys: &["F5"],
+            ptt_output: Some(&ptt),
+        };
+
+        // Ctrl+K совпадает с выходом PTT и активным редакторским биндингом.
+        let conflicts =
+            settings.find_contract_conflicts(&hotkey(vec![HotkeyModifier::Ctrl], "K"), view);
+        assert!(conflicts.ptt_output);
+        assert!(!conflicts.is_clear());
+
+        // Выключенный кандидат сочетание не резервирует.
+        let mut disabled = hotkey(vec![HotkeyModifier::Ctrl], "K");
+        disabled.enabled = false;
+        let conflicts = settings.find_contract_conflicts(&disabled, view);
+        assert!(!conflicts.ptt_output);
+        assert_eq!(conflicts.combination, None);
+
+        // Иное сочетание: нарушен только «Перехват».
+        let conflicts = settings.find_contract_conflicts(&hotkey(vec![], "F5"), view);
+        assert!(!conflicts.ptt_output);
+        assert_eq!(conflicts.combination, None);
+        assert_eq!(conflicts.intercept_key, Some("F5".to_string()));
+
+        // Чистый кандидат (F11 не занята ни одной включённой привязкой).
+        assert!(settings
+            .find_contract_conflicts(&hotkey(vec![], "F11"), view)
+            .is_clear());
     }
 }

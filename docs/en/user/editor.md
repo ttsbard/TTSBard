@@ -21,14 +21,46 @@ To type a message while the game stays active, try [background input on Windows]
 
 ## Configure shortcuts
 
-Open **Hotkeys** in the sidebar, choose a function, click record, press a
-combination and save. Sound panel, main window, playback actions/control,
+Open **Hotkeys** in the sidebar, choose a function and click its combination
+field. Held modifiers appear immediately, and the first press of the main key
+fixes the shortcut: there is nothing to wait for or to save manually —
+validation and saving start on their own. Before the fix, `Esc`, the cancel
+button, another field, focus loss, minimizing to the tray or closing the
+window cancel the recording.
+
+While recording, the app's own shortcuts do not fire, and the captured press
+does not trigger the action by itself. On a conflict the previous assignments
+stay, and the app names the action that already occupies the shortcut.
+Sound panel, main window, playback actions/control,
 return-focus and the main-window local “Claim your turn in the conversation”
 bindings can be customized.
 
-You can assign NumPad keys to global shortcuts, local main-window actions and
-editor actions. Turn on Num Lock for global shortcuts that use NumPad
-digits or the decimal key. Local shortcuts also work with Num Lock off.
+You can also assign global shortcuts for background input and the turn-taking
+cue. A local main-window shortcut toggles virtual PTT. Set the actual voice
+chat key in [Labs](../experimental/README.md).
+
+**If a shortcut shows “Unavailable”.** The binding is saved, but Windows
+could not register it. If another app uses the shortcut, release it there or
+close that app. Select **Retry activation** in the action’s row. You do not
+need to record the shortcut again. If it remains unavailable, try another one.
+
+**New shortcut rules.** Global shortcuts with letters, top-row digits, Space,
+`Tab` and `Enter` require `Ctrl`, `Alt` or `Win`. F1–F12 require any modifier,
+and `F12` additionally warns that Windows reserves it for debugging. A single
+global key warns that its usual action in other programs may become
+unavailable. `Num Lock` cannot be assigned. Main-window local shortcuts with
+letters, top-row digits, Space, `Tab` and `Enter` also require `Ctrl`, `Alt`
+or `Win`; F1–F12 and NumPad keys work without modifiers. The editor follows
+its own rules, such as a single `F7`. Existing assignments keep working: the
+new rules apply when you change or clear a key.
+
+NumPad keys can be assigned to global shortcuts, local main-window actions and
+editor actions. Turn on Num Lock for NumPad digits and the decimal key — for
+global and local shortcuts alike; NumPad arithmetic keys work with Num Lock
+either on or off. With Num Lock off the block performs navigation: those
+presses reach the editor as ordinary `Home`, arrows and so on and are not
+recorded. NumPad `Enter` cannot be assigned: globally it shares the key with
+`Enter`, locally it is excluded from assignments.
 
 ### Local editor shortcuts
 

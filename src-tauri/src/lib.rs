@@ -10,7 +10,7 @@ mod error;
 mod event_loop;
 mod events;
 mod history;
-mod hotkey_recorder;
+mod hotkey_sessions;
 mod hotkeys;
 mod input_server;
 pub mod ipc;
@@ -499,9 +499,12 @@ pub fn run() {
             // Global settings commands
             get_global_exclude_from_capture,
             set_global_exclude_from_capture,
-            // Native hotkey recording (ROADMAP-151)
-            commands::window::start_hotkey_recording,
-            commands::window::cancel_hotkey_recording,
+            // Hotkey recording lifecycle (ROADMAP-154)
+            commands::window::prepare_hotkey_recording,
+            commands::window::restore_hotkey_recording,
+            // Global binding status and retry (ROADMAP-154)
+            commands::hotkey_status::get_hotkey_status,
+            commands::hotkey_status::retry_hotkey,
             // Editor commands
             get_editor_quick,
             set_editor_quick,
@@ -854,6 +857,7 @@ pub fn run() {
             // Виртуальный PTT (ROADMAP-153)
             commands::lab::lab_get_virtual_ptt_state,
             commands::lab::lab_set_virtual_ptt_hold,
+            commands::lab::lab_play_ptt_test_sound,
             // Узкое переключение PTT вне панели Lab (ревью-110 №1)
             commands::lab::set_lab_virtual_ptt_enabled,
             toggle_playback_control_window,
@@ -1016,6 +1020,15 @@ pub fn run() {
                                 let _ = windows_manager.set_main_position(Some(x), Some(y));
                             }
                         }
+
+                        // ROADMAP-154: за восстановление регистраций при
+                        // уничтожении WebView отвечает Rust — prepared-сессия
+                        // записи без своего окна восстанавливается без
+                        // явной команды, идемпотентно и без изменений для
+                        // чужих сессий.
+                        crate::hotkey_sessions::restore_for_webview_destroyed(
+                            window.app_handle().clone(),
+                        );
 
                         // Вспомогательные окна живут скрытыми всю сессию, поэтому закрытие
                         // главного окна само по себе не завершает процесс — координируем

@@ -1,4 +1,5 @@
 import type { HotkeyDto } from '../../types/settings'
+import { isNumpadNavigation } from '../../utils/localHotkeys'
 import { numpadCodeFromKeyName } from '../../utils/interceptKeys'
 
 export function shouldEnterSubmit(
@@ -21,7 +22,7 @@ export function shouldEscapeSubmit(
 export type HotkeyEventLike = Pick<
   KeyboardEvent,
   'code' | 'ctrlKey' | 'shiftKey' | 'altKey' | 'metaKey'
->
+> & { key?: string }
 
 export function hotkeyCode(key: string): string | null {
   const normalized = key.trim().toUpperCase()
@@ -41,6 +42,11 @@ export function hotkeyCode(key: string): string | null {
 
 export function matchesEditorHotkey(binding: HotkeyDto, event: HotkeyEventLike): boolean {
   if (binding.enabled === false) return false
+  // NumPad navigation (`code=Numpad1`, `key=End`) stays unsuppressed for the
+  // editor: the command must not steal it. Keyless synthetic events cannot be
+  // classified and keep the code-only comparison.
+  const { key } = event
+  if (key !== undefined && isNumpadNavigation({ code: event.code, key })) return false
   const code = hotkeyCode(binding.key)
   if (code === null || event.code !== code) return false
 

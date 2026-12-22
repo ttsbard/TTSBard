@@ -8,15 +8,20 @@ use image::{ImageEncoder, RgbImage, RgbaImage};
 
 use crate::commands::input_server::accept_external_text;
 use crate::commands::speech_queue::SpeechQueueState;
-use crate::config::{Hotkey, SettingsManager};
+use crate::commands::window::{global_hotkey_label, load_intercept_settings};
+use crate::config::{
+    ptt_output_conflict_message, ConflictOwner, ConflictView, EditorHotkeySettings, Hotkey,
+    HotkeySettings, SettingsManager,
+};
 use crate::ocr::capture::{capture_desktop_for_target, CaptureError, VirtualScreenGeometry};
 use crate::ocr::monitors::{enumerate_monitors, MonitorInfo};
 use crate::ocr::service::{
     decide_ocr_refresh_reconcile, decide_transition, BeginOutcome, FinishOutcome,
-    OcrRefreshReconcile, OcrTransition, SelectionCorners,
+    OcrRefreshReconcile, OcrTransition, SelectionCorners, StartOutcome,
 };
 use crate::ocr::settings::OcrSettings;
 use crate::ocr::{OcrService, OcrStatus};
+use crate::soundpanel::intercept::{numpad_intercept_conflict_message, InterceptSettings};
 use crate::speech_queue::SubmissionSource;
 use crate::state::AppState;
 use serde::Serialize;
@@ -729,6 +734,100 @@ fn failed_start_untick(enabled: bool, model_id: Option<String>) -> Option<Option
     enabled.then_some(model_id)
 }
 
+/// Whether a start outcome requires the untick persist: only model/discovery
+/// stage failures ([`StartOutcome::StartFailed`]). A refused shortcut
+/// registration ([`StartOutcome::RegistrationRefused`]) keeps the profile —
+/// contract §4: «сохранить значение в профиле, показать „Недоступно“ и
+/// предложить повторную активацию»; the rebuilt runtime stays installed and
+/// `retry_hotkey` repairs the binding without a model reload. An untick after
+/// a busy registration would also break the owner truth: the enabled binding
+/// and the «Недоступно» status are exactly what makes the retry available.
+fn failed_start_requires_untick(outcome: StartOutcome) -> bool {
+    matches!(outcome, StartOutcome::StartFailed)
+}
+
+/// Whether the decided lifecycle transition (re)registers the capture
+/// combination and therefore needs the contract §4 conflict re-check
+/// («Rust проверяет кандидата при назначении и повторно при включении»).
+/// `Noop` registers nothing and `Stop` only releases, so neither can create
+/// a conflict.
+fn transition_registers_hotkey(decision: OcrTransition) -> bool {
+    matches!(
+        decision,
+        OcrTransition::Start
+            | OcrTransition::Restart
+            | OcrTransition::Retry
+            | OcrTransition::ReregisterHotkey
+    )
+}
+
+/// Contract §4 conflict message for the capture binding about to be
+/// (re)registered by an OCR settings save.
+///
+/// One [`HotkeySettings::find_contract_conflicts`] pass over the active view
+/// — saved «Перехват» keys (regardless of their switches), enabled global
+/// bindings, editor actions and the virtual PTT output key — with the
+/// binding's own slot skipped: re-assigning the same combination to OCR is
+/// never a self-conflict. Disabled duplicates reserve nothing (contract §4).
+/// Messages reuse the save-path conventions (`code|text`, the
+/// [`global_hotkey_label`] owner labels) so the UI classifies OCR refusals
+/// identically to `set_hotkey` and `retry_hotkey`; `None` — the combination
+/// is clear.
+fn ocr_capture_conflict_message(
+    hotkeys: &HotkeySettings,
+    intercept: &InterceptSettings,
+    ptt_output: Option<&Hotkey>,
+    candidate: &Hotkey,
+) -> Option<String> {
+    let intercept_keys: Vec<&str> = intercept
+        .bindings
+        .iter()
+        .map(|binding| binding.key.as_str())
+        .collect();
+    let conflicts = hotkeys.find_contract_conflicts(
+        candidate,
+        ConflictView {
+            skip_global: Some("ocr_capture"),
+            skip_editor: None,
+            intercept_keys: &intercept_keys,
+            ptt_output,
+        },
+    );
+    if let Some(owner) = conflicts.combination {
+        return Some(match owner {
+            ConflictOwner::Global(name) => format!(
+                "hotkey_conflict_global|Этот хоткей уже используется для {}",
+                global_hotkey_label(name)
+            ),
+            ConflictOwner::Editor(id) => format!(
+                "hotkey_conflict_editor|Этот хоткей уже используется для действия редактора ({})",
+                EditorHotkeySettings::action_label(id)
+            ),
+        });
+    }
+    if let Some(key) = conflicts.intercept_key {
+        let message = intercept
+            .bindings
+            .iter()
+            .find(|binding| binding.key == key)
+            .map(|binding| numpad_intercept_conflict_message(candidate, binding))
+            .unwrap_or_else(|| {
+                format!(
+                    "Клавиша {} уже назначена в разделе «Перехват клавиш»",
+                    candidate.format_display()
+                )
+            });
+        return Some(format!("hotkey_conflict_intercept|{message}"));
+    }
+    if conflicts.ptt_output {
+        return Some(format!(
+            "hotkey_conflict_ptt|{}",
+            ptt_output_conflict_message()
+        ));
+    }
+    None
+}
+
 /// Untick the OCR checkbox after a failed start and persist the setting.
 ///
 /// The runtime start already published `Error`; this helper makes the persisted
@@ -769,6 +868,11 @@ async fn disable_ocr_after_failed_start(app_handle: &AppHandle, state: &AppState
 
 /// Start the OCR runtime against the current hotkey binding (shared seam used
 /// by both the save command and startup boot-apply).
+///
+/// The untick persist stays reserved for model-stage failures
+/// ([`failed_start_requires_untick`]): a refused shortcut registration keeps
+/// the persisted binding/profile and lands the capture key in the contract's
+/// «Недоступно» state, from which `retry_hotkey` re-registers it.
 pub(crate) async fn start_ocr_runtime(app_handle: &AppHandle, state: &AppState, hotkey: &Hotkey) {
     // A disabled capture hotkey must never be registered; the caller either
     // skips OCR entirely (boot) or keeps the runtime untouched (settings save).
@@ -779,11 +883,13 @@ pub(crate) async fn start_ocr_runtime(app_handle: &AppHandle, state: &AppState, 
     let service = &state.ocr;
     let emit = |status: &OcrStatus| emit_ocr_status(app_handle, status);
     let register = |hotkey: &Hotkey| register_ocr_capture(app_handle, state, hotkey);
-    service.start(hotkey, emit, register).await;
+    let outcome = service.start(hotkey, emit, register).await;
 
-    // A failed start must clear the persisted enable flag so the checkbox stays
-    // truthful ("enabled" only while the feature actually works).
-    if matches!(service.status(), OcrStatus::Error { .. }) {
+    // A model-stage failure must clear the persisted enable flag so the
+    // checkbox stays truthful ("enabled" only while the feature actually
+    // works). A refused registration keeps the flag: the runtime itself is
+    // live and honest about the broken shortcut.
+    if failed_start_requires_untick(outcome) {
         disable_ocr_after_failed_start(app_handle, state).await;
     }
 }
@@ -833,46 +939,114 @@ fn ocr_enable_blocked(requested_enabled: bool, was_enabled: bool, hotkey_enabled
 
 /// Re-register the OCR capture shortcut for a changed binding while `Ready`.
 ///
-/// Shared rebind seam used by the hotkey save/reset commands. The OCR service
-/// stays the single owner of the shortcut (register-new-first, release-old-
-/// after, rollback on failure).
+/// Shared rebind seam of the hotkey save/reset commands (ROADMAP-154). The
+/// caller holds [`crate::hotkeys::lock_hotkey_operations`] — `set_hotkey` /
+/// `reset_hotkey_to_default` await this helper inside their transaction — so
+/// the owner's register-new-first / release-old-after pass cannot interleave
+/// with a settings save, a `retry_hotkey` or a recording prepare/restore.
+/// This helper must never take that lock itself: the save transaction already
+/// holds it, and a nested acquisition would deadlock.
+///
+/// The OCR service stays the single owner of the shortcut. The `Result` is
+/// the actual registration outcome: on a refusal of the new combination the
+/// old binding stays live and the owner truth is unchanged, so the command
+/// fails with the previous binding kept and a later rebind stays possible.
 pub(crate) async fn rebind_ocr_capture_hotkey(
     app_handle: &AppHandle,
     state: &AppState,
     hotkey: &Hotkey,
-) {
+) -> Result<(), String> {
     let service = &state.ocr;
     let emit = |status: &OcrStatus| emit_ocr_status(app_handle, status);
     let register = |hotkey: &Hotkey| register_ocr_capture(app_handle, state, hotkey);
     let unregister = |hotkey: &Hotkey| unregister_ocr_capture(app_handle, hotkey);
     service
         .reregister_hotkey(hotkey, emit, register, unregister)
-        .await;
+        .await
 }
 
 /// Release the OCR capture shortcut while keeping the OCR runtime enabled.
 ///
-/// Used by the per-hotkey enable command when `ocr_capture` is switched off.
-pub(crate) async fn unregister_ocr_capture_while_running(app_handle: &AppHandle, state: &AppState) {
+/// Used by the hotkey save and per-hotkey enable commands when `ocr_capture`
+/// is switched off. The `Result` is the actual release outcome: a failure
+/// leaves the owner truth intact — the binding stays «registered», so a later
+/// disable or enable retries the release against the shortcut Windows still
+/// holds — and the caller keeps its own transaction consistent by not
+/// persisting over a live registration.
+pub(crate) async fn unregister_ocr_capture_while_running(
+    app_handle: &AppHandle,
+    state: &AppState,
+) -> Result<(), String> {
     let service = &state.ocr;
     let unregister = |hotkey: &Hotkey| unregister_ocr_capture(app_handle, hotkey);
-    service.unregister_hotkey(unregister).await;
+    service.unregister_hotkey(unregister).await.map(|_| ())
 }
 
 /// Register the OCR capture shortcut again while the OCR runtime is enabled.
 ///
 /// Used by the per-hotkey enable command when `ocr_capture` is switched back
-/// on. Registration failures are returned so the command can keep the switch
-/// off instead of persisting an enabled hotkey that never registers.
+/// on, and by `retry_hotkey` (`commands/hotkey_status.rs`) to repair a
+/// binding whose registration was refused — including the busy-start state
+/// ([`StartOutcome::RegistrationRefused`]), which the owner's
+/// [`OcrService::register_hotkey`] gate accepts and repairs back to `Ready`.
+/// Registration failures are returned so the command can keep the switch off
+/// or report the retry as failed instead of persisting an enabled hotkey that
+/// never registers.
 pub(crate) async fn register_ocr_capture_while_running(
     app_handle: &AppHandle,
     state: &AppState,
     hotkey: &Hotkey,
 ) -> Result<(), String> {
     let service = &state.ocr;
+    let emit_handle = app_handle.clone();
+    let emit = move |status: &OcrStatus| emit_ocr_status(&emit_handle, status);
     let register = |hotkey: &Hotkey| register_ocr_capture(app_handle, state, hotkey);
     let unregister = |hotkey: &Hotkey| unregister_ocr_capture(app_handle, hotkey);
-    service.register_hotkey(hotkey, register, unregister).await
+    service
+        .register_hotkey(hotkey, emit, register, unregister)
+        .await
+}
+
+/// Suspend the OCR capture shortcut for a hotkey recording session
+/// (ROADMAP-154).
+///
+/// The binding is released through its owner ([`OcrService`]) and returned so
+/// only the matching restore may register it again — exactly the binding the
+/// owner actually released, not a pre-snapshot. `None` — OCR held no shortcut
+/// (disabled, starting, failed, or the binding is empty), so the restore has
+/// nothing to bring back. A failed release propagates: nothing is suspended
+/// yet, and the owner keeps its truth about the binding for a retry.
+pub(crate) async fn suspend_ocr_capture_for_recording(
+    app_handle: AppHandle,
+    state: &AppState,
+) -> Result<Option<Hotkey>, String> {
+    let unregister = |hotkey: &Hotkey| unregister_ocr_capture(&app_handle, hotkey);
+    state.ocr.unregister_hotkey(unregister).await
+}
+
+/// Resume the OCR capture shortcut after a hotkey recording session
+/// (ROADMAP-154).
+///
+/// The binding the matching suspend saved is registered again through its
+/// owner. A registration refusal (the combination was taken by another
+/// process meanwhile) is returned so the restore reports it; the owner keeps
+/// its own truth about the broken state. `None` restores nothing.
+pub(crate) async fn resume_ocr_capture_after_recording(
+    app_handle: AppHandle,
+    state: &AppState,
+    saved: Option<Hotkey>,
+) -> Result<(), String> {
+    let Some(binding) = saved else {
+        return Ok(());
+    };
+    let service = &state.ocr;
+    let emit_handle = app_handle.clone();
+    let emit = move |status: &OcrStatus| emit_ocr_status(&emit_handle, status);
+    let register = |hotkey: &Hotkey| register_ocr_capture(&app_handle, state, hotkey);
+    let unregister = |hotkey: &Hotkey| unregister_ocr_capture(&app_handle, hotkey);
+    service
+        .register_hotkey(&binding, emit, register, unregister)
+        .await
 }
 
 #[tauri::command]
@@ -897,11 +1071,18 @@ pub async fn save_ocr_settings(
 
     let service = state.ocr.clone();
 
-    // Serialise the whole read-modify-write with `refresh_ocr_packs`: both
-    // commands load the persisted OCR section, persist a reconcile result and
-    // drive a lifecycle transition, and an interleaved pair could persist a
-    // decision made from a snapshot the other command already replaced. The
-    // guard also makes the `OcrTransition::Restart` stop+start below atomic.
+    // ROADMAP-154 (contract §4): the whole save — the conflict re-check, the
+    // persist and the registration half of the transition — runs under the
+    // shared hotkey-operations lock, so it cannot interleave with a hotkey
+    // save (`set_hotkey`), a retry (`retry_hotkey`) or a recording
+    // prepare/restore, and the owner's release/registration sequence is one
+    // serialized pass. Inside it, the settings-write guard serialises the
+    // read-modify-write with `refresh_ocr_packs` (an interleaved pair could
+    // persist a decision made from a snapshot the other command already
+    // replaced) and makes the `OcrTransition::Restart` stop+start atomic.
+    // Every helper called below registers/releases through the owner's
+    // transition lock only — none takes the operations lock again.
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
     let _settings_guard = service.settings_write_lock().lock().await;
 
     let old_settings = service.settings.read().await.clone();
@@ -909,12 +1090,12 @@ pub async fn save_ocr_settings(
 
     // Read the current capture binding fresh from disk: the shared
     // `settings_cache` is only refreshed by unrelated save paths and would
-    // serve a stale (default) binding here.
-    let new_hotkey = settings_manager
+    // serve a stale (default) binding here. Under the operations lock the
+    // snapshot is consistent with what `set_hotkey` persisted last.
+    let fresh = settings_manager
         .load()
-        .map_err(|e| format!("Failed to load settings: {e}"))?
-        .hotkeys
-        .ocr_capture;
+        .map_err(|e| format!("Failed to load settings: {e}"))?;
+    let new_hotkey = fresh.hotkeys.ocr_capture.clone();
 
     // Turning OCR on while its capture hotkey is switched off would enable a
     // feature that can never be triggered. Refuse before persisting so the
@@ -923,6 +1104,42 @@ pub async fn save_ocr_settings(
         return Err(
             "Нельзя включить OCR: горячая клавиша «OCR: захват области» выключена".to_string(),
         );
+    }
+
+    // The lifecycle decision is made BEFORE the persist, so an activating
+    // save can be refused on the §4 conflict re-check without touching the
+    // profile («При конфликте прежние назначения сохраняются»). With the
+    // capture hotkey switched off OCR may stay enabled, but no
+    // start/restart may silently register that disabled combination: such
+    // saves force a `Noop` and only update the persisted desired state;
+    // re-enabling the hotkey later brings the shortcut (and a missing
+    // runtime) back.
+    let decision = if settings.enabled && !new_hotkey.enabled {
+        OcrTransition::Noop
+    } else {
+        decide_transition(
+            &old_settings,
+            &settings,
+            old_hotkey.as_ref(),
+            Some(&new_hotkey),
+            &service.status(),
+        )
+    };
+
+    // Contract §4: the candidate is checked again at activation time, over
+    // the same active view the save path and the retry use — saved «Перехват»
+    // keys (regardless of their switches) and the virtual PTT output key of
+    // an enabled Lab section. The binding's own slot is skipped. A refused
+    // save persists nothing; the checkbox stays as it was.
+    if transition_registers_hotkey(decision) {
+        let intercept = load_intercept_settings(&app_handle);
+        let ptt = &fresh.lab.virtual_ptt;
+        let ptt_output = (ptt.enabled && !ptt.hotkey.key.is_empty()).then_some(&ptt.hotkey);
+        if let Some(message) =
+            ocr_capture_conflict_message(&fresh.hotkeys, &intercept, ptt_output, &new_hotkey)
+        {
+            return Err(message);
+        }
     }
 
     let settings_for_persist = settings.clone();
@@ -937,22 +1154,6 @@ pub async fn save_ocr_settings(
         snapshot.model_id = settings.model_id.clone();
         snapshot.capture_target = settings.capture_target.clone();
     }
-
-    // With the capture hotkey switched off OCR may stay enabled, but no
-    // start/restart may silently register that disabled combination. Such
-    // saves only update the persisted desired state; re-enabling the hotkey
-    // later brings the shortcut (and a missing runtime) back.
-    let decision = if settings.enabled && !new_hotkey.enabled {
-        OcrTransition::Noop
-    } else {
-        decide_transition(
-            &old_settings,
-            &settings,
-            old_hotkey.as_ref(),
-            Some(&new_hotkey),
-            &service.status(),
-        )
-    };
 
     match decision {
         OcrTransition::Noop => {}
@@ -978,9 +1179,18 @@ pub async fn save_ocr_settings(
             let register =
                 |hotkey: &Hotkey| register_ocr_capture(&app_handle, state.inner(), hotkey);
             let unregister = |hotkey: &Hotkey| unregister_ocr_capture(&app_handle, hotkey);
-            service
+            if let Err(message) = service
                 .reregister_hotkey(&new_hotkey, emit, register, unregister)
-                .await;
+                .await
+            {
+                // The profile keeps the new binding while the previous
+                // shortcut stays live: surface the refusal through the OCR
+                // status the panel watches; a retry repairs it back to
+                // `Ready`.
+                service.publish_status(OcrStatus::Error { message }, |status: &OcrStatus| {
+                    emit_ocr_status(&app_handle, status)
+                });
+            }
         }
     }
 
@@ -1326,5 +1536,182 @@ mod tests {
         // Turning OCR off is always allowed.
         assert!(!super::ocr_enable_blocked(false, true, false));
         assert!(!super::ocr_enable_blocked(false, false, false));
+    }
+
+    // --- ROADMAP-154: contract-shaped save (conflicts, untick mapping) ---
+
+    use super::Hotkey;
+
+    fn ctrl(key: &str, enabled: bool) -> Hotkey {
+        Hotkey {
+            modifiers: vec![crate::config::HotkeyModifier::Ctrl],
+            key: key.to_string(),
+            enabled,
+        }
+    }
+
+    #[test]
+    fn failed_start_untick_only_for_model_stage_failures() {
+        use super::StartOutcome;
+
+        // Model-stage failure: the checkbox must be cleared.
+        assert!(super::failed_start_requires_untick(
+            StartOutcome::StartFailed
+        ));
+        // Busy registration: the profile stays («Недоступно», retry repairs).
+        assert!(!super::failed_start_requires_untick(
+            StartOutcome::RegistrationRefused
+        ));
+        // Live states: nothing to untick.
+        assert!(!super::failed_start_requires_untick(StartOutcome::Started));
+        assert!(!super::failed_start_requires_untick(
+            StartOutcome::AlreadyRunning
+        ));
+    }
+
+    #[test]
+    fn transition_registers_hotkey_covers_every_activating_transition() {
+        use super::OcrTransition;
+
+        assert!(super::transition_registers_hotkey(OcrTransition::Start));
+        assert!(super::transition_registers_hotkey(OcrTransition::Restart));
+        assert!(super::transition_registers_hotkey(OcrTransition::Retry));
+        assert!(super::transition_registers_hotkey(
+            OcrTransition::ReregisterHotkey
+        ));
+        // Nothing is registered, so nothing can conflict.
+        assert!(!super::transition_registers_hotkey(OcrTransition::Noop));
+        assert!(!super::transition_registers_hotkey(OcrTransition::Stop));
+    }
+
+    /// Re-assigning the binding's own stored combination to OCR is never a
+    /// self-conflict: the own slot is skipped even though the same settings
+    /// hold it as enabled.
+    #[test]
+    fn ocr_capture_conflict_skips_the_own_slot() {
+        let mut settings = crate::config::HotkeySettings::default();
+        let candidate = ctrl("F2", true);
+        *settings.get_global_by_name_mut("ocr_capture").unwrap() = candidate.clone();
+
+        assert!(super::ocr_capture_conflict_message(
+            &settings,
+            &crate::soundpanel::intercept::InterceptSettings::default(),
+            None,
+            &candidate,
+        )
+        .is_none());
+    }
+
+    /// Another enabled binding holding the candidate combination is named
+    /// with the save-path owner label and error code; a disabled duplicate
+    /// reserves nothing (contract §4).
+    #[test]
+    fn ocr_capture_conflict_names_enabled_owner_ignores_disabled() {
+        let mut settings = crate::config::HotkeySettings::default();
+        *settings.get_global_by_name_mut("sound_panel").unwrap() = ctrl("F2", true);
+        let intercept = crate::soundpanel::intercept::InterceptSettings::default();
+
+        let message =
+            super::ocr_capture_conflict_message(&settings, &intercept, None, &ctrl("F2", true))
+                .expect("the enabled duplicate must conflict");
+        assert!(message.starts_with("hotkey_conflict_global|"), "{message}");
+        assert!(message.contains("звуковой панели"), "{message}");
+
+        *settings.get_global_by_name_mut("sound_panel").unwrap() = ctrl("F2", false);
+        assert!(super::ocr_capture_conflict_message(
+            &settings,
+            &intercept,
+            None,
+            &ctrl("F2", true),
+        )
+        .is_none());
+    }
+
+    /// An enabled editor action with the same combination blocks the
+    /// activation and names the action and the section.
+    #[test]
+    fn ocr_capture_conflict_names_the_editor_action_and_section() {
+        // The default editor settings ship `edit_word` as Ctrl+E, enabled.
+        let settings = crate::config::HotkeySettings::default();
+        let message = super::ocr_capture_conflict_message(
+            &settings,
+            &crate::soundpanel::intercept::InterceptSettings::default(),
+            None,
+            &ctrl("E", true),
+        )
+        .expect("the editor duplicate must conflict");
+        assert!(message.starts_with("hotkey_conflict_editor|"), "{message}");
+        assert!(message.contains("действия редактора"), "{message}");
+        assert!(
+            message.contains(crate::config::EditorHotkeySettings::action_label(
+                "edit_word"
+            )),
+            "the action must be named: {message}"
+        );
+    }
+
+    /// A saved «Перехват» binding on the same physical key blocks the
+    /// activation regardless of modifiers (contract §4; ROADMAP-140).
+    #[test]
+    fn ocr_capture_conflict_blocks_on_the_saved_intercept_key() {
+        use crate::soundpanel::intercept::{InterceptBinding, InterceptSettings};
+
+        let intercept = InterceptSettings {
+            enabled: true,
+            bindings: vec![InterceptBinding {
+                key: "NUMPAD1".to_string(),
+                action: "play_binding".to_string(),
+            }],
+            allow_any_key: false,
+        };
+        let candidate = Hotkey {
+            modifiers: vec![crate::config::HotkeyModifier::Ctrl],
+            key: "NUMPAD1".to_string(),
+            enabled: true,
+        };
+        let message = super::ocr_capture_conflict_message(
+            &crate::config::HotkeySettings::default(),
+            &intercept,
+            None,
+            &candidate,
+        )
+        .expect("the saved intercept key must conflict");
+        assert!(
+            message.starts_with("hotkey_conflict_intercept|"),
+            "{message}"
+        );
+        assert!(message.contains("Перехват клавиш"), "{message}");
+    }
+
+    /// The virtual PTT output key of an enabled Lab section occupies its
+    /// combination against an OCR activation; the view only ever passes an
+    /// active PTT output, so a different key stays clear.
+    #[test]
+    fn ocr_capture_conflict_blocks_on_the_active_ptt_output_only() {
+        let settings = crate::config::HotkeySettings::default();
+        let intercept = crate::soundpanel::intercept::InterceptSettings::default();
+        let ptt = ctrl("O", true);
+
+        let message = super::ocr_capture_conflict_message(
+            &settings,
+            &intercept,
+            Some(&ptt),
+            &ctrl("O", true),
+        )
+        .expect("the active PTT output key must conflict");
+        assert!(message.starts_with("hotkey_conflict_ptt|"), "{message}");
+        assert!(message.contains("PTT"), "{message}");
+
+        assert!(
+            super::ocr_capture_conflict_message(&settings, &intercept, None, &ctrl("O", true),)
+                .is_none()
+        );
+        assert!(super::ocr_capture_conflict_message(
+            &settings,
+            &intercept,
+            Some(&ctrl("I", true)),
+            &ctrl("O", true),
+        )
+        .is_none());
     }
 }

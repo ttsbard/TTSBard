@@ -119,6 +119,7 @@ export function labPreviewErrorKey(error: unknown): string {
     : error instanceof Error
       ? error.message
       : ''
+  if (message === 'lab_sound_speaker_disabled') return 'lab.error.speaker_disabled'
   const turnTakingMatch = /^turn_taking_([a-z_]+)/.exec(message)
   if (turnTakingMatch) {
     const code = turnTakingMatch[1] as TurnTakingFailureCode

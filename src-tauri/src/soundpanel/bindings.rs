@@ -3,7 +3,7 @@
 //! Tauri команды для взаимодействия между frontend и backend.
 
 use crate::commands::window::resolve_main_appearance;
-use crate::config::{is_valid_hex_color, SettingsManager, WindowsManager};
+use crate::config::{is_valid_hex_color, SettingsManager, VirtualPttSettings, WindowsManager};
 use crate::soundpanel::intercept::InterceptSettings;
 use crate::soundpanel::state::{SoundBinding, SoundPanelState, SoundSet, SoundSets};
 use crate::soundpanel::storage::{delete_sound_file, persist_sets, stage_sound_file};
@@ -14,6 +14,35 @@ use crate::soundpanel_window::{
 use crate::state::AppState;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tracing::{debug, error, info, warn};
+
+// ═══════════ ROADMAP-154: перехват против выходной клавиши PTT ═══════════
+//
+// «PTT в обе стороны» контракта (docs/development/hotkeys-contract.md §4):
+// выходная клавиша включённого виртуального PTT резервирует физическую
+// клавишу против сохранённых биндингов «Перехвата» — хук видит отправанный
+// PTT ввод и не может безопасно отличить его от пользовательского, поэтому
+// пересечение по основной клавише отклоняется независимо от модификаторов.
+// Обратное направление (биндинг перехвата против включённого PTT) проверяют
+// команды хоткеев (`commands::window::contract_conflict_error`). Ошибка
+// несёт стабильный код `<code>|<русский текст>` для UI.
+
+/// Конфликт сохранённого биндинга перехвата с выходной клавишей включённого
+/// виртуального PTT — по физической клавише, независимо от модификаторов.
+/// Выключенный PTT или пустая клавиша не синтезируют ввод и не занимают
+/// ничего (перепроверка при включении — в `set_intercept_enabled`).
+fn intercept_ptt_conflict_error(ptt: &VirtualPttSettings, key: &str) -> Option<String> {
+    if !ptt.enabled || ptt.hotkey.key.is_empty() {
+        return None;
+    }
+    let ptt_vk = crate::soundpanel::intercept::key_vk_code(&ptt.hotkey.key)?;
+    if crate::soundpanel::intercept::key_vk_code(key) == Some(ptt_vk) {
+        Some(format!(
+            "hotkey_conflict_ptt|Клавиша {key} уже занята выходной клавишей виртуального PTT (раздел «Lab»)"
+        ))
+    } else {
+        None
+    }
+}
 
 /// Получить все привязки звуковой панели (активный набор)
 #[tauri::command]
@@ -506,6 +535,11 @@ pub fn get_intercept_settings(state: State<'_, SoundPanelState>) -> InterceptSet
 }
 
 /// Включить/выключить перехват
+///
+/// ROADMAP-154: при включении сохранённые биндинги дополнительно
+/// перепроверяются против выходной клавиши включённого виртуального PTT
+/// (`intercept_ptt_conflict_error`); выключение остаётся выходом из любого
+/// существующего конфликта.
 #[tauri::command]
 pub fn set_intercept_enabled(
     enabled: bool,
@@ -514,15 +548,22 @@ pub fn set_intercept_enabled(
 ) -> Result<(), String> {
     if enabled {
         let _coordination = crate::soundpanel::intercept::lock_numpad_coordination();
-        let hotkeys = settings_manager
+        let settings = settings_manager
             .load()
-            .map_err(|e| format!("Failed to load settings: {}", e))?
-            .hotkeys;
+            .map_err(|e| format!("Failed to load settings: {}", e))?;
+        let hotkeys = &settings.hotkeys;
         let intercept = state.get_intercept();
         if let Some(conflict) =
-            crate::soundpanel::intercept::find_any_intercept_conflict(&intercept, &hotkeys)
+            crate::soundpanel::intercept::find_any_intercept_conflict(&intercept, hotkeys)
         {
             return Err(conflict);
+        }
+        for binding in &intercept.bindings {
+            if let Some(error) =
+                intercept_ptt_conflict_error(&settings.lab.virtual_ptt, &binding.key)
+            {
+                return Err(error);
+            }
         }
         return state.set_intercept_enabled(true);
     }
@@ -535,6 +576,11 @@ pub fn set_intercept_enabled(
 /// выключенный) и сохранённое действие редактора (включая выключенное)
 /// резервируют свой NumPad-код — новый биндинг перехвата на тот же код
 /// отклоняется до мутации независимо от модификаторов.
+///
+/// ROADMAP-154: выходная клавиша включённого виртуального PTT резервирует
+/// физическую клавишу против нового биндинга перехвата. Повторное сохранение
+/// прежней пары (та же клавиша и то же действие) проходит без перепроверки —
+/// legacy-профиль остаётся сохраняемым, пока пользователь не изменит биндинг.
 ///
 /// Проверка и запись атомарны: оба снимка (settings.json и intercept.json)
 /// читаются и мутация persist-ится под общим NumPad-локом координации, поэтому
@@ -549,21 +595,39 @@ pub fn set_intercept_binding(
     settings_manager: State<'_, SettingsManager>,
 ) -> Result<(), String> {
     let _coordination = crate::soundpanel::intercept::lock_numpad_coordination();
-    let hotkeys = settings_manager
+    let settings = settings_manager
         .load()
-        .map_err(|e| format!("Failed to load settings: {}", e))?
-        .hotkeys;
-    if let Some(name) =
-        crate::soundpanel::intercept::find_intercept_global_conflict(&hotkeys, &key)
+        .map_err(|e| format!("Failed to load settings: {}", e))?;
+    let hotkeys = &settings.hotkeys;
+    if let Some(name) = crate::soundpanel::intercept::find_intercept_global_conflict(hotkeys, &key)
     {
         return Err(crate::soundpanel::intercept::numpad_global_conflict_message(&key, name));
     }
     if let Some(action_id) =
-        crate::soundpanel::intercept::find_intercept_editor_conflict(&hotkeys, &key)
+        crate::soundpanel::intercept::find_intercept_editor_conflict(hotkeys, &key)
     {
         return Err(crate::soundpanel::intercept::numpad_editor_conflict_message(&key, action_id));
     }
+    // Повторное сохранение прежней пары не проверяется против PTT: это
+    // legacy-профиль, его комбинация не меняется.
+    if !intercept_resaves_same_binding(&state.get_intercept(), &key, &action) {
+        if let Some(error) = intercept_ptt_conflict_error(&settings.lab.virtual_ptt, &key) {
+            return Err(error);
+        }
+    }
     state.set_intercept_binding(key, action)
+}
+
+/// Повторное сохранение той же пары «клавиша → действие» по тому же ключу.
+fn intercept_resaves_same_binding(
+    intercept: &InterceptSettings,
+    key: &str,
+    action: &str,
+) -> bool {
+    intercept
+        .bindings
+        .iter()
+        .any(|binding| binding.key == key && binding.action == action)
 }
 
 /// Очистить биндинг перехвата
@@ -814,5 +878,62 @@ mod tests {
         let (result, order) = record_escape(false, Err("hide failed".to_string()), Ok(()));
         assert!(result.is_err());
         assert_eq!(order, vec!["hide"]);
+    }
+
+    // ========= ROADMAP-154: перехват против выходной клавиши PTT =========
+
+    fn ptt_settings(enabled: bool, key: &str) -> VirtualPttSettings {
+        VirtualPttSettings {
+            enabled,
+            hotkey: crate::config::Hotkey {
+                modifiers: vec![],
+                key: key.to_string(),
+                enabled: true,
+            },
+            release_delay_ms: 0,
+        }
+    }
+
+    /// Включённый PTT резервирует свою физическую клавишу против нового
+    /// биндинга перехвата независимо от модификаторов и формы имени (каноническое
+    /// имя и `VK_XX` дают один VK); ошибка несёт стабильный код.
+    #[test]
+    fn intercept_ptt_conflict_matches_key_regardless_of_form() {
+        let ptt = ptt_settings(true, "F13");
+        let error = intercept_ptt_conflict_error(&ptt, "F13").expect("same key must conflict");
+        assert!(error.starts_with("hotkey_conflict_ptt|"), "{error}");
+        assert!(error.contains("виртуального PTT"));
+
+        // `VK_7C` — тот же VK, что у F13 (0x6F + 13): имя формы не важен.
+        assert!(intercept_ptt_conflict_error(&ptt, "VK_7C").is_some());
+        // Другая физическая клавиша не конфликтует.
+        assert!(intercept_ptt_conflict_error(&ptt, "F14").is_none());
+    }
+
+    /// Выключенный PTT и пустая клавиша PTT ничего не занимают: биндинги
+    /// сохраняются свободно, перепроверка при включении — в `set_intercept_enabled`.
+    #[test]
+    fn intercept_ptt_conflict_gates_on_enabled_and_assigned_key() {
+        let disabled = ptt_settings(false, "F13");
+        assert!(intercept_ptt_conflict_error(&disabled, "F13").is_none());
+
+        let unassigned = ptt_settings(true, "");
+        assert!(intercept_ptt_conflict_error(&unassigned, "F13").is_none());
+    }
+
+    /// Повторное сохранение прежней пары «клавиша → действие» распознаётся,
+    /// чтобы legacy-профиль оставался сохраняемым без перепроверки.
+    #[test]
+    fn intercept_resave_of_the_same_pair_is_recognized() {
+        let intercept = crate::soundpanel::intercept::InterceptSettings {
+            bindings: vec![crate::soundpanel::intercept::InterceptBinding {
+                key: "NUMPAD1".to_string(),
+                action: "action_a".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(intercept_resaves_same_binding(&intercept, "NUMPAD1", "action_a"));
+        assert!(!intercept_resaves_same_binding(&intercept, "NUMPAD1", "action_b"));
+        assert!(!intercept_resaves_same_binding(&intercept, "NUMPAD2", "action_a"));
     }
 }

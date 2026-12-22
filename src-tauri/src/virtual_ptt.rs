@@ -24,6 +24,16 @@
 //!   event; the app's own keyboard hook filters it out at the very top of
 //!   `soundpanel_keyboard_proc`, so the synthesized input never re-triggers
 //!   hotkeys, the hotkey recorder, capture or intercept.
+//! - Recording handshake (ROADMAP-154): while a hotkey-recording session is
+//!   prepared ([`crate::hotkey_sessions`]), [`PttController::press_locked`]
+//!   withholds the combination — the hook passes synthesized input through to
+//!   the OS, so the recording window's DOM cannot tell it from a real key.
+//!   [`PttController::begin_recording_suppression`] arms the gate and reports
+//!   an active hold (the preparation is rejected then); holders arriving
+//!   mid-recording keep counting without injecting; [`PttController::end_recording_suppression`]
+//!   lifts the gate and re-presses the combination for the holders that
+//!   survived the session. Key-ups (the unreleased-debt retries) are never
+//!   gated — stuck keys must still come up.
 //!
 //! Failure handling: when `SendInput` fails (typically UIPI against an
 //! elevated game window) the sink reports how many leading events of the
@@ -61,7 +71,6 @@ pub const VIRTUAL_PTT_STATE_EVENT: &str = "virtual-ptt://state";
 
 /// Stable error codes of `lab_set_virtual_ptt_hold`, localized on the
 /// frontend.
-pub const ERR_DISABLED: &str = "virtual_ptt_disabled";
 pub const ERR_NO_KEY: &str = "virtual_ptt_no_key";
 
 /// Upper bound of the persisted release delay, in milliseconds. Kept in sync
@@ -362,7 +371,11 @@ impl SendInputSink {
 
         // SAFETY: pure VK → scan-code translation, no side effects.
         let scan = unsafe { MapVirtualKeyW(event.vk, MAPVK_VK_TO_VSC) } as u16;
-        let mut flags = KEYEVENTF_EXTENDEDKEY.0;
+        let mut flags = if event.extended {
+            KEYEVENTF_EXTENDEDKEY.0
+        } else {
+            0
+        };
         if key_up {
             flags |= KEYEVENTF_KEYUP.0;
         }
@@ -516,6 +529,7 @@ struct Inner {
     delay: Duration,
     /// Active combat sources.
     leases: u32,
+    test_leases: u32,
     manual_hold: bool,
     /// The combination is currently held down.
     pressed: bool,
@@ -523,6 +537,12 @@ struct Inner {
     /// that wakes after a new acquire does nothing.
     generation: u64,
     pending_release: bool,
+    /// Hotkey-recording gate (ROADMAP-154): while set, `press_locked` must
+    /// not inject anything — the recording window cannot tell synthesized
+    /// input from a real key. Holders (`leases`, `manual_hold`) keep counting
+    /// and the combination goes out when the gate lifts. Key-up retries are
+    /// not gated.
+    recording_suppressed: bool,
     last_error: Option<String>,
 }
 
@@ -536,10 +556,12 @@ impl Inner {
             unreleased_attempts: 0,
             delay: Duration::from_millis(200),
             leases: 0,
+            test_leases: 0,
             manual_hold: false,
             pressed: false,
             generation: 0,
             pending_release: false,
+            recording_suppressed: false,
             last_error: None,
         }
     }
@@ -566,7 +588,7 @@ impl Inner {
 
     /// Any holder (combat source or the manual toggle) is present.
     fn holds(&self) -> bool {
-        self.leases > 0 || self.manual_hold
+        (self.enabled && self.leases > 0) || self.test_leases > 0 || self.manual_hold
     }
 }
 
@@ -668,7 +690,7 @@ impl PttController {
 
         // Остаются держатели (manual-тоггл или боевое воспроизведение) —
         // сразу нажать новую комбинацию.
-        if inner.enabled && inner.plan.is_some() && inner.holds() && !inner.pressed {
+        if inner.plan.is_some() && inner.holds() && !inner.pressed {
             Self::press_locked(&self.core, &mut inner);
         }
         info!(
@@ -681,14 +703,11 @@ impl PttController {
         self.emit_locked(&inner);
     }
 
-    /// Manual hold of the Lab toggle. Requires the feature to be enabled and
+    /// Manual hold of the Lab toggle. Requires
     /// a key to be configured; otherwise returns a stable error code.
     pub fn set_manual_hold(&self, hold: bool) -> Result<(), String> {
         let mut inner = self.core.inner.lock();
         if hold {
-            if !inner.enabled {
-                return Err(ERR_DISABLED.to_string());
-            }
             if inner.plan.is_none() {
                 return Err(ERR_NO_KEY.to_string());
             }
@@ -712,7 +731,7 @@ impl PttController {
                 return Ok(());
             }
             inner.manual_hold = false;
-            if inner.leases == 0 && inner.pressed {
+            if !inner.holds() && inner.pressed {
                 self.schedule_release_locked(&mut inner);
             }
         }
@@ -721,14 +740,60 @@ impl PttController {
         Ok(())
     }
 
+    /// Hotkey-recording handshake, phase 1 ([`crate::hotkey_sessions::prepare`]):
+    /// arms the suppression of synthetic presses and reports whether an active
+    /// hold forbids the recording preparation. The check and the arm are one
+    /// critical section on the inner mutex — the same flag the gate in
+    /// [`PttController::press_locked`] reads — so a hold that races the
+    /// preparation either presses before the check (busy, nothing injected)
+    /// or is withheld by the gate until the session ends; nothing can slip
+    /// into the recording unnoticed.
+    ///
+    /// `true` — an active hold exists (the combination is pressed, a combat
+    /// lease or the manual toggle holds it, a release is pending): the caller
+    /// rejects the preparation and must call
+    /// [`PttController::end_recording_suppression`] so a press withheld by the
+    /// gate in the meantime is not lost. `false` — the suppression stays armed
+    /// for the whole session.
+    pub fn begin_recording_suppression(&self) -> bool {
+        let mut inner = self.core.inner.lock();
+        inner.recording_suppressed = true;
+        inner.pressed || inner.holds()
+    }
+
+    /// Hotkey-recording handshake, phase 2: lifts the press suppression and
+    /// re-presses the combination when holders survived the session (combat
+    /// leases, the manual toggle) — the lease state is never lost across a
+    /// recording. Idempotent; safe with no session at all. Key-up retries of
+    /// the unreleased debt are not gated and need no resume here.
+    pub fn end_recording_suppression(&self) {
+        let mut inner = self.core.inner.lock();
+        inner.recording_suppressed = false;
+        if inner.plan.is_some() && inner.holds() && !inner.pressed {
+            Self::press_locked(&self.core, &mut inner);
+            self.emit_locked(&inner);
+        }
+    }
+
     /// Acquire a combat-source lease. The lease is a no-op when the feature
     /// is disabled or no key is configured — callers hold it unconditionally
     /// and never re-check. Fully disabled acquisitions do not touch any
     /// counter, so tests and disabled setups keep the controller pristine.
     pub fn acquire(&self) -> PttLease<'_> {
+        self.acquire_source(false)
+    }
+
+    pub(crate) fn acquire_test(&self) -> PttLease<'_> {
+        self.acquire_source(true)
+    }
+
+    fn acquire_source(&self, test: bool) -> PttLease<'_> {
         let mut inner = self.core.inner.lock();
-        if !inner.enabled || inner.plan.is_none() {
-            return PttLease { controller: None };
+        if (!test && !inner.enabled) || inner.plan.is_none() {
+            return PttLease {
+                controller: None,
+                test,
+            };
         }
         // Новый источник внутри окна задержки отменяет таймер отпускания
         // (поколение растёт) — клавиша не отпускается и повторно не нажимается.
@@ -738,21 +803,30 @@ impl PttController {
         if !inner.pressed {
             Self::retry_unreleased_locked(&self.core, &mut inner, false);
         }
-        inner.leases += 1;
+        if test {
+            inner.test_leases += 1;
+        } else {
+            inner.leases += 1;
+        }
         if !inner.pressed {
             Self::press_locked(&self.core, &mut inner);
         }
         self.emit_locked(&inner);
         PttLease {
             controller: Some(self),
+            test,
         }
     }
 
     /// Drop one combat-source lease (called from [`PttLease::drop`]).
-    fn release_lease(&self) {
+    fn release_lease(&self, test: bool) {
         let mut inner = self.core.inner.lock();
-        inner.leases = inner.leases.saturating_sub(1);
-        if inner.leases == 0 && !inner.manual_hold && inner.pressed {
+        if test {
+            inner.test_leases = inner.test_leases.saturating_sub(1);
+        } else {
+            inner.leases = inner.leases.saturating_sub(1);
+        }
+        if !inner.holds() && inner.pressed {
             self.schedule_release_locked(&mut inner);
         }
         self.emit_locked(&inner);
@@ -766,6 +840,20 @@ impl PttController {
             return;
         };
         if inner.pressed || plan.is_empty() {
+            return;
+        }
+        // A prepared hotkey recording cannot distinguish synthesized input
+        // from a real key (the hook passes PTT events through to the OS), so
+        // the press is withheld rather than sent: the holders keep counting
+        // and the combination goes out when the gate lifts
+        // (`end_recording_suppression`). Key-ups are deliberately not gated —
+        // an unreleased-key retry must still unstick keys.
+        if inner.recording_suppressed {
+            debug!(
+                target: "virtual_ptt",
+                events = plan.down.len(),
+                "PTT press withheld while a hotkey recording is prepared"
+            );
             return;
         }
         match core.sink.press(&plan) {
@@ -918,6 +1006,7 @@ impl PttController {
         let mut inner = self.core.inner.lock();
         inner.cancel_pending_release();
         inner.leases = 0;
+        inner.test_leases = 0;
         inner.manual_hold = false;
         if inner.pressed || inner.unreleased.is_some() {
             Self::release_now_locked(&self.core, &mut inner);
@@ -945,7 +1034,7 @@ impl PttController {
             key_configured: inner.plan.as_ref().is_some_and(|p| !p.is_empty()),
             pressed: inner.pressed,
             manual_hold: inner.manual_hold,
-            active_sources: inner.leases,
+            active_sources: inner.leases + inner.test_leases,
             release_pending: inner.pending_release,
             release_delay_ms: inner.delay.as_millis() as u64,
             unreleased_keys: inner.unreleased.is_some(),
@@ -975,12 +1064,13 @@ impl PttController {
 /// satisfied by the global controller in production.
 pub struct PttLease<'a> {
     controller: Option<&'a PttController>,
+    test: bool,
 }
 
 impl Drop for PttLease<'_> {
     fn drop(&mut self) {
         if let Some(controller) = self.controller {
-            controller.release_lease();
+            controller.release_lease(self.test);
         }
     }
 }
@@ -1205,6 +1295,27 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn send_input_preserves_extended_flag_on_press_and_release() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP};
+
+        let plan = build_plan(&[HotkeyModifier::Shift], "F11").unwrap();
+        let insert = build_plan(&[], "INSERT").unwrap();
+        for (event, expected) in [
+            (plan.down[0], 0),
+            (plan.down[1], 0),
+            (insert.down[0], KEYEVENTF_EXTENDEDKEY.0),
+        ] {
+            for (key_up, flags) in [(false, expected), (true, expected | KEYEVENTF_KEYUP.0)] {
+                let input = SendInputSink::build_input(event, key_up);
+                // SAFETY: build_input initializes the keyboard member of INPUT.
+                let keyboard = unsafe { input.Anonymous.ki };
+                assert_eq!(keyboard.dwFlags.0, flags, "{event:?}, key_up={key_up}");
+            }
+        }
+    }
+
     #[test]
     fn plan_flags_extended_keys_and_keeps_plain_ones() {
         // RALT, HOME and NUMPAD_DIVIDE are E0 keys; F13, CAPSLOCK, A and
@@ -1420,16 +1531,23 @@ mod tests {
     }
 
     #[test]
-    fn manual_hold_requires_enabled_feature_and_key() {
+    fn tests_require_a_key_but_not_automatic_playback() {
         let sink = MockSink::new();
 
         let disabled_with_key = PttController::new(sink.clone());
         disabled_with_key.apply_settings(&settings(false, "F13", 0));
-        assert_eq!(
-            disabled_with_key.set_manual_hold(true).unwrap_err(),
-            ERR_DISABLED
-        );
+        disabled_with_key.set_manual_hold(true).unwrap();
+        assert!(disabled_with_key.state_dto().pressed);
+        disabled_with_key.set_manual_hold(false).unwrap();
+        assert!(!disabled_with_key.state_dto().pressed);
+        let test = disabled_with_key.acquire_test();
+        assert!(disabled_with_key.state_dto().pressed);
+        assert!(!disabled_with_key.state_dto().enabled);
+        let _speech = disabled_with_key.acquire();
+        drop(test);
+        assert!(!disabled_with_key.state_dto().pressed);
 
+        let sink = MockSink::new();
         let enabled_without_key = PttController::new(sink.clone());
         enabled_without_key.apply_settings(&settings(true, "", 0));
         assert_eq!(
@@ -1450,6 +1568,158 @@ mod tests {
         controller.set_manual_hold(false).unwrap();
         controller.set_manual_hold(false).unwrap();
         assert_eq!(sink.releases().len(), 1);
+    }
+
+    // ── Recording suppression (ROADMAP-154) ──
+
+    #[test]
+    fn suppression_withholds_the_press_and_keeps_the_holder() {
+        let sink = MockSink::new();
+        let controller = PttController::new(sink.clone());
+        controller.apply_settings(&settings(true, "F13", 0));
+
+        assert!(!controller.begin_recording_suppression(), "no active hold");
+        assert_eq!(sink.total_calls(), 0);
+
+        // Удержание, начавшееся во время записи: держатель учтён, ввод не
+        // отправляется — DOM записи не видит синтетики.
+        controller.set_manual_hold(true).unwrap();
+        assert_eq!(
+            sink.presses().len(),
+            0,
+            "press is withheld while the session is prepared"
+        );
+        let state = controller.state_dto();
+        assert!(state.manual_hold);
+        assert!(!state.pressed);
+
+        // Восстановление: держатель пережил запись — комбинация нажимается.
+        controller.end_recording_suppression();
+        assert_eq!(sink.presses().len(), 1, "the surviving holder re-presses");
+        assert!(controller.state_dto().pressed);
+
+        controller.set_manual_hold(false).unwrap();
+        assert_eq!(sink.releases().len(), 1);
+        assert!(!controller.state_dto().pressed);
+    }
+
+    #[test]
+    fn begin_reports_busy_for_pressed_hold_and_pending_release() {
+        // Ручное удержание: активное нажатие — подготовка отклоняется,
+        // end не дёргает лишнего повторного нажатия.
+        let sink = MockSink::new();
+        let controller = enabled_with_key(&sink, "F13");
+        controller.set_manual_hold(true).unwrap();
+        assert!(controller.begin_recording_suppression(), "a press is busy");
+        controller.end_recording_suppression();
+        assert!(controller.state_dto().pressed, "an active press is not disturbed");
+        assert_eq!(sink.presses().len(), 1, "no redundant second press");
+        controller.set_manual_hold(false).unwrap();
+        assert_eq!(sink.releases().len(), 1);
+
+        // Боевая аренда.
+        let sink = MockSink::new();
+        let controller = enabled_with_key(&sink, "F13");
+        let lease = controller.acquire();
+        assert!(controller.begin_recording_suppression(), "a combat lease is busy");
+        controller.end_recording_suppression();
+        assert!(controller.state_dto().pressed);
+        drop(lease);
+
+        // Отложенное отпускание: клавиша физически ещё нажата.
+        let sink = MockSink::new();
+        let controller = PttController::new(sink.clone());
+        controller.apply_settings(&settings(true, "F13", 120));
+        let lease = controller.acquire();
+        drop(lease);
+        assert!(controller.state_dto().release_pending);
+        assert!(
+            controller.begin_recording_suppression(),
+            "a pending release is busy"
+        );
+        controller.end_recording_suppression();
+    }
+
+    #[test]
+    fn rejected_preparation_does_not_lose_a_hold_that_raced_the_gate() {
+        // Держатель появляется после begin, но до публикации сессии: press
+        // подавлен гейтом, prepare видит busy и отклоняется, end обязан
+        // дожать комбинацию — подавленное нажатие не теряется.
+        let sink = MockSink::new();
+        let controller = PttController::new(sink.clone());
+        controller.apply_settings(&settings(true, "F13", 0));
+        assert!(!controller.begin_recording_suppression());
+
+        let lease = controller.acquire();
+        assert_eq!(sink.presses().len(), 0, "the raced press is withheld");
+        assert_eq!(controller.state_dto().active_sources, 1);
+
+        assert!(controller.begin_recording_suppression(), "the new hold is busy");
+        controller.end_recording_suppression();
+        assert_eq!(sink.presses().len(), 1, "the withheld press is not lost");
+        assert!(controller.state_dto().pressed);
+
+        drop(lease);
+        assert_eq!(sink.releases().len(), 1);
+    }
+
+    #[test]
+    fn end_without_holders_and_double_end_stay_quiet() {
+        let sink = MockSink::new();
+        let controller = enabled_with_key(&sink, "F13");
+        assert!(!controller.begin_recording_suppression());
+        controller.end_recording_suppression();
+        controller.end_recording_suppression();
+        assert_eq!(sink.total_calls(), 0, "nothing to resume");
+    }
+
+    #[test]
+    fn key_up_retries_are_not_suppressed_by_the_recording_gate() {
+        // Гейт подавляет только нажатия: повтор долга неотпущенных клавиш
+        // во время записи доставляется, чтобы клавиши не остались зажатыми.
+        let sink = MockSink::new();
+        sink.queue_release_outcomes(&[true, true]);
+        let controller = enabled_with_key(&sink, "F13");
+
+        let lease = controller.acquire();
+        drop(lease);
+        assert!(controller.state_dto().unreleased_keys, "both attempts failed");
+        assert_eq!(sink.presses().len(), 1);
+        assert_eq!(sink.releases().len(), 2, "the release and its retry failed");
+
+        assert!(!controller.begin_recording_suppression(), "a debt is not a hold");
+        let second = controller.acquire();
+        assert_eq!(
+            sink.releases().len(),
+            3,
+            "the unreleased-key retry runs during the session"
+        );
+        assert_eq!(sink.presses().len(), 1, "the new press is withheld");
+        assert!(!controller.state_dto().unreleased_keys);
+
+        controller.end_recording_suppression();
+        assert_eq!(sink.presses().len(), 2, "the holder re-presses after the session");
+        drop(second);
+    }
+
+    #[test]
+    fn settings_change_during_suppression_does_not_press_and_resumes_at_end() {
+        let sink = MockSink::new();
+        let controller = PttController::new(sink.clone());
+        controller.apply_settings(&settings(true, "F13", 0));
+        assert!(!controller.begin_recording_suppression());
+
+        // Смена комбинации во время записи при живом держателе: press новой
+        // комбинации подавлен, восстановление нажимает текущую конфигурацию.
+        controller.set_manual_hold(true).unwrap();
+        controller.apply_settings(&settings(true, "F14", 0));
+        assert_eq!(sink.presses().len(), 0, "the new combination is withheld");
+        assert!(controller.state_dto().manual_hold);
+
+        controller.end_recording_suppression();
+        let presses = sink.presses();
+        assert_eq!(presses.len(), 1);
+        assert_eq!(presses[0], vec![0x7D], "F14, the current configuration");
     }
 
     // ── Configuration changes while held ──

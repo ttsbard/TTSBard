@@ -23,10 +23,12 @@
 //! worker, never in a keyboard hook or a shortcut callback.
 
 use crate::config::{
-    is_managed_sound_path, managed_sound_file_name, LabSettings, SettingsManager,
-    TurnTakingSettings, MANAGED_SOUNDS_DIR,
+    is_managed_sound_path, managed_sound_file_name, same_combination, EditorHotkeySettings,
+    Hotkey, HotkeySettings, LabSettings, SettingsManager, TurnTakingSettings, VirtualPttSettings,
+    MANAGED_SOUNDS_DIR,
 };
 use crate::playback::{EnqueueOutcome, PlaybackManager, TURN_TAKING_CLIP_ID_PREFIX};
+use crate::soundpanel::intercept::InterceptSettings;
 use cpal::traits::DeviceTrait;
 use std::cell::RefCell;
 use std::path::Path;
@@ -34,6 +36,77 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::{AppHandle, Manager, State};
 use tracing::{debug, info, warn};
+
+// ═══════════ ROADMAP-154: конфликт выходной клавиши виртуального PTT ═══════════
+//
+// «PTT в обе стороны» контракта (docs/development/hotkeys-contract.md §4):
+// обычная привязка проверяется против включённого PTT на стороне команд
+// хоткеев (`commands::window::contract_conflict_error`), а комбинация PTT
+// проверяется здесь — против включённых глобальных/локальных команд и
+// редакторских действий по сочетанию и против сохранённых биндингов
+// «Перехвата» по физической клавише (перехват не различает модификаторы,
+// отправанный ввод нельзя безопасно отличить от пользовательского). Ошибки
+// несут стабильный код `<code>|<русский текст>` для UI.
+
+/// Конфликты включённой комбинации PTT (раздел 4) как ошибка команды.
+/// Пустая клавиша (не назначено) ни с чем не пересекается.
+fn ptt_output_conflict_error(
+    hotkeys: &HotkeySettings,
+    intercept: &InterceptSettings,
+    candidate: &Hotkey,
+) -> Option<String> {
+    if candidate.key.is_empty() {
+        return None;
+    }
+    for &name in &HotkeySettings::GLOBAL_HOTKEY_NAMES {
+        if let Some(binding) = hotkeys.get_global_by_name(name) {
+            if binding.enabled && same_combination(binding, candidate) {
+                return Some(format!(
+                    "hotkey_conflict_global|Это сочетание уже используется для {}",
+                    super::window::global_hotkey_label(name)
+                ));
+            }
+        }
+    }
+    for (id, binding) in hotkeys.editor.iter() {
+        if binding.enabled && same_combination(binding, candidate) {
+            return Some(format!(
+                "hotkey_conflict_editor|Это сочетание уже используется для действия редактора ({})",
+                EditorHotkeySettings::action_label(id)
+            ));
+        }
+    }
+    if let Some(binding) =
+        crate::soundpanel::intercept::find_intercept_binding_conflict(intercept, candidate)
+    {
+        return Some(format!(
+            "hotkey_conflict_intercept|{}",
+            crate::soundpanel::intercept::numpad_intercept_conflict_message(candidate, binding)
+        ));
+    }
+    None
+}
+
+/// Проверка изменения виртуального PTT (раздел 4): сочетание занято только
+/// когда секция PTT включена — выключенный PTT не синтезирует ввод и
+/// перепроверяется при включении. Неизменная включённая комбинация (legacy-
+/// профиль или сохранение громкости/переключателей рядом) проходит без
+/// перепроверки; смена комбинации при включённом PTT и включение секции
+/// проверяются против свежего снимка.
+fn validate_virtual_ptt_change(
+    stored: &VirtualPttSettings,
+    incoming: &VirtualPttSettings,
+    hotkeys: &HotkeySettings,
+    intercept: &InterceptSettings,
+) -> Result<(), String> {
+    if !incoming.enabled || incoming.hotkey.key.is_empty() {
+        return Ok(());
+    }
+    if stored.enabled && same_combination(&stored.hotkey, &incoming.hotkey) {
+        return Ok(());
+    }
+    ptt_output_conflict_error(hotkeys, intercept, &incoming.hotkey).map_or(Ok(()), Err)
+}
 
 /// Preview stop slot: starting a new preview cancels the previous one.
 struct PreviewState {
@@ -208,13 +281,41 @@ fn copy_bytes_into_managed_storage_at_root(
 /// controller in persisted-save order. Future Lab experiments reuse this
 /// command or add their own beside it — background-input settings stay
 /// untouched.
+///
+/// ROADMAP-154: the command takes `lock_hotkey_operations` (serialized
+/// against hotkey-recording prepare/restore), and the virtual-PTT section is
+/// validated by the contract §4 rules (`validate_virtual_ptt_change`) under
+/// the shared NumPad coordination lock on a fresh hotkey/intercept snapshot,
+/// before the persist transaction — a concurrent hotkey or intercept save
+/// can never slip between the check and the write, because those saves run
+/// under the same coordination lock. The coded conflict error propagates
+/// unchanged (`<code>|<text>` for the UI); the coordination lock is taken
+/// and released entirely inside the blocking task, never across an `await`.
 #[tauri::command]
 pub async fn save_lab_settings(
     settings: LabSettings,
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    super::persist_blocking(settings_manager.inner(), move |manager| {
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
+
+    let manager = settings_manager.inner().clone();
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // The coordination lock is the outermost one; everything under it is
+        // synchronous. Hotkey, intercept and PTT saves take the same lock, so
+        // the snapshot below cannot go stale before the transaction commits.
+        let _coordination = crate::soundpanel::intercept::lock_numpad_coordination();
+        let snapshot = manager
+            .load()
+            .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
+        let intercept = super::window::load_intercept_settings(&handle);
+        validate_virtual_ptt_change(
+            &snapshot.lab.virtual_ptt,
+            &settings.virtual_ptt,
+            &snapshot.hotkeys,
+            &intercept,
+        )?;
         manager
             .update_lab_settings(
                 |stored| {
@@ -224,9 +325,10 @@ pub async fn save_lab_settings(
                 apply_virtual_ptt_settings,
             )
             .map(|_| ())
+            .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))
     })
     .await
-    .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
+    .map_err(|e| format!("blocking task panicked: {}", e))??;
 
     super::emit_settings_changed(&app_handle);
     Ok(())
@@ -239,13 +341,36 @@ pub async fn save_lab_settings(
 /// сохранения — как это делал бы полный payload `save_lab_settings`.
 /// Контроллер применяется внутри транзакции, в порядке фактического
 /// сохранения.
+///
+/// ROADMAP-154: включение перепроверяет сохранённую комбинацию PTT по
+/// разделу 4 контракта («выключенный PTT … перепроверяется при включении»)
+/// на свежем снимке под общим NumPad-локом координации; выключение проверки
+/// не требует и остаётся выходом из существующего конфликта. Команда берёт
+/// `lock_hotkey_operations`; sync-лок не держится через `await`.
 #[tauri::command]
 pub async fn set_lab_virtual_ptt_enabled(
     enabled: bool,
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    super::persist_blocking(settings_manager.inner(), move |manager| {
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
+
+    let manager = settings_manager.inner().clone();
+    let handle = app_handle.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _coordination = crate::soundpanel::intercept::lock_numpad_coordination();
+        let snapshot = manager
+            .load()
+            .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
+        let intercept = super::window::load_intercept_settings(&handle);
+        if enabled {
+            ptt_output_conflict_error(
+                &snapshot.hotkeys,
+                &intercept,
+                &snapshot.lab.virtual_ptt.hotkey,
+            )
+            .map_or(Ok(()), Err)?;
+        }
         manager
             .update_lab_settings(
                 |stored| {
@@ -255,9 +380,10 @@ pub async fn set_lab_virtual_ptt_enabled(
                 apply_virtual_ptt_settings,
             )
             .map(|_| ())
+            .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))
     })
     .await
-    .map_err(|e| format!("Не удалось сохранить настройки Lab: {}", e))?;
+    .map_err(|e| format!("blocking task panicked: {}", e))??;
 
     super::emit_settings_changed(&app_handle);
     Ok(())
@@ -296,7 +422,8 @@ pub async fn lab_pick_sound(
     // `Decoder::new(Cursor::new(bytes))`, что и боевой
     // `prepare_local_cue_source` (ревью 002), поэтому множество форматов
     // проверки и боевого вызова совпадают по построению.
-    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    let root =
+        crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     let managed_source = source.clone();
     let picked_bytes = tauri::async_runtime::spawn_blocking(move || {
         let bytes =
@@ -391,7 +518,8 @@ pub async fn lab_reset_sound(
     app_handle: AppHandle,
 ) -> Result<(), String> {
     let cue = parse_cue_kind(&cue)?;
-    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    let root =
+        crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     let reset_cue = cue.to_string();
     // Освобождённая копия удаляется в after_commit той же транзакции:
     // повторный выбор того же файла параллельной командой сериализован
@@ -452,8 +580,11 @@ pub async fn lab_preview_sound(cue: String, app_handle: AppHandle) -> Result<(),
     };
     // Выход резолвится после снятия guard'а: защита от виртуального
     // микрофона и VBAN сохраняется, но без вложенного чтения кэша.
-    let output = crate::capture::cues::resolve_cue_output(&app_handle)
-        .map_err(|failure| format!("lab_sound_{}", failure.as_str()))?;
+    let output = crate::capture::cues::resolve_cue_output(
+        &app_handle,
+        crate::capture::cues::LocalSignal::BackgroundInput,
+    )
+    .map_err(|failure| format!("lab_sound_{}", failure.as_str()))?;
     debug!(cue, device_name = ?output.device.name().ok(), "Lab sound preview requested");
     let stop_flag = next_preview_stop_flag()?;
     let outcome = tauri::async_runtime::spawn_blocking(move || {
@@ -505,6 +636,250 @@ pub fn lab_get_virtual_ptt_state() -> crate::virtual_ptt::VirtualPttStateDto {
 #[tauri::command]
 pub fn lab_set_virtual_ptt_hold(hold: bool) -> Result<(), String> {
     crate::virtual_ptt::controller().set_manual_hold(hold)
+}
+
+// ═══════════ Тестовый сигнал PTT (ROADMAP-153, этап 2) ═══════════
+
+/// Стабильные коды отказа `lab_play_ptt_test_sound`, локализуемые
+/// фронтендом. `ERR_NO_KEY` переиспользуется из контроллера.
+pub const ERR_TEST_HOLD_REQUIRED: &str = "virtual_ptt_hold_required";
+pub const ERR_TEST_KEY_BUSY: &str = "virtual_ptt_key_busy";
+pub const ERR_TEST_IN_PROGRESS: &str = "lab_ptt_test_busy";
+/// Ни один выход речи не настроен (оба переключателя выключены): отказ до
+/// захвата клавиши — нажатие без последующего звука сбивало бы проверку.
+pub const ERR_TEST_NO_OUTPUT: &str = "lab_ptt_no_output";
+pub const ERR_TEST_TIMEOUT: &str = "lab_ptt_test_timeout";
+/// Настроенный выход не открылся для воспроизведения: код возвращается
+/// после того, как рабочие выходы доиграли (и при единственном настроенном
+/// выходе тоже).
+pub const ERR_TEST_SPEAKER_FAILED: &str = "lab_ptt_speaker_failed";
+pub const ERR_TEST_MIC_FAILED: &str = "lab_ptt_mic_failed";
+/// Оба настроенных выхода не открылись.
+pub const ERR_TEST_OUTPUTS_FAILED: &str = "lab_ptt_outputs_failed";
+/// Нажатие не удалось непосредственно перед запуском (ошибка `SendInput`,
+/// подготовленная запись хоткея): звук не проигрывается.
+pub const ERR_TEST_PRESS_FAILED: &str = "lab_ptt_press_failed";
+
+/// «Тест уже идёт»: обе кнопки (ручной звук и автопроверка) делят один
+/// слот, поэтому повторный запуск во время теста отказывает вместо
+/// наложения двух сигналов на одних выходах.
+static PTT_TEST_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+/// RAII-сброс слота теста: любой путь выхода команды (ошибка воспроизведения,
+/// сбой join'а потока, отмена runtime) разблокирует кнопки — зависание
+/// проверки исключено.
+struct PttTestGuard;
+
+impl Drop for PttTestGuard {
+    fn drop(&mut self) {
+        PTT_TEST_IN_PROGRESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Занять слот теста; `None` — проверка уже идёт.
+fn try_begin_ptt_test() -> Option<PttTestGuard> {
+    if PTT_TEST_IN_PROGRESS.swap(true, Ordering::SeqCst) {
+        None
+    } else {
+        Some(PttTestGuard)
+    }
+}
+
+/// Гейты команды теста (чистая функция для тестов). Ручной звук — только
+/// при активном ручном удержании; автопроверка — при назначенной
+/// и свободной клавише: `pressed` покрывает
+/// и боевые источники, и окно задержки отпускания, `manual_hold` — тоггл.
+fn ptt_test_gates(
+    auto: bool,
+    state: &crate::virtual_ptt::VirtualPttStateDto,
+) -> Result<(), &'static str> {
+    if auto {
+        if !state.key_configured {
+            return Err(crate::virtual_ptt::ERR_NO_KEY);
+        }
+        if state.manual_hold || state.pressed {
+            return Err(ERR_TEST_KEY_BUSY);
+        }
+    } else if !state.manual_hold {
+        return Err(ERR_TEST_HOLD_REQUIRED);
+    }
+    Ok(())
+}
+
+/// Встроенный сигнал теста — тот же `TEST_SOUND_MP3`, что у проверки
+/// отдельного устройства в «Аудио»; сам обычный тест устройств не трогается.
+fn ptt_test_signal_bytes() -> &'static [u8] {
+    crate::assets::TEST_SOUND_MP3
+}
+
+/// Настроенный выход теста: какой из двух не открылся, если это случилось.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PttTestOutput {
+    Speaker,
+    Mic,
+}
+
+/// Стабильный код для набора неоткрывшихся настроенных выходов; `None` —
+/// открылись все. Оба — общий код, порядок не важен; одиночный — код
+/// конкретного выхода, даже если он был единственным настроенным.
+fn ptt_test_open_failure_code(failed: &[PttTestOutput]) -> Option<&'static str> {
+    match failed {
+        [] => None,
+        [PttTestOutput::Speaker] => Some(ERR_TEST_SPEAKER_FAILED),
+        [PttTestOutput::Mic] => Some(ERR_TEST_MIC_FAILED),
+        _ => Some(ERR_TEST_OUTPUTS_FAILED),
+    }
+}
+
+/// Захватить боевой lease автопроверки и проверить нажатие непосредственно
+/// перед запуском звука: если комбинация не зажалась (ошибка `SendInput`,
+/// подготовленная запись хоткея, выключение режима в гонке), звук не
+/// проигрывается — [`ERR_TEST_PRESS_FAILED`], lease бросается сразу и
+/// ничего не остаётся зажатым. Ручной звук (`auto = false`) lease не берёт
+/// и ничего не проверяет: удержание уже принадлежит тогглу. Выделено для
+/// тестов: глобальный контроллер в тестах без клавиши, `acquire` — no-op,
+/// нажатие не происходит.
+fn ptt_test_press_lease(
+    auto: bool,
+) -> Result<Option<crate::virtual_ptt::PttLease<'static>>, &'static str> {
+    if !auto {
+        return Ok(None);
+    }
+    let lease = crate::virtual_ptt::controller().acquire_test();
+    if !crate::virtual_ptt::controller().state_dto().pressed {
+        return Err(ERR_TEST_PRESS_FAILED);
+    }
+    Ok(Some(lease))
+}
+
+/// Проиграть встроенный тестовый сигнал через активные выходы речи:
+/// динамики и виртуальный микрофон по их живым переключателям, с речевым
+/// DSP-gain (`compute_output_configs` — тот же расчёт, что у речи).
+///
+/// Рабочие выходы звучат до конца; не открывшиеся настроенные выходы не
+/// отменяют звучание остальных, но сообщаются после него стабильным кодом
+/// ([`ERR_TEST_SPEAKER_FAILED`] / [`ERR_TEST_MIC_FAILED`], оба —
+/// [`ERR_TEST_OUTPUTS_FAILED`]). MP3 декодируется один раз, оба sink'а
+/// играют один `Arc<AudioPcm>` (`open_sink_on_device_pcm`). Ожидание
+/// ограничено длительностью сигнала с запасом — зависание исключено, при
+/// таймауте sink'и бросаются и звук останавливается. VBAN сознательно не
+/// затрагивается: `VbanOutput::start` заменяет одноимённую боевую дорожку
+/// (речь или клип SoundPanel), проверка сети остаётся за `test_vban_output`.
+fn play_ptt_test_signal_blocking(
+    speaker: Option<crate::audio::OutputConfig>,
+    mic: Option<crate::audio::OutputConfig>,
+) -> Result<(), String> {
+    // Одно декодирование на весь тест: оба выхода играют один и тот же PCM.
+    let pcm = Arc::new(
+        crate::audio::decode_audio(ptt_test_signal_bytes())
+            .map_err(|_| "lab_sound_decode_failed".to_string())?,
+    );
+    if pcm.samples.is_empty() {
+        return Err("lab_sound_decode_failed".to_string());
+    }
+    // Ограничение ожидания: длительность сигнала + запас на старт устройств.
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs_f64(pcm.duration_secs() + 5.0);
+
+    let mut sinks: Vec<(crate::audio::OutputDeviceStream, rodio::Sink)> = Vec::new();
+    let mut failed: Vec<PttTestOutput> = Vec::new();
+    for (config, output) in [(speaker, PttTestOutput::Speaker), (mic, PttTestOutput::Mic)] {
+        let Some(config) = config else { continue };
+        let opened = crate::audio::resolve_output_device(&config.device_id, &None)
+            .and_then(|device| crate::audio::open_sink_on_device_pcm(&device, &pcm, config.volume));
+        match opened {
+            Ok(pair) => sinks.push(pair),
+            Err(error) => {
+                warn!(
+                    target: "lab_ptt_test",
+                    output = ?output,
+                    error = %error,
+                    "PTT test output failed to open"
+                );
+                failed.push(output);
+            }
+        }
+    }
+    // Ни один настроенный выход не открылся: звучать нечему (команда
+    // проверяет наличие настроенных выходов до вызова, поэтому набор
+    // неоткрывшихся здесь непуст).
+    if sinks.is_empty() {
+        return Err(ptt_test_open_failure_code(&failed)
+            .unwrap_or(ERR_TEST_OUTPUTS_FAILED)
+            .to_string());
+    }
+    // Рабочие выходы звучат до конца (ограниченно); неоткрывшиеся не мешают.
+    loop {
+        if sinks.iter().all(|(_, sink)| sink.empty()) {
+            debug!(target: "lab_ptt_test", outputs = sinks.len(), "PTT test sound finished");
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            warn!(target: "lab_ptt_test", "PTT test playback timed out; sinks are dropped");
+            return Err(ERR_TEST_TIMEOUT.to_string());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Неоткрывшиеся настроенные выходы сообщаются после звучания.
+    match ptt_test_open_failure_code(&failed) {
+        Some(code) => Err(code.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Тестовый сигнал PTT в Lab (ROADMAP-153, этап 2).
+///
+/// Ручной режим (`auto = false`) доступен только при активном ручном
+/// удержании и играет встроенный сигнал через активные выходы речи, не
+/// меняя удержание: lease не берётся, тоггл остаётся владельцем клавиши.
+/// Автопроверка (`auto = true`) требует назначенной
+/// и свободной клавиши (без ручного удержания, боевых источников
+/// и окна задержки); нажатие проверяется непосредственно перед запуском
+/// звука — неудавшееся нажатие (например UIPI или подготовленная запись
+/// хоткея) не проигрывает сигнал ([`ERR_TEST_PRESS_FAILED`]). После
+/// отпускания работает настроенная задержка — тот же механизм, что у
+/// боевой речи.
+///
+/// Выходы: без настроенных выходов речи команда отказывает до захвата
+/// клавиши ([`ERR_TEST_NO_OUTPUT`]); рабочие выходы звучат до конца,
+/// не открывшиеся настроенные возвращаются после звучания стабильным
+/// кодом. Любой путь ошибки отпускает lease (RAII) и сбрасывает busy-слот —
+/// ни клавиша, ни кнопки не зависают. Успех приёма звука целевым
+/// приложением не заявляется: слушатель сверяет индикатор сам.
+#[tauri::command]
+pub async fn lab_play_ptt_test_sound(auto: bool, app_handle: AppHandle) -> Result<(), String> {
+    let state = crate::virtual_ptt::controller().state_dto();
+    ptt_test_gates(auto, &state).map_err(str::to_string)?;
+    let Some(_guard) = try_begin_ptt_test() else {
+        return Err(ERR_TEST_IN_PROGRESS.to_string());
+    };
+
+    // Живые выходы речи под коротким guard'ом кэша (см. `lab_preview_sound`):
+    // переключатели динамиков и микрофона + речевой DSP-gain.
+    let (speaker, mic) = {
+        let state = app_handle
+            .try_state::<crate::state::AppState>()
+            .ok_or_else(|| "lab_sound_device_unavailable".to_string())?;
+        let cache = state.settings_cache.read();
+        crate::commands::tts_pipeline::compute_output_configs(&cache.audio, &cache.audio_effects)
+    };
+    // Нет настроенных выходов — отказ до захвата клавиши: проверять
+    // нажатие без последующего звука нечем.
+    if speaker.is_none() && mic.is_none() {
+        return Err(ERR_TEST_NO_OUTPUT.to_string());
+    }
+
+    let outcome = tauri::async_runtime::spawn_blocking(move || {
+        // Захват lease и проверка нажатия — непосредственно перед запуском
+        // звука: неудавшееся нажатие не проигрывает сигнал, lease бросается
+        // вместе со scope замыкания. Ошибка воспроизведения делает то же —
+        // отпускание с задержкой планируется `PttLease::drop`.
+        let _lease = ptt_test_press_lease(auto)?;
+        play_ptt_test_signal_blocking(speaker, mic)
+    })
+    .await
+    .map_err(|e| format!("lab_sound_thread_failed: {e}"))?;
+    outcome
 }
 
 // ==================== Занять очередь в разговоре (TASK-131) ====================
@@ -588,7 +963,8 @@ pub async fn lab_turn_taking_pick_sound(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .ok_or_else(|| "lab_sound_file_unreadable".to_string())?;
-    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    let root =
+        crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     let managed_path: String = super::persist_blocking(settings_manager.inner(), move |manager| {
         let freed = RefCell::new(None);
         let sound_error = RefCell::new(None);
@@ -654,7 +1030,8 @@ pub async fn lab_turn_taking_reset_sound(
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let root = crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
+    let root =
+        crate::paths::data_root().map_err(|_| "lab_sound_storage_unavailable".to_string())?;
     super::persist_blocking(settings_manager.inner(), move |manager| {
         let freed = RefCell::new(None);
         manager.update_lab_settings(
@@ -700,14 +1077,17 @@ pub async fn lab_turn_taking_preview_sound(app_handle: AppHandle) -> Result<(), 
     // Выход резолвится после снятия guard'а: предпросмотр по-прежнему идёт
     // только в проверенные локальные динамики, виртуальный микрофон и VBAN
     // не затрагиваются.
-    let output = crate::capture::cues::resolve_cue_output(&app_handle)
-        .map_err(|failure| format!("lab_sound_{}", failure.as_str()))?;
+    let output = crate::capture::cues::resolve_cue_output(
+        &app_handle,
+        crate::capture::cues::LocalSignal::TurnTakingPreview,
+    )
+    .map_err(|failure| format!("lab_sound_{}", failure.as_str()))?;
     let device = output.device;
     debug!(device_name = ?device.name().ok(), "Turn-taking preview requested");
     let stop_flag = next_preview_stop_flag()?;
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let prepared = crate::audio::prepare_local_cue_source(&stop_flag, &source)?;
-        crate::audio::play_prepared_cue_source(&stop_flag, prepared, &device, 1.0)
+        crate::audio::play_prepared_cue_source(&stop_flag, prepared, &device, output.volume)
     })
     .await
     .map_err(|e| format!("lab_sound_thread_failed: {e}"))?;
@@ -919,6 +1299,145 @@ mod tests {
         assert!(parse_cue_kind("").is_err());
     }
 
+    // ═══════════ Тестовый сигнал PTT (ROADMAP-153, этап 2) ═══════════
+
+    /// Снимок состояния контроллера для гейтов (без сендбокса и ввода).
+    #[allow(clippy::too_many_arguments)]
+    fn ptt_state_dto(
+        enabled: bool,
+        key: bool,
+        pressed: bool,
+        manual_hold: bool,
+    ) -> crate::virtual_ptt::VirtualPttStateDto {
+        crate::virtual_ptt::VirtualPttStateDto {
+            enabled,
+            key_configured: key,
+            pressed,
+            manual_hold,
+            active_sources: 0,
+            release_pending: false,
+            release_delay_ms: 200,
+            unreleased_keys: false,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn auto_ptt_test_requires_a_free_configured_key() {
+        // Выключенный режим.
+        assert_eq!(
+            ptt_test_gates(true, &ptt_state_dto(false, true, false, false)),
+            Ok(())
+        );
+        // Включён, клавиши нет.
+        assert_eq!(
+            ptt_test_gates(true, &ptt_state_dto(true, false, false, false)),
+            Err(crate::virtual_ptt::ERR_NO_KEY)
+        );
+        // Ручное удержание мешает проверить новое нажатие.
+        assert_eq!(
+            ptt_test_gates(true, &ptt_state_dto(true, true, false, true)),
+            Err(ERR_TEST_KEY_BUSY)
+        );
+        // Уже зажатая клавиша (боевые источники, окно задержки отпускания).
+        assert_eq!(
+            ptt_test_gates(true, &ptt_state_dto(true, true, true, false)),
+            Err(ERR_TEST_KEY_BUSY)
+        );
+        // Свободная клавиша включённого режима с назначением — доступна.
+        assert_eq!(
+            ptt_test_gates(true, &ptt_state_dto(true, true, false, false)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn manual_ptt_test_sound_requires_the_manual_hold() {
+        // Без ручного удержания ручной звук недоступен.
+        assert_eq!(
+            ptt_test_gates(false, &ptt_state_dto(true, true, false, false)),
+            Err(ERR_TEST_HOLD_REQUIRED)
+        );
+        // При активном удержании доступен в любом состоянии клавиши: звук не
+        // берёт lease и не меняет удержание, поэтому `pressed` не гейт.
+        assert_eq!(
+            ptt_test_gates(false, &ptt_state_dto(false, false, true, true)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn ptt_test_slot_is_exclusive_and_reopens_when_the_guard_drops() {
+        let first = try_begin_ptt_test();
+        assert!(first.is_some(), "a free slot is taken");
+        assert!(
+            try_begin_ptt_test().is_none(),
+            "a second test is refused while one is running"
+        );
+        // Любой путь выхода (здесь — явный drop) разблокирует слот.
+        drop(first);
+        assert!(
+            try_begin_ptt_test().is_some(),
+            "the guard reset reopens the slot"
+        );
+    }
+
+    // ── коды неоткрывшихся выходов ──
+
+    #[test]
+    fn ptt_test_open_failure_codes_map_configured_outputs() {
+        assert_eq!(
+            ptt_test_open_failure_code(&[]),
+            None,
+            "все выходы открылись"
+        );
+        assert_eq!(
+            ptt_test_open_failure_code(&[PttTestOutput::Speaker]),
+            Some(ERR_TEST_SPEAKER_FAILED),
+            "динамики сообщаются кодом и при единственном настроенном выходе"
+        );
+        assert_eq!(
+            ptt_test_open_failure_code(&[PttTestOutput::Mic]),
+            Some(ERR_TEST_MIC_FAILED)
+        );
+        assert_eq!(
+            ptt_test_open_failure_code(&[PttTestOutput::Speaker, PttTestOutput::Mic]),
+            Some(ERR_TEST_OUTPUTS_FAILED),
+            "оба настроенных выхода не открылись — общий код"
+        );
+        assert_eq!(
+            ptt_test_open_failure_code(&[PttTestOutput::Mic, PttTestOutput::Speaker]),
+            Some(ERR_TEST_OUTPUTS_FAILED),
+            "порядок не важен"
+        );
+    }
+
+    // ── нажатие непосредственно перед запуском ──
+
+    #[test]
+    fn auto_press_check_refuses_when_the_press_did_not_happen() {
+        // Глобальный контроллер в тестах без клавиши: acquire — no-op, нажатие
+        // не случилось — звук не должен проигрываться. Lease-отказ не
+        // оставляет зажатой клавиши и активных источников.
+        assert!(matches!(
+            ptt_test_press_lease(true),
+            Err(ERR_TEST_PRESS_FAILED)
+        ));
+        assert!(!crate::virtual_ptt::controller().state_dto().pressed);
+        assert_eq!(
+            crate::virtual_ptt::controller().state_dto().active_sources,
+            0
+        );
+
+        // Ручной звук не берёт lease и не проверяет нажатие: удержание
+        // принадлежит тогглу.
+        assert!(matches!(ptt_test_press_lease(false), Ok(None)));
+        assert_eq!(
+            crate::virtual_ptt::controller().state_dto().active_sources,
+            0
+        );
+    }
+
     #[test]
     fn content_hash_is_stable_and_differs_per_content() {
         let a = content_hash_hex(b"ready-bytes");
@@ -1024,6 +1543,155 @@ mod tests {
             Some("sounds/background-input/turn-taking-1a2b.wav"),
             "the stored selection stays as-is"
         );
+    }
+
+    // ═══════════ ROADMAP-154: PTT в обе стороны ═══════════
+
+    fn ptt_candidate(modifiers: Vec<crate::config::HotkeyModifier>, key: &str) -> Hotkey {
+        Hotkey {
+            modifiers,
+            key: key.to_string(),
+            enabled: true,
+        }
+    }
+
+    fn intercept_with_key(key: &str) -> InterceptSettings {
+        InterceptSettings {
+            bindings: vec![crate::soundpanel::intercept::InterceptBinding {
+                key: key.to_string(),
+                action: "show_main_window".to_string(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Обратное направление PTT: конфликт называет владельца и раздел.
+    /// Включённая глобальная команда и редакторское действие — по сочетанию
+    /// (порядок модификаторов не важен), биндинг «Перехвата» — по физической
+    /// клавише независимо от модификаторов.
+    #[test]
+    fn ptt_output_conflict_names_owner_and_section() {
+        let mut hotkeys = HotkeySettings::default();
+
+        let error = ptt_output_conflict_error(
+            &hotkeys,
+            &InterceptSettings::default(),
+            &ptt_candidate(
+                vec![
+                    crate::config::HotkeyModifier::Ctrl,
+                    crate::config::HotkeyModifier::Shift,
+                ],
+                "F2",
+            ),
+        )
+        .expect("enabled global owner must conflict");
+        assert!(error.starts_with("hotkey_conflict_global|"), "{error}");
+        assert!(error.contains("звуковой панели"), "{error}");
+
+        hotkeys.editor.next_spelling_error.enabled = true;
+        let error = ptt_output_conflict_error(
+            &hotkeys,
+            &InterceptSettings::default(),
+            &ptt_candidate(vec![], "F7"),
+        )
+        .expect("enabled editor owner must conflict");
+        assert!(error.starts_with("hotkey_conflict_editor|"), "{error}");
+
+        let error = ptt_output_conflict_error(
+            &hotkeys,
+            &intercept_with_key("F13"),
+            &ptt_candidate(vec![crate::config::HotkeyModifier::Alt], "F13"),
+        )
+        .expect("saved intercept binding conflicts by key, not by combination");
+        assert!(error.starts_with("hotkey_conflict_intercept|"), "{error}");
+
+        // Выключенный владелец сочетания не занимает.
+        hotkeys.sound_panel.enabled = false;
+        assert!(
+            ptt_output_conflict_error(
+                &hotkeys,
+                &InterceptSettings::default(),
+                &ptt_candidate(
+                    vec![
+                        crate::config::HotkeyModifier::Ctrl,
+                        crate::config::HotkeyModifier::Shift,
+                    ],
+                    "F2",
+                ),
+            )
+            .is_none()
+        );
+        // Пустая клавиша PTT (не назначено) ни с чем не пересекается.
+        assert!(
+            ptt_output_conflict_error(
+                &hotkeys,
+                &intercept_with_key("F13"),
+                &ptt_candidate(vec![], ""),
+            )
+            .is_none()
+        );
+    }
+
+    /// Гейт проверки изменения PTT: выключенная секция и неизменная включённая
+    /// комбинация проходят, включение и смена комбинации при включённом PTT
+    /// проверяются против снимка.
+    #[test]
+    fn validate_virtual_ptt_change_gates_by_enable_and_change() {
+        let hotkeys = HotkeySettings::default(); // sound_panel = Ctrl+Shift+F2
+        let intercept = InterceptSettings::default();
+        let sound_panel_combination = || {
+            ptt_candidate(
+                vec![
+                    crate::config::HotkeyModifier::Ctrl,
+                    crate::config::HotkeyModifier::Shift,
+                ],
+                "F2",
+            )
+        };
+
+        let stored = VirtualPttSettings {
+            enabled: false,
+            hotkey: sound_panel_combination(),
+            release_delay_ms: 0,
+        };
+        let incoming_same = VirtualPttSettings {
+            enabled: true,
+            hotkey: sound_panel_combination(),
+            release_delay_ms: 0,
+        };
+        // Включение секции проверяет сохранённую комбинацию: конфликт.
+        let error = validate_virtual_ptt_change(&stored, &incoming_same, &hotkeys, &intercept)
+            .expect_err("enabling over an occupied combination must be rejected");
+        assert!(error.starts_with("hotkey_conflict_global|"), "{error}");
+
+        // Неизменная включённая комбинация (сохранение громкости рядом) —
+        // без перепроверки: legacy-профиль остаётся сохраняемым.
+        let stored_enabled = VirtualPttSettings {
+            enabled: true,
+            hotkey: stored.hotkey.clone(),
+            release_delay_ms: 0,
+        };
+        assert!(validate_virtual_ptt_change(
+            &stored_enabled,
+            &incoming_same,
+            &hotkeys,
+            &intercept
+        )
+        .is_ok());
+
+        // Выключенная секция ничего не занимает.
+        let incoming_disabled = VirtualPttSettings {
+            enabled: false,
+            hotkey: stored.hotkey.clone(),
+            release_delay_ms: 0,
+        };
+        assert!(validate_virtual_ptt_change(
+            &stored,
+            &incoming_disabled,
+            &hotkeys,
+            &intercept
+        )
+        .is_ok());
     }
 
     /// Громкость из payload санитизируется, как и при прямом сохранении.

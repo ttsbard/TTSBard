@@ -32,7 +32,12 @@ export function toggleNoFocusCapture(): void {
   void (captureStatus.value === 'active' || captureStatus.value === 'arming'
     ? controller?.stop() : controller?.start())
 }
-export function retryNoFocusCapture(): void { void controller?.start() }
+function clearError() { captureErrorKey.value = null; captureErrorDetail.value = '' }
+export function dismissCaptureError(): void {
+  if (captureStatus.value !== 'error') return
+  clearError()
+  captureStatus.value = 'off'
+}
 function messageOf(error: unknown): string {
   if (typeof error === 'string') return error
   if (error instanceof Error) return error.message
@@ -62,7 +67,6 @@ export function useNoFocusCapture(deps: NoFocusCaptureDeps) {
   const earlyEnded = new Map<number, string>()
   const waiting = new Map<number, { reason: string; resolve(): void; reject(error: Error): void }>()
 
-  function clearError() { captureErrorKey.value = null; captureErrorDetail.value = '' }
   function showError(detail: string) {
     captureErrorDetail.value = detail
     captureErrorKey.value = errorKeyFor(detail)

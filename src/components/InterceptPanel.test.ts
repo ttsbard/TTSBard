@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, ref } from 'vue'
 import InterceptPanel from './InterceptPanel.vue'
 import { invoke } from '@tauri-apps/api/core'
-import { listen } from '@tauri-apps/api/event'
+import { t } from '../i18n'
+import { getSharedWindowHotkeyRecorder } from '../composables/useWindowHotkeyRecorder'
 import {
   disposeMainWindowOutputControls,
   getMainWindowOutputControls,
@@ -12,12 +13,31 @@ import {
 } from '../composables/useMainWindowOutputControls'
 import type { AppSettingsContext } from '../types/settings'
 
+const { eventHandlers, emitTauriEvent } = vi.hoisted(() => {
+  const handlers = new Map<string, Array<(event: { payload: unknown }) => void>>()
+  return {
+    eventHandlers: handlers,
+    emitTauriEvent: (event: string, payload: unknown) => {
+      for (const handler of handlers.get(event) ?? []) handler({ payload })
+    },
+  }
+})
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(),
 }))
 
 vi.mock('@tauri-apps/api/event', () => ({
-  listen: vi.fn(async () => () => {}),
+  listen: vi.fn(async (event: string, handler: (event: { payload: unknown }) => void) => {
+    const list = eventHandlers.get(event) ?? []
+    list.push(handler)
+    eventHandlers.set(event, list)
+    return () => {
+      const current = eventHandlers.get(event) ?? []
+      const index = current.indexOf(handler)
+      if (index >= 0) current.splice(index, 1)
+    }
+  }),
 }))
 
 function deferred<T = void>() {
@@ -60,6 +80,14 @@ function dispatchKey(
   return event
 }
 
+const prepareCallsOf = (mocked: ReturnType<typeof vi.fn>) =>
+  mocked.mock.calls.filter(([cmd]) => cmd === 'prepare_hotkey_recording')
+
+const restoreCallsOf = (mocked: ReturnType<typeof vi.fn>) =>
+  mocked.mock.calls
+    .filter(([cmd]) => cmd === 'restore_hotkey_recording')
+    .map(([, args]) => (args as { sessionId: number }).sessionId)
+
 let appInstance: ReturnType<typeof createApp> | null = null
 let container: HTMLDivElement | null = null
 
@@ -74,6 +102,7 @@ async function mountPanel(options: {
   const activeRef = ref(options.active ?? true)
   const mockedInvoke = vi.mocked(invoke)
 
+  let sessionSeq = 100
   const defaultHandler = async (cmd: string): Promise<unknown> => {
     if (cmd === 'get_intercept_settings') {
       return {
@@ -81,6 +110,10 @@ async function mountPanel(options: {
         allow_any_key: options.allowAnyKey ?? false,
         bindings: options.bindings ?? [{ key: 'NUMPAD1', action: 'playback_stop' }],
       }
+    }
+    if (cmd === 'prepare_hotkey_recording') {
+      sessionSeq += 1
+      return sessionSeq
     }
     return undefined
   }
@@ -131,6 +164,7 @@ afterEach(async () => {
     container.remove()
     container = null
   }
+  eventHandlers.clear()
   vi.clearAllTimers()
   vi.useRealTimers()
   vi.clearAllMocks()
@@ -138,39 +172,39 @@ afterEach(async () => {
 })
 
 describe('InterceptPanel mounted lifecycle and recording', () => {
-  it('waits for backend preparation before installing the recording listener', async () => {
-    const { getRecordBtn, getRecordingIndicator, mockedInvoke, defaultHandler } = await mountPanel()
+  it('waits for backend preparation before capturing input', async () => {
+    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, mockedInvoke, defaultHandler } =
+      await mountPanel()
     const gate = deferred()
     mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'set_hotkey_recording') return gate.promise
+      if (cmd === 'prepare_hotkey_recording') return gate.promise.then(() => 101)
       return defaultHandler(cmd)
     })
 
-    const recordBtn = getRecordBtn()!
-    recordBtn.click()
+    getRecordBtn()!.click()
     await nextTick()
 
-    // While backend preparation is pending, indicator is not active
+    // While the backend preparation is pending there is no indicator yet…
     expect(getRecordingIndicator()).toBeNull()
+    // …but the window is already isolated: the keydown is swallowed, not captured.
+    const early = dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    expect(early.defaultPrevented).toBe(true)
+    expect(getNewBindingRow()).toBeNull()
 
-    // Dispatching keydown does not register key because listener is not yet attached
-    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
-    await nextTick()
-
-    // Now let backend preparation resolve
     gate.resolve()
     await flushAsync()
 
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: true })
-    expect(mockedInvoke).toHaveBeenCalledWith('unregister_hotkeys')
+    expect(mockedInvoke).toHaveBeenCalledWith('prepare_hotkey_recording')
     expect(getRecordingIndicator()).not.toBeNull()
 
-    // Now listener is active, dispatch keydown
-    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    // Now the session is live: the keydown fixes the combination at once.
+    const down = dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
     await flushAsync()
 
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(down.defaultPrevented).toBe(true)
+    expect(getNewBindingRow()).not.toBeNull()
+    expect(getNewBindingRow()!.textContent).toContain('NUMPAD2')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', { sessionId: 101 })
   })
 
   it('keeps recording on an occupied key and restores after a free one', async () => {
@@ -180,24 +214,23 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
 
     expect(getRecordingIndicator()).not.toBeNull()
 
-    // Numpad1 is already bound in initial settings
+    // Numpad1 is already bound in the initial settings: the indicator says so…
     dispatchKeyEvent({ code: 'Numpad1', key: '1', keyCode: 97 })
     await flushAsync()
-
-    // Still recording, and set_hotkey_recording(false) was not called
     expect(getRecordingIndicator()).not.toBeNull()
-    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+    expect(getRecordingIndicator()!.textContent).toContain('Already assigned')
+    // …and the session keeps waiting: no restore ran.
+    expect(restoreCallsOf(mockedInvoke)).toEqual([])
 
-    // Now press a free key Numpad2
+    // Now press a free key Numpad2.
     dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
     await flushAsync()
 
-    // Recording finished, new binding row shown
+    // Recording finished, new binding row shown, restore ran.
     expect(getRecordingIndicator()).toBeNull()
     expect(getNewBindingRow()).not.toBeNull()
     expect(getNewBindingRow()!.textContent).toContain('NUMPAD2')
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
   })
 
   it('restores an active session on cancel button click', async () => {
@@ -212,13 +245,13 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
     await flushAsync()
 
     expect(getRecordingIndicator()).toBeNull()
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
 
-    // Further keydown should do nothing
+    // Further keydown passes through untouched and records nothing.
     mockedInvoke.mockClear()
-    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    const down = dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
     await flushAsync()
+    expect(down.defaultPrevented).toBe(false)
     expect(mockedInvoke).not.toHaveBeenCalled()
   })
 
@@ -234,13 +267,13 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
     await flushAsync()
 
     expect(getRecordingIndicator()).toBeNull()
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
 
     // Dispatched keydown does not trigger anything
     mockedInvoke.mockClear()
-    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    const down = dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
     await flushAsync()
+    expect(down.defaultPrevented).toBe(false)
     expect(mockedInvoke).not.toHaveBeenCalled()
   })
 
@@ -254,13 +287,13 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
     // Unmount
     await unmount()
 
-    expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
 
     // Dispatched keydown does not trigger anything
     mockedInvoke.mockClear()
-    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    const down = dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
     await flushAsync()
+    expect(down.defaultPrevented).toBe(false)
     expect(mockedInvoke).not.toHaveBeenCalled()
   })
 
@@ -271,7 +304,7 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
         await mountPanel()
       const gate = deferred()
       mockedInvoke.mockImplementation(async (cmd) => {
-        if (cmd === 'set_hotkey_recording') return gate.promise
+        if (cmd === 'prepare_hotkey_recording') return gate.promise.then(() => 301)
         return defaultHandler(cmd)
       })
 
@@ -287,151 +320,124 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
       }
       await nextTick()
 
-      // Now delayed start resolves
+      // Now the delayed preparation settles: the session finishes cancelled
+      // and the prepared registrations are restored with the session id.
       gate.resolve()
       await flushAsync()
 
       expect(getRecordingIndicator() ?? null).toBeNull()
-      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+      expect(restoreCallsOf(mockedInvoke)).toEqual([301])
     },
   )
 
-  it('restores registrations when cancelled during unregister and blocks a competing start', async () => {
-    const { getRecordBtn, getRecordingIndicator, getCancelBtn, mockedInvoke, defaultHandler } = await mountPanel()
+  it('a cancelled in-flight start cannot re-prepare until it settles, then a fresh start works', async () => {
+    const { getRecordBtn, getRecordingIndicator, getCancelBtn, mockedInvoke, defaultHandler } =
+      await mountPanel()
     const gate = deferred()
     mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'unregister_hotkeys') return gate.promise
+      if (cmd === 'prepare_hotkey_recording') return gate.promise.then(() => 201)
       return defaultHandler(cmd)
     })
 
     getRecordBtn()!.click()
     await flushAsync()
 
-    // Cancel while unregister_hotkeys is pending
+    // The start is in flight: the record button cannot prepare a second session.
+    expect(getRecordBtn()!.disabled).toBe(true)
+    getRecordBtn()!.click()
+    expect(prepareCallsOf(mockedInvoke)).toHaveLength(1)
+
     getCancelBtn()!.click()
     await flushAsync()
-
-    // A competing native click must be disabled and cannot prepare another session.
-    const recordBtn = getRecordBtn()!
-    expect(recordBtn).not.toBeNull()
-    expect(recordBtn.disabled).toBe(true)
-    recordBtn.click()
-    await flushAsync()
-    const startCalls = () => mockedInvoke.mock.calls.filter(
-      ([cmd, args]) => cmd === 'set_hotkey_recording' && (args as { recording: boolean })?.recording,
-    )
-    const unregisterCalls = () => mockedInvoke.mock.calls.filter(([cmd]) => cmd === 'unregister_hotkeys')
-    expect(startCalls()).toHaveLength(1)
-    expect(unregisterCalls()).toHaveLength(1)
+    expect(getRecordingIndicator()).toBeNull()
 
     mockedInvoke.mockImplementation(defaultHandler)
     gate.resolve()
     await flushAsync()
 
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
-    expect(startCalls()).toHaveLength(1)
-    expect(unregisterCalls()).toHaveLength(1)
-
-    // Now clicking record starts a fresh clean session
+    expect(restoreCallsOf(mockedInvoke)).toEqual([201])
     expect(getRecordBtn()!.disabled).toBe(false)
+
+    // A fresh clean session starts after the rollback settled.
     getRecordBtn()!.click()
     await flushAsync()
     expect(getRecordingIndicator()).not.toBeNull()
-    expect(startCalls()).toHaveLength(2)
-    expect(unregisterCalls()).toHaveLength(2)
+    expect(prepareCallsOf(mockedInvoke)).toHaveLength(2)
   })
 
-  it.each(['set_hotkey_recording', 'unregister_hotkeys'] as const)(
-    'rolls back failed %s and permits retry',
-    async (failedCmd) => {
-      const { getRecordBtn, getRecordingIndicator, getErrorMessage, mockedInvoke, defaultHandler } =
-        await mountPanel()
-      let fail = true
-      mockedInvoke.mockImplementation(async (cmd, args) => {
-        if (
-          fail &&
-          cmd === failedCmd &&
-          (failedCmd !== 'set_hotkey_recording' || (args as { recording: boolean })?.recording)
-        ) {
-          fail = false
-          throw new Error('setup failed')
-        }
-        return defaultHandler(cmd)
-      })
-
-      getRecordBtn()!.click()
-      await flushAsync()
-
-      expect(getErrorMessage()?.textContent).toContain('setup failed')
-      expect(getRecordingIndicator()).toBeNull()
-      expect(mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-      if (failedCmd === 'unregister_hotkeys') {
-        expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+  it('rolls back a failed prepare and permits retry', async () => {
+    const { getRecordBtn, getRecordingIndicator, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    let fail = true
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (fail && cmd === 'prepare_hotkey_recording') {
+        fail = false
+        throw new Error('setup failed')
       }
+      return defaultHandler(cmd)
+    })
 
-      // Retry succeeds
-      mockedInvoke.mockImplementation(defaultHandler)
-      getRecordBtn()!.click()
-      await flushAsync()
-
-      expect(getRecordingIndicator()).not.toBeNull()
-    },
-  )
-
-  it('attempts registration restoration even if the flag reset fails', async () => {
-    const { getRecordBtn, getCancelBtn, getErrorMessage, mockedInvoke, defaultHandler } = await mountPanel()
     getRecordBtn()!.click()
     await flushAsync()
 
+    expect(getErrorMessage()?.textContent).toContain('setup failed')
+    expect(getRecordingIndicator()).toBeNull()
+    // The backend rolls a failed prepare back itself: the panel restores nothing.
+    expect(restoreCallsOf(mockedInvoke)).toEqual([])
+
+    // Retry succeeds
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+  })
+
+  it('reports a failed restore after cancel and still ends the session', async () => {
+    const { getRecordBtn, getRecordingIndicator, getCancelBtn, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+
     mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'set_hotkey_recording') throw new Error('reset failed')
+      if (cmd === 'restore_hotkey_recording') throw new Error('reset failed')
       return defaultHandler(cmd)
     })
 
     getCancelBtn()!.click()
     await flushAsync()
 
-    expect(mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
+    expect(getRecordingIndicator()).toBeNull()
     expect(getErrorMessage()?.textContent).toContain('reset failed')
   })
 
-  it('blocks a new session until restoration completes', async () => {
-    const { getRecordBtn, getRecordingIndicator, getCancelBtn, mockedInvoke, defaultHandler } = await mountPanel()
+  it('defers a new start until the previous restore settles', async () => {
+    const { getRecordBtn, getRecordingIndicator, getCancelBtn, mockedInvoke, defaultHandler } =
+      await mountPanel()
     getRecordBtn()!.click()
     await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
 
     const gate = deferred()
-    mockedInvoke.mockImplementation(async (cmd, args) => {
-      if (cmd === 'set_hotkey_recording' && !(args as { recording: boolean })?.recording) {
-        return gate.promise
-      }
+    mockedInvoke.mockImplementation(async (cmd) => {
+      if (cmd === 'restore_hotkey_recording') return gate.promise
       return defaultHandler(cmd)
     })
 
     getCancelBtn()!.click()
     await flushAsync()
+    expect(getRecordingIndicator()).toBeNull()
 
-    // While restoration is in progress, record button is disabled or not recording
-    const recordBtn = getRecordBtn()
-    if (recordBtn && !recordBtn.disabled) {
-      recordBtn.click()
-    }
+    // While the restore is in flight the new start queues behind it…
+    getRecordBtn()!.click()
     await flushAsync()
+    expect(prepareCallsOf(mockedInvoke)).toHaveLength(1)
 
-    // set_hotkey_recording(true) was not called again
-    const startCalls = mockedInvoke.mock.calls.filter(
-      ([cmd, args]) => cmd === 'set_hotkey_recording' && (args as { recording: boolean })?.recording,
-    )
-    expect(startCalls).toHaveLength(1)
-
-    // Complete restoration
+    // …and begins only after the restore completes.
     mockedInvoke.mockImplementation(defaultHandler)
     gate.resolve()
     await flushAsync()
-
-    // Now start works
-    getRecordBtn()!.click()
-    await flushAsync()
+    expect(prepareCallsOf(mockedInvoke)).toHaveLength(2)
     expect(getRecordingIndicator()).not.toBeNull()
   })
 
@@ -458,6 +464,27 @@ describe('InterceptPanel mounted lifecycle and recording', () => {
       }
     },
   )
+
+  it('records navigation NumPad events as nothing and waits for a digit', async () => {
+    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, mockedInvoke } = await mountPanel()
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+
+    // Num Lock off: the numpad digit reports End — navigation passes through
+    // unsuppressed and the recording keeps waiting.
+    const nav = dispatchKeyEvent({ code: 'Numpad1', key: 'End', keyCode: 35 })
+    expect(nav.defaultPrevented).toBe(false)
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+    expect(getNewBindingRow()).toBeNull()
+    expect(restoreCallsOf(mockedInvoke)).toEqual([])
+
+    dispatchKeyEvent({ code: 'Numpad2', key: '2', keyCode: 98 })
+    await flushAsync()
+    expect(getNewBindingRow()).not.toBeNull()
+    expect(getNewBindingRow()!.textContent).toContain('NUMPAD2')
+  })
 })
 
 describe('InterceptPanel recording vs the main-window output toggles', () => {
@@ -506,8 +533,8 @@ describe('InterceptPanel recording vs the main-window output toggles', () => {
 
   it('the intercept recording captures a key assigned to an output; the output does not fire', async () => {
     // The regression order matters: the root capture listener exists BEFORE
-    // the panel mounts (App.vue wiring), exactly the setup where the
-    // unguarded handler used to swallow the recorded key.
+    // the panel mounts (App.vue wiring), yet the recorder's window capture
+    // still owns the key first.
     vi.mocked(invoke).mockImplementation(async (cmd: string) =>
       cmd === 'get_virtual_mic_devices'
         ? [{ id: 'CABLE Input', name: 'CABLE Input', is_default: false }]
@@ -556,12 +583,8 @@ describe('InterceptPanel recording vs the main-window output toggles', () => {
     // Throw only from now on: mountPanel installs its own default handler,
     // which must stay in charge of the panel's own load.
     let failStart = true
-    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-      if (
-        failStart &&
-        cmd === 'set_hotkey_recording' &&
-        (args as { recording: boolean })?.recording
-      ) {
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (failStart && cmd === 'prepare_hotkey_recording') {
         failStart = false
         throw new Error('setup failed')
       }
@@ -745,8 +768,7 @@ describe('InterceptPanel recording input isolation', () => {
       await flushAsync()
 
       expect(panel.getRecordingIndicator()).toBeNull()
-      expect(panel.mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
-      expect(panel.mockedInvoke).toHaveBeenCalledWith('reregister_hotkeys_cmd')
+      expect(panel.mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
 
       // No stuck listeners and no recording: the next key is not swallowed
       // and not captured.
@@ -764,7 +786,7 @@ describe('InterceptPanel recording input isolation', () => {
     const panel = await mountPanel()
     const gate = deferred()
     panel.mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'set_hotkey_recording') return gate.promise
+      if (cmd === 'prepare_hotkey_recording') return gate.promise.then(() => 401)
       return panel.defaultHandler(cmd)
     })
 
@@ -778,7 +800,34 @@ describe('InterceptPanel recording input isolation', () => {
     await flushAsync()
 
     expect(panel.getRecordingIndicator() ?? null).toBeNull()
-    expect(panel.mockedInvoke).toHaveBeenCalledWith('set_hotkey_recording', { recording: false })
+    expect(restoreCallsOf(panel.mockedInvoke)).toEqual([401])
+  })
+
+  it('a foreign surface starting on the shared recorder supersedes the panel session', async () => {
+    const panel = await mountPanel({ bindings: [] })
+    panel.getRecordBtn()!.click()
+    await flushAsync()
+    expect(panel.getRecordingIndicator()).not.toBeNull()
+
+    const recorder = getSharedWindowHotkeyRecorder()
+    const foreign = recorder.start({
+      owner: 'foreign-surface',
+      prepare: async () => {},
+      restore: async () => {},
+      toCandidate: () => null,
+      save: async () => {},
+    })
+    await flushAsync()
+
+    // The panel session was superseded: the recording UI is gone and the
+    // prepared registrations were restored.
+    expect(panel.getRecordingIndicator()).toBeNull()
+    expect(panel.mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
+
+    // Give the window back before the test ends.
+    recorder.cancel('foreign-surface')
+    await foreign
+    await flushAsync()
   })
 })
 
@@ -822,114 +871,6 @@ describe('InterceptPanel turn-taking action (TASK-131)', () => {
   })
 })
 
-describe('InterceptPanel native Rust recorder (ROADMAP-151.4)', () => {
-  function setupNativeRecorderMock() {
-    let emitEvent: ((payload: unknown) => void) | null = null
-    vi.mocked(listen).mockImplementation(async (eventName, cb) => {
-      if (eventName === 'hotkey-recorder-event') {
-        emitEvent = (payload) => cb({ event: eventName, id: 1, payload } as never)
-      }
-      return () => {}
-    })
-    return {
-      emit(payload: unknown) {
-        emitEvent?.(payload)
-      },
-    }
-  }
-
-  it('records NumPad key via native events without DOM fallback IPC and detects occupied keys', async () => {
-    const bus = setupNativeRecorderMock()
-    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, getErrorMessage, mockedInvoke, defaultHandler } =
-      await mountPanel()
-    let nextId = 200
-    mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
-      return defaultHandler(cmd)
-    })
-
-    getRecordBtn()!.click()
-    await flushAsync()
-
-    expect(mockedInvoke).toHaveBeenCalledWith('start_hotkey_recording', {
-      mode: { mode: 'intercept', allow_any_key: false },
-    })
-    expect(mockedInvoke).not.toHaveBeenCalledWith('set_hotkey_recording', expect.anything())
-    expect(mockedInvoke).not.toHaveBeenCalledWith('unregister_hotkeys')
-    expect(getRecordingIndicator()).not.toBeNull()
-
-    // NUMPAD1 is already bound in defaultHandler -> warns and closes recording
-    bus.emit({
-      kind: 'completed',
-      session: 201,
-      combo: {
-        modifiers: { ctrl: false, alt: false, shift: false, win: false },
-        key: { name: 'NUMPAD1', vk: 97, extended: false },
-      },
-    })
-    await flushAsync()
-    expect(getRecordingIndicator()).toBeNull()
-    expect(getNewBindingRow()).toBeNull()
-    expect(getErrorMessage()?.classList.contains('warning')).toBe(true)
-
-    // Retry with unoccupied NUMPAD5 -> opens confirmation row
-    getRecordBtn()!.click()
-    await flushAsync()
-    bus.emit({
-      kind: 'completed',
-      session: 202,
-      combo: {
-        modifiers: { ctrl: false, alt: false, shift: false, win: false },
-        key: { name: 'NUMPAD5', vk: 101, extended: false },
-      },
-    })
-    await flushAsync()
-    expect(getNewBindingRow()?.querySelector('.key-badge')?.textContent).toBe('NUMPAD5')
-  })
-
-  it('cancels native session on Escape event, blur, panel leave, and unmount', async () => {
-    const bus = setupNativeRecorderMock()
-    const { getRecordBtn, getRecordingIndicator, activeRef, unmount, mockedInvoke, defaultHandler } =
-      await mountPanel()
-    let nextId = 300
-    mockedInvoke.mockImplementation(async (cmd) => {
-      if (cmd === 'start_hotkey_recording') return { id: ++nextId, hook_available: true }
-      return defaultHandler(cmd)
-    })
-
-    // 1. Rust cancelled (Escape)
-    getRecordBtn()!.click()
-    await flushAsync()
-    const esc = dispatchKeyEvent({ key: 'Escape', code: 'Escape' })
-    expect(esc.defaultPrevented).toBe(true)
-    bus.emit({ kind: 'cancelled', session: 301 })
-    await flushAsync()
-    expect(getRecordingIndicator()).toBeNull()
-
-    // 2. Blur
-    getRecordBtn()!.click()
-    await flushAsync()
-    window.dispatchEvent(new Event('blur'))
-    await flushAsync()
-    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 302 })
-
-    // 3. Panel leave
-    getRecordBtn()!.click()
-    await flushAsync()
-    activeRef.value = false
-    await flushAsync()
-    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 303 })
-
-    // 4. Unmount
-    activeRef.value = true
-    await nextTick()
-    getRecordBtn()!.click()
-    await flushAsync()
-    await unmount()
-    expect(mockedInvoke).toHaveBeenCalledWith('cancel_hotkey_recording', { sessionId: 304 })
-  })
-})
-
 describe('InterceptPanel ROADMAP-152 legacy keys and enable conflict check', () => {
   it('marks unknown legacy intercept keys as inactive without removing them', async () => {
     const { container } = await mountPanel({
@@ -956,5 +897,70 @@ describe('InterceptPanel ROADMAP-152 legacy keys and enable conflict check', () 
 
     expect(getErrorMessage()?.classList.contains('error')).toBe(true)
     expect(getErrorMessage()?.textContent).toContain('Клавиша F1')
+  })
+})
+
+describe('InterceptPanel review 16: force restore and coded refusals', () => {
+  it('force-restored: cancels the matching session and shows the notice', async () => {
+    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+
+    // The default prepare mock handed out session id 101.
+    emitTauriEvent('hotkey-recording://force-restored', { session_id: 101 })
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    expect(getNewBindingRow()).toBeNull()
+    expect(mockedInvoke).toHaveBeenCalledWith('restore_hotkey_recording', { sessionId: 101 })
+    expect(getErrorMessage()?.classList.contains('warning')).toBe(true)
+    expect(getErrorMessage()?.textContent).toContain(t('hotkeys.recording_force_restored'))
+
+    // A fresh start works after the forced restore.
+    mockedInvoke.mockImplementation(defaultHandler)
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+  })
+
+  it('force-restored: a foreign session id leaves the recording alone', async () => {
+    const { getRecordBtn, getRecordingIndicator, getNewBindingRow, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    getRecordBtn()!.click()
+    await flushAsync()
+    expect(getRecordingIndicator()).not.toBeNull()
+
+    emitTauriEvent('hotkey-recording://force-restored', { session_id: 402 })
+    await flushAsync()
+
+    expect(getRecordingIndicator()).not.toBeNull()
+    expect(mockedInvoke).not.toHaveBeenCalledWith('restore_hotkey_recording', expect.anything())
+    expect(getErrorMessage()).toBeNull()
+
+    // The recording still captures.
+    mockedInvoke.mockImplementation(defaultHandler)
+    dispatchKeyEvent({ code: 'Numpad7', key: '7', keyCode: 103 })
+    await flushAsync()
+    expect(getNewBindingRow()).not.toBeNull()
+  })
+
+  it('localizes the PTT-busy prepare refusal without showing the code', async () => {
+    const { getRecordBtn, getRecordingIndicator, getErrorMessage, mockedInvoke, defaultHandler } =
+      await mountPanel()
+    mockedInvoke.mockImplementation(async (cmd) => {
+      // Tauri Result<(), String> rejects with the bare string.
+      if (cmd === 'prepare_hotkey_recording') throw 'virtual_ptt_held'
+      return defaultHandler(cmd)
+    })
+
+    getRecordBtn()!.click()
+    await flushAsync()
+
+    expect(getRecordingIndicator()).toBeNull()
+    const message = getErrorMessage()?.textContent ?? ''
+    expect(message).toContain(t('hotkeys.error.virtual_ptt_held'))
+    expect(message).not.toContain('virtual_ptt_held')
   })
 })

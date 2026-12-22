@@ -7,6 +7,7 @@
  */
 export const LAB_SET_VIRTUAL_PTT_HOLD_COMMAND = 'lab_set_virtual_ptt_hold'
 export const LAB_GET_VIRTUAL_PTT_STATE_COMMAND = 'lab_get_virtual_ptt_state'
+export const LAB_PLAY_PTT_TEST_SOUND_COMMAND = 'lab_play_ptt_test_sound'
 export const VIRTUAL_PTT_STATE_EVENT = 'virtual-ptt://state'
 </script>
 
@@ -43,17 +44,13 @@ import type {
 } from '../types/settings'
 import { useAppSettings } from '../composables/useAppSettings'
 import {
-  createNativeRecorderController,
-  modifierSetToArray,
-} from '../composables/useNativeHotkeyRecorder'
-import {
   isMainWindowOutputControlsRecording,
   setMainWindowOutputControlsRecording,
 } from '../composables/useMainWindowOutputControls'
 import { formatInterceptKey, formatNumpadKeyLabel, numpadKeyNameFromCode } from '../utils/interceptKeys'
 import { t } from '../i18n'
 import { debugError } from '../utils/debug'
-import { FlaskConical, FolderOpen, Hand, Keyboard, Play, RotateCcw, Square } from 'lucide-vue-next'
+import { FolderOpen, Hand, Keyboard, Mic, Play, RotateCcw, Square, Volume2 } from 'lucide-vue-next'
 
 /**
  * Панель Lab (TASK-130): самостоятельная секция на каждую экспериментальную
@@ -72,15 +69,19 @@ import { FlaskConical, FolderOpen, Hand, Keyboard, Play, RotateCcw, Square } fro
  * остановки с предпрослушиванием сигналов.
  *
  * Раздел «Push-to-Talk (PTT)» (ROADMAP-153): переключатель удержания клавиши
- * во время боевого воспроизведения, выбор клавиши/комбинации через
- * `hotkey_recorder` (тот же контракт записи, что в «Горячих клавишах» и
- * «Перехвате», без ограничений по клавишам), задержка отпускания и ручной
- * тоггл «Зажать PTT» для проверки в целевом приложении. Живое состояние
- * контроллера приходит событием `virtual-ptt://state`; ошибка `SendInput`
- * (например UIPI против окна с повышенными правами) видна в разделе, пока
- * следующее успешное нажатие её не очистит. Локальная команда главного окна
- * `toggle_virtual_ptt` редактируется в «Горячих клавишах» и показана здесь
- * как справочное назначение.
+ * во время боевого воспроизведения, выбор клавиши/комбинации DOM-записью
+ * в самом поле (вне контракта обычных назначений, без ограничений по клавишам
+ * канонического набора), задержка отпускания и ручная проверка: тоггл
+ * «Зажать PTT» с кнопкой «Тестовый звук» (встроенный сигнал через активные
+ * выходы речи при активном удержании, без его изменения) и отдельная
+ * «Проверить автонажатие» — тот же сигнал через штатное автоматическое
+ * удержание с задержкой отпускания, доступная только при включённом режиме,
+ * назначенной и свободной клавише. Обе проверки делят один busy-слот.
+ * Живое состояние контроллера приходит событием `virtual-ptt://state`; ошибка
+ * `SendInput` (например UIPI против окна с повышенными правами) видна в
+ * разделе, пока следующее успешное нажатие её не очистит. Локальная команда
+ * главного окна `toggle_virtual_ptt` редактируется в «Горячих клавишах» и
+ * показана здесь как справочное назначение.
  *
  * Правки сохраняются поверх локального подтверждённого состояния
  * (`committed`) через сериализованную очередь. `confirmed` хранит последнее
@@ -677,7 +678,10 @@ function clampPttDelay(value: number): number {
 
 function onPttDelayInput(event: Event) {
   if (!props.active) return
-  pttDelayDraft.value = clampPttDelay((event.target as HTMLInputElement).valueAsNumber)
+  const input = event.target as HTMLInputElement
+  const delay = clampPttDelay(input.valueAsNumber)
+  if (input.value.length > 4) input.value = String(delay)
+  pttDelayDraft.value = delay
 }
 
 function onPttDelayChange(event: Event) {
@@ -696,7 +700,7 @@ function onPttDelayChange(event: Event) {
 // capture-слушатели сеанса проглатывают каждое событие, после завершения
 // остаются только на стекание уже зажатых клавиш; общий флаг записи
 // поднимается до ответа IPC, чтобы локальные команды главного окна не сработали
-// на записываемой комбинации. Клавиша PTT — editor-хранимая, поэтому DOM-фолбэк
+// на записываемой комбинации. Клавиша PTT — editor-хранимая, поэтому запись
 // не трогает регистрацию глобальных хоткеев.
 
 const recordingPttKey = ref(false)
@@ -706,11 +710,9 @@ let pttSessionActive = false
 let pttSessionDraining = false
 const pttSessionHeldCodes = new Set<string>()
 let pttDrainTimeoutId: ReturnType<typeof setTimeout> | null = null
-let pttNativeModeActive = false
-let pttUsedDomFallback = false
 let pttSessionClaimActive = false
 
-/** Текущая запись DOM-фолбэка: modifiers + каноническое имя главной клавиши. */
+/** Текущая запись: modifiers + каноническое имя главной клавиши. */
 const pttRecording = ref<{ modifiers: HotkeyDto['modifiers']; key: string } | null>(null)
 
 const pttRecordingPreview = computed(() => (pttRecording.value ? formatPttCombo(pttRecording.value) : ''))
@@ -773,8 +775,8 @@ function pttKeyLabelOf(key: string): string {
 }
 
 function formatPttCombo(combo: { modifiers: HotkeyDto['modifiers']; key: string }): string {
-  if (!combo.key) return ''
   const mods = combo.modifiers.map((m) => MODIFIER_LABELS[m] ?? m)
+  if (!combo.key) return mods.join('+')
   return mods.length > 0 ? `${mods.join('+')}+${pttKeyLabelOf(combo.key)}` : pttKeyLabelOf(combo.key)
 }
 
@@ -797,37 +799,8 @@ function clearPttKey() {
   applyVirtualPtt({ ...current, hotkey: { ...EMPTY_PTT_HOTKEY, enabled: false } })
 }
 
-const pttRecorder = createNativeRecorderController({
-  onPreview(combo) {
-    if (!pttNativeModeActive || !recordingPttKey.value) return
-    pttRecording.value = {
-      modifiers: modifierSetToArray(combo.modifiers),
-      key: combo.key?.name ?? '',
-    }
-  },
-  onCompleted(combo) {
-    if (!pttNativeModeActive || !recordingPttKey.value) return
-    pttNativeModeActive = false
-    pttUsedDomFallback = false
-    const keyName = combo.key?.name ?? ''
-    if (!keyName) {
-      finishPttRecording(true)
-      return
-    }
-    assignPttKey({ modifiers: modifierSetToArray(combo.modifiers), key: keyName })
-    finishPttRecording(true)
-  },
-  onCancelled() {
-    if (!pttNativeModeActive && !recordingPttKey.value) return
-    pttNativeModeActive = false
-    pttUsedDomFallback = false
-    finishPttRecording(true)
-  },
-})
-
 /** Завершить запись: снять флаги сеанса, оставить проглатывание только на
- * стекание зажатых клавиш и вернуть общий флаг записи после DOM-фолбэка
- * (у нативного сеанса общий backend-флаг не поднимался). */
+ * стекание зажатых клавиш и вернуть общий флаг записи. */
 function finishPttRecording(drainHeldKeys: boolean) {
   recordingPttKey.value = false
   pttRecording.value = null
@@ -838,8 +811,7 @@ function finishPttRecording(drainHeldKeys: boolean) {
     detachPttSessionListeners()
   }
   releasePttRecordingGuard()
-  if (pttUsedDomFallback && !hasOtherPttRecordingClaim()) {
-    pttUsedDomFallback = false
+  if (!hasOtherPttRecordingClaim()) {
     invoke('set_hotkey_recording', { recording: false }).catch((e) => {
       debugError('[LabPanel] Failed to reset the recording flag after the save:', e)
     })
@@ -862,26 +834,8 @@ async function startPttRecording() {
   let setRecordingFlag = false
   let started = false
   try {
-    const outcome = await pttRecorder.start({ mode: 'chord' }, () => {
-      pttNativeModeActive = true
-      pttUsedDomFallback = false
-      recordingPttKey.value = true
-    })
-    if (outcome === 'cancelled' || !props.active || generation !== pttRecordingGeneration) {
-      if (outcome === 'native') {
-        pttNativeModeActive = false
-        pttRecorder.cancel()
-      }
-      return
-    }
-    if (outcome === 'native') {
-      started = true
-      return
-    }
-
-    // Legacy DOM-фолбэк, когда низкоуровневый хук недоступен. Комбинация
-    // editor-хранимая: глобальные хоткеи не отключаются и reregister не нужен.
-    pttUsedDomFallback = true
+    // Комбинация editor-хранимая: глобальные хоткеи не отключаются и
+    // reregister не нужен.
     setRecordingFlag = true
     await invoke('set_hotkey_recording', { recording: true })
     if (!props.active || generation !== pttRecordingGeneration) return
@@ -893,8 +847,6 @@ async function startPttRecording() {
     }
   } finally {
     if (!started) {
-      pttNativeModeActive = false
-      pttUsedDomFallback = false
       recordingPttKey.value = false
       detachPttSessionListeners()
       releasePttRecordingGuard()
@@ -911,10 +863,6 @@ async function startPttRecording() {
 async function cancelPttRecording(drainHeldKeys = false) {
   pttRecordingGeneration += 1
   const wasRecording = recordingPttKey.value
-  const wasDomFallback = pttUsedDomFallback
-  pttNativeModeActive = false
-  pttUsedDomFallback = false
-  pttRecorder.cancel()
   recordingPttKey.value = false
   pttRecording.value = null
   if (!wasRecording) {
@@ -928,7 +876,6 @@ async function cancelPttRecording(drainHeldKeys = false) {
     detachPttSessionListeners()
   }
   releasePttRecordingGuard()
-  if (!wasDomFallback) return
   if (!hasOtherPttRecordingClaim()) {
     try {
       await invoke('set_hotkey_recording', { recording: false })
@@ -938,8 +885,8 @@ async function cancelPttRecording(drainHeldKeys = false) {
   }
 }
 
-// Физические имена клавиш DOM-фолбэка: тот же набор, что в «Горячих клавишах»
-// (нативная запись шире и ограничений не имеет).
+// Физические имена клавиш записи: тот же набор, что в «Горячих клавишах»;
+// клавиши без канонического имени сохранённой комбинацией не становятся.
 function pttCodeToKey(code: string): string {
   const numpad = numpadKeyNameFromCode(code)
   if (numpad !== null) return numpad
@@ -952,6 +899,15 @@ function pttCodeToKey(code: string): string {
   return ''
 }
 
+function pttModifiers(e: KeyboardEvent) {
+  const modifiers: HotkeyDto['modifiers'] = []
+  if (e.ctrlKey) modifiers.push('ctrl')
+  if (e.shiftKey) modifiers.push('shift')
+  if (e.altKey) modifiers.push('alt')
+  if (e.metaKey) modifiers.push('super')
+  return modifiers
+}
+
 function handlePttSessionKeyDown(e: KeyboardEvent) {
   if (!pttSessionActive || !props.active) return
   // Сеанс владеет клавиатурой: никакое действие по умолчанию и никакой
@@ -960,7 +916,6 @@ function handlePttSessionKeyDown(e: KeyboardEvent) {
   e.stopImmediatePropagation()
   if (pttSessionDraining) return
   pttSessionHeldCodes.add(e.code)
-  if (pttNativeModeActive) return
   if (!recordingPttKey.value || e.repeat) return
 
   if (e.key === 'Escape') {
@@ -970,12 +925,7 @@ function handlePttSessionKeyDown(e: KeyboardEvent) {
     return
   }
 
-  const modifiers: HotkeyDto['modifiers'] = []
-  if (e.ctrlKey) modifiers.push('ctrl')
-  if (e.shiftKey) modifiers.push('shift')
-  if (e.altKey) modifiers.push('alt')
-  if (e.metaKey) modifiers.push('super')
-
+  const modifiers = pttModifiers(e)
   const key = pttCodeToKey(e.code)
   // Клавиши без канонического имени (только модификаторы и прочее) не
   // становятся сохранённой комбинацией.
@@ -994,11 +944,13 @@ function handlePttSessionKeyUp(e: KeyboardEvent) {
     }
     return
   }
-  if (pttNativeModeActive) return
   if (!recordingPttKey.value) return
 
   const releasedKey = pttCodeToKey(e.code)
-  if (!releasedKey) return
+  if (!releasedKey) {
+    if (!pttRecording.value?.key) pttRecording.value = { modifiers: pttModifiers(e), key: '' }
+    return
+  }
   const recording = pttRecording.value
   // Завершаем только отпусканием главной клавиши текущей записи.
   if (recording && recording.key && releasedKey === recording.key) {
@@ -1022,6 +974,7 @@ watch(() => props.active, (active) => {
 // ── ручное удержание и состояние контроллера ──
 
 const pttState = ref<VirtualPttStateDto | null>(null)
+const pttTestBusy = ref(false)
 const pttHoldBusy = ref(false)
 
 const pttHoldActive = computed(() => pttState.value?.manual_hold ?? false)
@@ -1033,7 +986,7 @@ const pttHoldDisabled = computed(() => {
   // может быть зажата (ревью review-110 №4). Backend при выключении сам
   // снимает удержание, это страховка на рассинхрон.
   if (pttHoldActive.value) return false
-  return !pttOf().enabled || !pttKeyAssigned.value
+  return pttTestBusy.value || recordingPttKey.value || pttRecordingBusy.value || !pttKeyAssigned.value
 })
 /** Ошибка `SendInput` видна, пока следующее успешное нажатие её не очистит. */
 const pttLastError = computed(() => pttState.value?.last_error ?? null)
@@ -1081,6 +1034,67 @@ async function loadPttState() {
   } catch (e) {
     // Состояние — справочное: сбой загрузки не ломает секцию.
     debugError('[LabPanel] Failed to load the virtual PTT state:', e)
+  }
+}
+
+// ── тестовый сигнал PTT (этап 2) ──
+
+/** Проверка звука недоступна во время записи или смены состояния PTT. */
+const pttTestBlocked = computed(() =>
+  !props.active || pttTestBusy.value || pttHoldBusy.value || pttRecordingBusy.value ||
+  recordingPttKey.value || saving.value || pttUnreleasedKeys.value,
+)
+const pttManualSoundDisabled = computed(() => pttTestBlocked.value || !pttHoldActive.value || !pttPressed.value)
+
+/** Автопроверка доступна при назначенной и свободной клавише: ручное удержание и уже зажатая клавиша (боевые
+ * источники, окно задержки) мешают проверить новое нажатие. */
+const pttAutoCheckDisabled = computed(() => {
+  if (pttTestBlocked.value) return true
+  if (pttHoldActive.value || pttPressed.value) return true
+  return !pttKeyAssigned.value
+})
+
+/** Код отказа `lab_play_ptt_test_sound` в ключ локали; незнакомые строки
+ * получают общий ключ с деталем — raw-текст без детали не показывается. */
+function pttTestErrorKey(error: unknown): string {
+  const message = typeof error === 'string'
+    ? error
+    : error instanceof Error
+      ? error.message
+      : ''
+  if (/^virtual_ptt_hold_required/.test(message)) return 'lab.virtual_ptt.error.hold_required'
+  if (/^virtual_ptt_key_busy/.test(message)) return 'lab.virtual_ptt.error.key_busy'
+  if (/^virtual_ptt_no_key/.test(message)) return 'lab.virtual_ptt.error.no_key'
+  if (/^virtual_ptt_disabled/.test(message)) return 'lab.virtual_ptt.error.disabled'
+  if (/^lab_ptt_test_busy/.test(message)) return 'lab.virtual_ptt.error.test_busy'
+  const outputError = /^lab_ptt_(mic_failed|speaker_failed|outputs_failed|press_failed)$/.exec(message)
+  if (outputError) return `lab.virtual_ptt.error.${outputError[1]}`
+  if (/^lab_ptt_no_output/.test(message)) return 'lab.virtual_ptt.error.no_output'
+  if (/^lab_ptt_test_timeout/.test(message)) return 'lab.virtual_ptt.error.timeout'
+  return 'lab.virtual_ptt.error.test'
+}
+
+/** Проиграть тестовый сигнал. `auto` — штатное автоматическое удержание
+ * (backend берёт боевой lease, отпускание с настроенной задержкой);
+ * иначе ручной звук при активном удержании без его изменения. Команда
+ * завершается по окончании звучания; busy-снимается в finally — при ошибке
+ * кнопки не зависают. */
+async function playPttTestSound(auto: boolean) {
+  if (pttTestBusy.value) return
+  if (auto ? pttAutoCheckDisabled.value : pttManualSoundDisabled.value) return
+  pttTestBusy.value = true
+  try {
+    await invoke(LAB_PLAY_PTT_TEST_SOUND_COMMAND, { auto })
+  } catch (e) {
+    // Стабильные коды показываются сами, остальное — общий ключ с деталем.
+    const key = pttTestErrorKey(e)
+    if (key === 'lab.virtual_ptt.error.test') {
+      showMessage(t(key, { detail: normalizeCommandError(e).message }), 'error')
+    } else {
+      showMessage(t(key), 'error')
+    }
+  } finally {
+    pttTestBusy.value = false
   }
 }
 
@@ -1177,7 +1191,6 @@ onUnmounted(() => {
   // очистки не должен оставить заблокированные локальные команды главного окна.
   detachPttSessionListeners()
   releasePttRecordingGuard()
-  pttRecorder.dispose()
   if (messageTimeoutId !== null) clearTimeout(messageTimeoutId)
 })
 </script>
@@ -1196,7 +1209,7 @@ onUnmounted(() => {
       <section v-if="section.visible" class="ui-section lab-section" :data-lab-section="section.id">
         <template v-if="section.id === 'background-input'">
         <div class="lab-section-header">
-          <FlaskConical :size="18" aria-hidden="true" />
+          <Keyboard :size="18" aria-hidden="true" />
           <h2 class="ui-section-title">{{ t('lab.background_input.title') }}</h2>
         </div>
 
@@ -1238,7 +1251,7 @@ onUnmounted(() => {
             class="lab-cue"
             :data-lab-cue="kind"
           >
-            <label class="ui-choice-label">
+            <label class="ui-choice-label ui-label ui-label--secondary">
               <input
                 type="checkbox"
                 class="ui-choice-input"
@@ -1298,7 +1311,7 @@ onUnmounted(() => {
         <!-- Общая громкость обоих сигналов и предпрослушивания, в процентах:
              громкость речи и её выключатель на неё не влияют. -->
         <div class="lab-volume">
-          <label class="ui-label" for="lab-cue-volume">{{ t('lab.background_input.volume') }}</label>
+          <label class="ui-label ui-label--secondary" for="lab-cue-volume">{{ t('lab.background_input.volume') }}</label>
           <div class="lab-volume-control">
             <input
               id="lab-cue-volume"
@@ -1364,7 +1377,7 @@ onUnmounted(() => {
         <!-- Переключатель команды и файл клипа: локальное предпрослушивание
              всегда играет только в локальные динамики. -->
         <div class="lab-turn-taking-controls" data-lab-turn-taking-controls>
-          <label class="ui-choice-label">
+          <label class="ui-choice-label ui-label ui-label--secondary">
             <input
               type="checkbox"
               class="ui-choice-input"
@@ -1431,7 +1444,7 @@ onUnmounted(() => {
 
         <template v-else-if="section.id === 'virtual-ptt'">
         <div class="lab-section-header">
-          <Keyboard :size="18" aria-hidden="true" />
+          <Mic :size="18" aria-hidden="true" />
           <h2 class="ui-section-title">{{ t('lab.virtual_ptt.title') }}</h2>
         </div>
 
@@ -1453,7 +1466,7 @@ onUnmounted(() => {
         </div>
 
         <div class="lab-ptt-controls" data-lab-ptt-controls>
-          <label class="ui-choice-label">
+          <label class="ui-choice-label ui-label ui-label--secondary">
             <input
               type="checkbox"
               class="ui-choice-input"
@@ -1464,28 +1477,35 @@ onUnmounted(() => {
             <span>{{ t('lab.virtual_ptt.enable') }}</span>
           </label>
 
-          <!-- Клавиша PTT: запись через штатный hotkey_recorder, очистка
+          <!-- Клавиша PTT: запись клавиатурой в самом поле, очистка
                возвращает к «не назначено» и снимает ручное удержание. -->
-          <div class="ui-composite lab-ptt-key">
+          <label class="ui-label ui-label--secondary" :for="recordingPttKey ? undefined : 'lab-ptt-key'">
+            {{ t('lab.virtual_ptt.key_label') }}
+          </label>
+          <div class="lab-ptt-key">
+            <span v-if="recordingPttKey" class="ui-hint lab-ptt-preview" data-lab-ptt-recording aria-live="polite">
+              {{ pttRecordingPreview || t('lab.virtual_ptt.press') }}
+            </span>
             <button
               type="button"
-              class="ui-input ui-composite-field lab-ptt-key-field"
+              v-else
+              id="lab-ptt-key"
+              class="ui-input lab-ptt-key-field"
               data-lab-ptt-key-field
               :title="pttHotkeyChips.length ? formatPttCombo(pttOf().hotkey) : t('lab.virtual_ptt.key_missing')"
               :aria-label="t('lab.virtual_ptt.key_aria')"
-              :disabled="saving || recordingPttKey || pttRecordingBusy || !active"
+              :disabled="saving || pttTestBusy || pttRecordingBusy || !active"
               @click="startPttRecording"
             >
-              <span class="lab-cue-file-name">{{ pttKeyLabel }}</span>
-              <Keyboard class="lab-cue-file-icon" :size="18" aria-hidden="true" />
+              {{ pttKeyLabel }}
             </button>
             <button
               v-if="!recordingPttKey"
               type="button"
-              class="ui-icon-button ui-icon-button--adjacent ui-composite-action"
+              class="ui-icon-button"
               :title="t('lab.virtual_ptt.record')"
               :aria-label="t('lab.virtual_ptt.record')"
-              :disabled="saving || pttRecordingBusy || !active"
+              :disabled="saving || pttTestBusy || pttRecordingBusy || !active"
               @click="startPttRecording"
             >
               <Keyboard :size="18" />
@@ -1493,7 +1513,7 @@ onUnmounted(() => {
             <button
               v-else
               type="button"
-              class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--stop"
+              class="ui-icon-button ui-action--stop"
               :title="t('common.cancel')"
               :aria-label="t('common.cancel')"
               @click="cancelPttRecording()"
@@ -1502,7 +1522,8 @@ onUnmounted(() => {
             </button>
             <button
               type="button"
-              class="ui-icon-button ui-icon-button--adjacent ui-composite-action ui-action--danger"
+              v-if="!recordingPttKey"
+              class="ui-icon-button ui-action--danger"
               :title="t('lab.virtual_ptt.clear')"
               :aria-label="t('lab.virtual_ptt.clear')"
               :disabled="!pttKeyAssigned || saving || !active"
@@ -1511,19 +1532,13 @@ onUnmounted(() => {
               <RotateCcw :size="18" />
             </button>
           </div>
-        </div>
 
-        <p v-if="recordingPttKey" class="ui-hint" data-lab-ptt-recording aria-live="polite">
-          {{ t('hotkeys.action.press') }}<template v-if="pttRecordingPreview"> — {{ pttRecordingPreview }}</template>
-        </p>
-
-        <!-- Задержка отпускания: 0..=2000 мс с шагом 50, черновик без IPC
-             на input, сохранение на change. -->
-        <div class="lab-volume">
-          <label class="ui-label" for="lab-ptt-delay">{{ t('lab.virtual_ptt.delay') }}</label>
+          <!-- 0–2000 мс, сохранение на change. -->
+          <label class="ui-label ui-label--secondary" for="lab-ptt-delay">{{ t('lab.virtual_ptt.delay') }}</label>
           <div class="lab-ptt-delay-control">
             <input
               id="lab-ptt-delay"
+              class="ui-input"
               type="number"
               min="0"
               :max="String(pttDelayMax)"
@@ -1534,15 +1549,15 @@ onUnmounted(() => {
               @input="onPttDelayInput"
               @change="onPttDelayChange"
             />
-            <span class="lab-volume-value">{{ t('lab.virtual_ptt.delay_unit') }}</span>
+            <span class="ui-label ui-label--secondary">{{ t('lab.virtual_ptt.delay_unit') }}</span>
           </div>
         </div>
         <p class="ui-hint">{{ t('lab.virtual_ptt.delay_hint') }}</p>
 
-        <!-- Ручное удержание для живой проверки в целевом приложении:
-             активно, пока тоггл включён; без включённого режима или клавиши
-             недоступно, но отпускание при активном удержании остаётся
-             возможным. -->
+        <!-- Ручная проверка: тоггл удержания и тестовый сигнал рядом.
+             Звук доступен только при активном удержании и не меняет его;
+             отпускание при активном удержании остаётся возможным даже
+             без включённого режима или клавиши. -->
         <div class="lab-ptt-hold" data-lab-ptt-hold>
           <button
             type="button"
@@ -1555,10 +1570,40 @@ onUnmounted(() => {
           >
             {{ t('lab.virtual_ptt.hold') }}
           </button>
-          <span class="lab-ptt-state" data-lab-ptt-state>
+          <button
+            type="button"
+            class="ui-button ui-button--leading-icon lab-ptt-sound-btn"
+            data-lab-ptt-test-sound
+            :title="t('lab.virtual_ptt.test_sound_title')"
+            :disabled="pttManualSoundDisabled"
+            @click="playPttTestSound(false)"
+          >
+            <Volume2 :size="18" aria-hidden="true" />
+            {{ t('lab.virtual_ptt.test_sound') }}
+          </button>
+          <span class="lab-ptt-state" aria-live="polite" data-lab-ptt-state>
             <template v-if="pttPressed">{{ t('lab.virtual_ptt.state.pressed') }}</template>
             <template v-else>{{ t('lab.virtual_ptt.state.released') }}</template>
           </span>
+        </div>
+
+        <!-- Отдельная проверка автонажатия: тот же сигнал через штатное
+             автоматическое удержание с задержкой отпускания. Недоступна при
+             ручном удержании или уже зажатой клавише; факт приёма звука целевым
+             приложением не заявляется — состояние клавиши показывает строка
+             выше. -->
+        <div class="lab-ptt-auto" data-lab-ptt-auto>
+          <button
+            type="button"
+            class="ui-button ui-button--leading-icon"
+            data-lab-ptt-auto-check
+            :title="t('lab.virtual_ptt.auto_check_title')"
+            :disabled="pttAutoCheckDisabled"
+            @click="playPttTestSound(true)"
+          >
+            <Play :size="18" aria-hidden="true" />
+            {{ t('lab.virtual_ptt.auto_check') }}
+          </button>
         </div>
 
         <p v-if="pttLastError" class="ui-hint lab-ptt-error" data-lab-ptt-error role="status">
@@ -1569,7 +1614,6 @@ onUnmounted(() => {
         <p v-if="pttUnreleasedKeys" class="ui-hint lab-ptt-warning" data-lab-ptt-warning role="status">
           {{ t('lab.virtual_ptt.warning.unreleased') }}
         </p>
-        <p class="ui-hint">{{ t('lab.virtual_ptt.hint') }}</p>
         </template>
       </section>
     </template>
@@ -1607,8 +1651,8 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
   gap: var(--ui-row-gap);
-  margin-top: var(--ui-row-gap);
-  padding: var(--ui-row-gap) var(--ui-field-group-gap);
+  margin-block: var(--ui-section-gap);
+  padding: var(--ui-field-group-gap);
   border: 1px solid var(--color-border);
   border-radius: var(--ui-radius);
 }
@@ -1658,7 +1702,6 @@ onUnmounted(() => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 12.5rem), 1fr));
   gap: var(--ui-field-group-gap);
-  margin-top: var(--ui-row-gap);
 }
 
 .lab-cue {
@@ -1720,7 +1763,6 @@ onUnmounted(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: var(--ui-row-gap);
-  margin-top: var(--ui-row-gap);
 }
 
 .lab-turn-taking-file {
@@ -1730,33 +1772,41 @@ onUnmounted(() => {
 
 /* --- виртуальный PTT --- */
 
-/* Переключатель режима и поле клавиши в одну строку; на узкой ширине поле
-   переносится под переключатель без горизонтального переполнения. */
 .lab-ptt-controls {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: fit-content(45%) minmax(0, 1fr);
   align-items: center;
-  gap: var(--ui-row-gap);
-  margin-top: var(--ui-row-gap);
+  gap: var(--ui-row-gap) var(--ui-row-label-gap-side);
+}
+
+.lab-ptt-controls > .ui-choice-label {
+  grid-column: 1 / -1;
+  justify-self: start;
 }
 
 .lab-ptt-key {
-  flex: 1;
-  min-width: min(100%, 16rem);
-}
-
-/* Поле клавиши — кнопка в форме поля: клик запускает запись, справа —
-   иконка клавиатуры. */
-.lab-ptt-key-field {
-  flex: 1;
-  min-width: 0;
   display: flex;
   align-items: center;
   gap: var(--ui-field-group-gap);
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.lab-ptt-key-field,
+.lab-ptt-preview {
+  max-width: 100%;
+  min-width: 0;
   text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.lab-ptt-key-field {
   cursor: pointer;
-  color: var(--color-text-primary);
-  padding-inline: var(--ui-field-group-gap);
+  min-width: min(7rem, 100%);
+}
+
+.lab-ptt-key-field:hover {
+  background: var(--color-bg-field-hover);
 }
 
 .lab-ptt-key-field:disabled {
@@ -1767,22 +1817,36 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: var(--ui-field-group-gap);
-  flex: 1;
-  min-width: 10rem;
 }
 
 .lab-ptt-delay-control input[type='number'] {
-  width: 7rem;
-  min-width: 0;
+  width: calc(4ch + 2 * (var(--ui-control-padding-x) + var(--ui-border-width)));
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
 }
 
-/* Ручное удержание: строка из тоггла и признака фактического состояния. */
+.lab-ptt-delay-control input::-webkit-inner-spin-button,
+.lab-ptt-delay-control input::-webkit-outer-spin-button {
+  appearance: none;
+  margin: 0;
+}
+
+/* Ручное удержание: строка из тоггла, тестового звука и признака состояния. */
 .lab-ptt-hold {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: var(--ui-field-group-gap);
   margin-top: var(--ui-row-gap);
+}
+
+/* Отдельная проверка автонажатия. */
+.lab-ptt-auto {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ui-field-group-gap);
+  margin-top: var(--ui-field-group-gap);
 }
 
 .lab-ptt-hold-btn--active {

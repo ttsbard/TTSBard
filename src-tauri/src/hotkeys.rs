@@ -179,7 +179,8 @@ pub mod turn_taking {
     }
 }
 
-/// Shortcuts registered by this module (not by `OcrService`).
+/// Shortcuts registered by this module (not by `OcrService`), each entry
+/// carrying the name of the binding that owns the registration.
 ///
 /// `tauri-plugin-global-shortcut` keeps a process-wide registry with no
 /// enumeration API, so the plugin's best-effort "unregister all" cannot know
@@ -187,43 +188,104 @@ pub mod turn_taking {
 /// [`unregister_all_hotkeys`] really release them — including disabling an
 /// individual hotkey at runtime — without touching the OCR capture shortcut,
 /// which is registered and owned separately by [`crate::ocr::OcrService`].
-fn registered_shortcuts() -> &'static Mutex<Vec<Shortcut>> {
-    static REGISTERED: OnceLock<Mutex<Vec<Shortcut>>> = OnceLock::new();
+/// The owner name tells duplicate combinations apart: one registration of a
+/// combination belongs to exactly one binding, and a sibling command saved
+/// with the same combination must not read it as its own (ROADMAP-154).
+fn registered_owners() -> &'static Mutex<Vec<(Shortcut, String)>> {
+    static REGISTERED: OnceLock<Mutex<Vec<(Shortcut, String)>>> = OnceLock::new();
     REGISTERED.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn track_shortcut(shortcut: Shortcut) {
-    let mut shortcuts = registered_shortcuts()
+/// Track `shortcut` as registered for the binding `owner`.
+pub(crate) fn track_shortcut_for(shortcut: Shortcut, owner: &str) {
+    let mut tracked = registered_owners()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !shortcuts.contains(&shortcut) {
-        shortcuts.push(shortcut);
+    if !tracked
+        .iter()
+        .any(|(held, held_owner)| *held == shortcut && held_owner == owner)
+    {
+        tracked.push((shortcut, owner.to_string()));
     }
 }
 
-fn untrack_shortcut(shortcut: Shortcut) {
-    let mut shortcuts = registered_shortcuts()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    shortcuts.retain(|tracked| *tracked != shortcut);
-}
-
-/// Whether `shortcut` is currently tracked as owned by this module.
+/// Drop every tracking entry for `shortcut`.
 ///
-/// The plugin registry is process-wide and also contains shortcuts registered by
-/// [`crate::ocr::OcrService`], so this tracking list is the only way to tell an
-/// owned registration from a foreign one.
-#[cfg(target_os = "windows")]
-fn is_tracked_shortcut(shortcut: Shortcut) -> bool {
-    registered_shortcuts()
+/// One combination is tracked for at most one binding (a duplicate claim is
+/// refused, see [`claim_shortcut_for_binding`]), so a confirmed absence or an
+/// OS unregistration makes the whole combination forgettable at once.
+pub(crate) fn untrack_shortcut(shortcut: Shortcut) {
+    registered_owners()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&shortcut)
+        .retain(|(held, _)| *held != shortcut);
+}
+
+/// The name of the binding whose tracking entry holds `shortcut`.
+fn tracked_owner(shortcut: Shortcut) -> Option<String> {
+    registered_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .find(|(held, _)| *held == shortcut)
+        .map(|(_, owner)| owner.clone())
+}
+
+/// Whether `shortcut` is currently tracked as owned by this module, by any of
+/// its bindings.
+///
+/// The plugin registry is process-wide and also contains shortcuts registered by
+/// [`crate::ocr::OcrService`], so this tracking list is the only way to tell a
+/// module registration from a foreign one. Outside Windows this module registers
+/// nothing, so the tracking list stays empty and every shortcut reads as
+/// unowned — the honest state for the status command (ROADMAP-154).
+pub(crate) fn is_tracked_shortcut(shortcut: Shortcut) -> bool {
+    tracked_owner(shortcut).is_some()
+}
+
+/// Whether `shortcut` is tracked for this very binding `owner`.
+///
+/// A sibling command's entry on the same combination does not count: the
+/// duplicate claim was refused, so the live registration belongs to the other
+/// binding and this one stays `unavailable` (ROADMAP-154, различение
+/// владельцев дублей в status/retry/disable).
+pub(crate) fn is_tracked_by(shortcut: Shortcut, owner: &str) -> bool {
+    tracked_owner(shortcut).as_deref() == Some(owner)
 }
 
 /// Whether a stored global hotkey should be registered with the OS.
 fn should_register(hotkey: &Hotkey) -> bool {
     hotkey.enabled && !hotkey.key.is_empty()
+}
+
+/// The serialization point of the hotkey registration lifecycle (ROADMAP-154).
+///
+/// `prepare_hotkey_recording` and `restore_hotkey_recording`
+/// ([`crate::hotkey_sessions`]) hold this lock across their whole
+/// suspend/restore pass, so racing preparations and restores cannot
+/// interleave. The save commands take the same lock as they integrate with
+/// the lifecycle, which serializes registration, saving and rollback end to
+/// end (contract §4).
+pub async fn lock_hotkey_operations() -> tokio::sync::MutexGuard<'static, ()> {
+    static OPERATIONS: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    OPERATIONS
+        .get_or_init(|| tokio::sync::Mutex::new(()))
+        .lock()
+        .await
+}
+
+/// Snapshot of the shortcuts currently tracked as owned by this module.
+///
+/// A prepared recording session keeps it as the list of owners a conflict
+/// check compares against while the registrations are suspended
+/// (ROADMAP-154, «сохранить владельцев для поиска дублей»).
+pub(crate) fn tracked_shortcuts_snapshot() -> Vec<Shortcut> {
+    registered_owners()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .map(|(shortcut, _)| *shortcut)
+        .collect()
 }
 
 /// Global binding names that this module registers with the OS on Windows.
@@ -232,8 +294,8 @@ fn should_register(hotkey: &Hotkey) -> bool {
 /// ones a per-binding toggle may register or release. `ocr_capture` is owned by
 /// [`crate::ocr::OcrService`], while `return_previous_window` and
 /// `toggle_minimal_mode` are main-window-local keymap bindings, so none of them
-/// belongs here.
-#[cfg(target_os = "windows")]
+/// belongs here. Platform-independent data: the status command (ROADMAP-154)
+/// classifies every settings name against this list.
 const OS_REGISTERED_GLOBAL_NAMES: [&str; 8] = [
     "no_focus_capture",
     "turn_taking",
@@ -246,15 +308,17 @@ const OS_REGISTERED_GLOBAL_NAMES: [&str; 8] = [
 ];
 
 /// Whether this module owns the OS registration for `name`.
-#[cfg(target_os = "windows")]
-fn os_registered_binding(name: &str) -> bool {
+pub(crate) fn os_registered_binding(name: &str) -> bool {
     OS_REGISTERED_GLOBAL_NAMES.contains(&name)
 }
 
 /// Who owns a shortcut that the plugin reports as registered.
-#[cfg(target_os = "windows")]
+///
+/// Platform-independent bookkeeping: on non-Windows builds this module never
+/// registers, so the classification never yields [`ShortcutOwnership::Owned`]
+/// there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ShortcutOwnership {
+pub(crate) enum ShortcutOwnership {
     /// The plugin confirms the shortcut is not registered at all.
     Absent,
     /// This module registered it.
@@ -267,8 +331,10 @@ enum ShortcutOwnership {
 ///
 /// A tracking entry without a live registration is stale and resolves to
 /// [`ShortcutOwnership::Absent`], so callers clear it instead of acting on it.
-#[cfg(target_os = "windows")]
-fn shortcut_ownership(plugin_registered: bool, module_tracked: bool) -> ShortcutOwnership {
+pub(crate) fn shortcut_ownership(
+    plugin_registered: bool,
+    module_tracked: bool,
+) -> ShortcutOwnership {
     match (plugin_registered, module_tracked) {
         (false, _) => ShortcutOwnership::Absent,
         (true, true) => ShortcutOwnership::Owned,
@@ -438,11 +504,11 @@ pub fn run_action(app_handle: &AppHandle, action: &str) {
         return;
     }
 
-    // ROADMAP-151: while a native recording session runs — and until the keys
-    // it left held are released — none of the app's own commands fire. The
-    // dispatcher drains events that were queued before the session started,
-    // so the guard lives here as well as in the hook that gates new ones.
-    if crate::hotkey_recorder::runtime::own_commands_blocked() {
+    // ROADMAP-154: while a recording session is prepared none of the app's
+    // own commands fire. The dispatcher drains events that were queued before
+    // the session started, so the guard lives here as well as in the hook
+    // that gates new ones.
+    if crate::hotkey_sessions::own_commands_blocked() {
         tracing::debug!(
             action,
             "Intercept action suppressed during hotkey recording"
@@ -499,6 +565,88 @@ pub fn run_action(app_handle: &AppHandle, action: &str) {
     }
 }
 
+/// What a registration pass may do with a combination the plugin may already
+/// hold (ROADMAP-154: чужие регистрации не снимаются).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegistrationClaim {
+    /// The plugin holds no registration of the combination (any tracking
+    /// entry is stale): register fresh.
+    Fresh,
+    /// This very binding owns the live registration: replace its handler.
+    ReplaceOwn,
+    /// Another in-app owner holds the combination — a sibling command or the
+    /// untracked `OcrService`: refuse and keep the registration untouched.
+    Foreign,
+}
+
+/// The pure decision behind [`claim_shortcut_for_binding`].
+///
+/// A live registration is taken over only by its own owner; a sibling
+/// command's or OCR's registration never becomes a takeover, and without a
+/// live registration every tracking entry is stale bookkeeping.
+fn registration_claim(
+    plugin_registered: bool,
+    owner: Option<&str>,
+    name: &str,
+) -> RegistrationClaim {
+    if !plugin_registered {
+        return RegistrationClaim::Fresh;
+    }
+    match owner {
+        Some(owner) if owner == name => RegistrationClaim::ReplaceOwn,
+        _ => RegistrationClaim::Foreign,
+    }
+}
+
+/// Reserve `shortcut` for the binding `name` before installing a handler.
+///
+/// A live registration is released only when this very binding owns it; a
+/// foreign in-app owner keeps its registration and the claim fails, so
+/// startup and restore continue with the remaining bindings instead of
+/// stealing the combination (ROADMAP-154). A confirmed absence clears the
+/// stale tracking entries of the combination — otherwise a lost registration
+/// would keep reading as someone's `active`.
+fn claim_shortcut_for_binding(
+    app_handle: &AppHandle,
+    name: &str,
+    shortcut: Shortcut,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let owner = tracked_owner(shortcut);
+    let global_shortcut = app_handle.global_shortcut();
+    match registration_claim(
+        global_shortcut.is_registered(shortcut),
+        owner.as_deref(),
+        name,
+    ) {
+        RegistrationClaim::Fresh => {
+            untrack_shortcut(shortcut);
+            Ok(())
+        }
+        RegistrationClaim::ReplaceOwn => {
+            debug!(hotkey = name, shortcut = ?shortcut, action = "unregistering_own", "Shortcut already registered for this binding, unregistering first");
+            global_shortcut.unregister(shortcut)?;
+            untrack_shortcut(shortcut);
+            Ok(())
+        }
+        RegistrationClaim::Foreign => {
+            let holder = owner
+                .map(|owner| {
+                    format!(
+                        "другим компонентом приложения ({})",
+                        crate::commands::window::global_hotkey_label(&owner)
+                    )
+                })
+                .unwrap_or_else(|| "другим компонентом приложения".to_string());
+            warn!(
+                hotkey = name,
+                shortcut = ?shortcut,
+                "Shortcut is registered by another in-app owner; the claim is refused"
+            );
+            Err(format!("Сочетание уже занято {holder}").into())
+        }
+    }
+}
+
 /// Register a single hotkey with its handler
 fn register_hotkey_internal(
     app_handle: &AppHandle,
@@ -507,16 +655,10 @@ fn register_hotkey_internal(
     shortcut: Shortcut,
     handler: impl Fn(AppHandle) + Send + Sync + 'static,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let global_shortcut = app_handle.global_shortcut();
-
-    // Unregister if already registered
-    if global_shortcut.is_registered(shortcut) {
-        debug!(hotkey = name, shortcut = ?shortcut, action = "unregistering_existing", "Shortcut already registered, unregistering first");
-        let _ = global_shortcut.unregister(shortcut);
-        untrack_shortcut(shortcut);
-    }
+    claim_shortcut_for_binding(app_handle, name, shortcut)?;
 
     // Register the handler
+    let global_shortcut = app_handle.global_shortcut();
     let app_handle_clone = app_handle.clone();
     let capture_shortcut = name == "no_focus_capture";
     global_shortcut.on_shortcut(shortcut, move |_app, _shortcut, event| {
@@ -526,16 +668,16 @@ fn register_hotkey_internal(
         if crate::capture::is_active() && !capture_shortcut {
             return;
         }
-        // ROADMAP-151: a recording session and everything it leaves held keep
-        // every registered shortcut quiet, the capture shortcut included —
-        // starting a capture over a recording is rejected at `arm_for_target`
-        // anyway, so it stays silent here.
-        if crate::hotkey_recorder::runtime::own_commands_blocked() {
+        // ROADMAP-154: while a recording session is prepared every registered
+        // shortcut stays quiet, the capture shortcut included — starting a
+        // capture over a recording is rejected at `arm_for_target` anyway, so
+        // it stays silent here.
+        if crate::hotkey_sessions::own_commands_blocked() {
             return;
         }
         handler(app_handle_clone.clone());
     })?;
-    track_shortcut(shortcut);
+    track_shortcut_for(shortcut, name);
 
     debug!(hotkey = name, shortcut = ?shortcut, "Hotkey registered successfully");
     Ok(())
@@ -556,15 +698,9 @@ fn register_turn_taking_binding(
     name: &str,
     shortcut: Shortcut,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    claim_shortcut_for_binding(app_handle, name, shortcut)?;
+
     let global_shortcut = app_handle.global_shortcut();
-
-    // Unregister if already registered
-    if global_shortcut.is_registered(shortcut) {
-        debug!(hotkey = name, shortcut = ?shortcut, action = "unregistering_existing", "Shortcut already registered, unregistering first");
-        let _ = global_shortcut.unregister(shortcut);
-        untrack_shortcut(shortcut);
-    }
-
     let app_handle_clone = app_handle.clone();
     // Ревью 002: предыдущая привязка могла быть снята, пока аккорд был
     // зажат (Pressed без Released) — свежая регистрация не наследует
@@ -575,9 +711,9 @@ fn register_turn_taking_binding(
             if crate::capture::is_active() {
                 return;
             }
-            // ROADMAP-151: no turn-taking while a recording session runs or
-            // its keys are still held.
-            if crate::hotkey_recorder::runtime::own_commands_blocked() {
+            // ROADMAP-154: no turn-taking while a recording session is
+            // prepared.
+            if crate::hotkey_sessions::own_commands_blocked() {
                 return;
             }
             if turn_taking::acquire_press() {
@@ -588,7 +724,7 @@ fn register_turn_taking_binding(
             turn_taking::release_press();
         }
     })?;
-    track_shortcut(shortcut);
+    track_shortcut_for(shortcut, name);
 
     debug!(hotkey = name, shortcut = ?shortcut, "Hotkey registered successfully");
     Ok(())
@@ -656,6 +792,39 @@ fn register_binding_by_name(
         "turn_taking" => register_turn_taking_binding(app_handle, app_state, name, shortcut),
         other => Err(format!("Hotkey '{}' is not registered globally", other).into()),
     }
+}
+
+/// Register one module-owned global binding from outside this module
+/// (ROADMAP-154 `retry_hotkey`).
+///
+/// The cfg-uniform wrapper over [`register_binding_by_name`]: the caller gets
+/// one signature on every platform, and the non-Windows stub reports honestly
+/// that there is no registrar behind it instead of pretending success.
+#[cfg(target_os = "windows")]
+pub(crate) fn register_module_binding(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    name: &str,
+    shortcut: Shortcut,
+) -> Result<(), Box<dyn std::error::Error>> {
+    register_binding_by_name(app_handle, app_state, name, shortcut)
+}
+
+/// Non-Windows counterpart of [`register_module_binding`]: this module never
+/// registers OS shortcuts there, so a retry is refused instead of silently
+/// doing nothing.
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn register_module_binding(
+    _app_handle: &AppHandle,
+    _app_state: &AppState,
+    name: &str,
+    _shortcut: Shortcut,
+) -> Result<(), Box<dyn std::error::Error>> {
+    Err(format!(
+        "Hotkey '{}' cannot be registered: global shortcuts are only supported on Windows",
+        name
+    )
+    .into())
 }
 
 /// Register hotkeys from settings
@@ -739,29 +908,57 @@ fn register_all_listed_bindings(
 /// Only shortcuts actually registered by [`register_hotkey_internal`] are
 /// released: the OCR capture shortcut is owned by `OcrService` and therefore is
 /// never in this list, so recording a new global hotkey cannot break OCR.
+///
+/// ROADMAP-154: the pass is honest about failures. Every remaining shortcut is
+/// still released after an individual refusal, each refusal is reported in the
+/// combined error, and — crucially — a refused shortcut keeps its tracking
+/// entry: Windows still holds the registration, so the owner truth must
+/// survive for a later disable, restore or retry to release it again. Before
+/// the fix a swallowed error returned success and silently forgot a shortcut
+/// the process still owned.
 pub fn unregister_all_hotkeys(app_handle: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     info!("Unregistering all hotkeys");
 
     let global_shortcut = app_handle.global_shortcut();
-    let shortcuts: Vec<Shortcut> = {
-        let mut tracked = registered_shortcuts()
+    let tracked: Vec<(Shortcut, String)> = {
+        let mut owners = registered_owners()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        tracked.drain(..).collect()
+        owners.drain(..).collect()
     };
 
-    for shortcut in shortcuts {
+    let mut refused: Vec<(Shortcut, String)> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    for (shortcut, owner) in tracked {
         if global_shortcut.is_registered(shortcut) {
             if let Err(error) = global_shortcut.unregister(shortcut) {
-                warn!(shortcut = ?shortcut, error = %error, "Failed to unregister hotkey");
+                warn!(shortcut = ?shortcut, owner = %owner, error = %error, "Failed to unregister hotkey");
+                refused.push((shortcut, owner));
+                failures.push(format!("{shortcut:?}: {error}"));
+                continue;
             }
         } else {
-            debug!(shortcut = ?shortcut, "Hotkey was already unregistered");
+            debug!(shortcut = ?shortcut, owner = %owner, "Hotkey was already unregistered");
         }
     }
 
-    info!("All tracked hotkeys unregistered");
-    Ok(())
+    // A refused release leaves the registration with the OS: restore the
+    // tracking entry so the process keeps owning it on paper too.
+    for (shortcut, owner) in &refused {
+        track_shortcut_for(*shortcut, owner);
+    }
+
+    if failures.is_empty() {
+        info!("All tracked hotkeys unregistered");
+        Ok(())
+    } else {
+        Err(format!(
+            "released every shortcut that could be released, but {} unregister failed: {}",
+            failures.len(),
+            failures.join("; ")
+        )
+        .into())
+    }
 }
 
 /// Apply the OS registration state of one global binding.
@@ -793,9 +990,11 @@ pub fn set_global_binding_runtime_state(
 
     let shortcut = hotkey.to_shortcut()?;
     let global_shortcut = app_handle.global_shortcut();
+    // Owner-aware (ROADMAP-154): только собственная запись трекинга делает
+    // регистрацию «своей» — чужая живая регистрация чужой и остаётся.
     let ownership = shortcut_ownership(
         global_shortcut.is_registered(shortcut),
-        is_tracked_shortcut(shortcut),
+        is_tracked_by(shortcut, name),
     );
 
     if enabled {
@@ -1005,26 +1204,29 @@ mod tests {
     #[test]
     fn tracked_shortcuts_are_removed_on_untrack() {
         let shortcut = Shortcut::new(None, tauri_plugin_global_shortcut::Code::F24);
-        track_shortcut(shortcut);
-        track_shortcut(shortcut);
+        track_shortcut_for(shortcut, "sound_panel");
+        track_shortcut_for(shortcut, "sound_panel");
         assert_eq!(
-            registered_shortcuts()
+            registered_owners()
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|tracked| **tracked == shortcut)
+                .filter(|entry| entry.0 == shortcut && entry.1 == "sound_panel")
                 .count(),
             1,
-            "tracking the same shortcut twice must not duplicate it"
+            "tracking the same shortcut for the same owner twice must not duplicate it"
         );
 
         untrack_shortcut(shortcut);
-        assert!(!registered_shortcuts().lock().unwrap().contains(&shortcut));
+        assert!(!registered_owners()
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.0 == shortcut));
     }
 
     /// Module tracking, not the plugin's process-wide registry, distinguishes
     /// an owned shortcut from one registered by another in-app owner.
-    #[cfg(target_os = "windows")]
     #[test]
     fn shortcut_ownership_distinguishes_owned_from_foreign() {
         assert_eq!(shortcut_ownership(false, false), ShortcutOwnership::Absent);
@@ -1042,10 +1244,63 @@ mod tests {
 
         let shortcut = Shortcut::new(None, tauri_plugin_global_shortcut::Code::F23);
         assert!(!is_tracked_shortcut(shortcut));
-        track_shortcut(shortcut);
+        track_shortcut_for(shortcut, "sound_panel");
         assert!(is_tracked_shortcut(shortcut));
         untrack_shortcut(shortcut);
         assert!(!is_tracked_shortcut(shortcut));
+    }
+
+    /// Запись трекинга отвечает своему биндингу, соседней команде с тем же
+    /// сочетанием — нет (ROADMAP-154): без этого обе дубль-команды читали бы
+    /// одну регистрацию как «Активно».
+    #[test]
+    fn tracking_tells_sibling_commands_of_a_duplicate_apart() {
+        let shortcut = Shortcut::new(None, tauri_plugin_global_shortcut::Code::F22);
+        track_shortcut_for(shortcut, "sound_panel");
+        assert!(is_tracked_by(shortcut, "sound_panel"));
+        assert!(
+            !is_tracked_by(shortcut, "main_window"),
+            "the sibling command's duplicate must not pass for the owner"
+        );
+        assert!(is_tracked_shortcut(shortcut));
+        assert!(tracked_shortcuts_snapshot().contains(&shortcut));
+
+        untrack_shortcut(shortcut);
+        assert!(!is_tracked_by(shortcut, "sound_panel"));
+        assert!(!is_tracked_shortcut(shortcut));
+        assert!(!tracked_shortcuts_snapshot().contains(&shortcut));
+    }
+
+    /// Чужая живая регистрация не отбирается (ROADMAP-154): перевыпустить
+    /// обработчик может только сам владелец; соседняя команда и не
+    /// отслеженный владелец (OCR) получают отказ, отсутствие регистрации —
+    /// свежая попытка.
+    #[test]
+    fn registration_claim_never_takes_a_foreign_registration() {
+        assert_eq!(
+            registration_claim(true, Some("sound_panel"), "sound_panel"),
+            RegistrationClaim::ReplaceOwn,
+            "the owner may replace its own handler"
+        );
+        assert_eq!(
+            registration_claim(true, Some("sound_panel"), "main_window"),
+            RegistrationClaim::Foreign,
+            "a sibling command's registration must not be taken over"
+        );
+        assert_eq!(
+            registration_claim(true, None, "main_window"),
+            RegistrationClaim::Foreign,
+            "an untracked live registration (OCR or another in-app owner) is foreign"
+        );
+        assert_eq!(
+            registration_claim(false, Some("sound_panel"), "main_window"),
+            RegistrationClaim::Fresh,
+            "without a live registration any tracking entry is stale"
+        );
+        assert_eq!(
+            registration_claim(false, None, "main_window"),
+            RegistrationClaim::Fresh
+        );
     }
 
     /// A rejected binding must not strand the rest of the set (review 009):
@@ -1084,7 +1339,6 @@ mod tests {
     /// Only the eight module-owned global shortcuts are registered with the OS;
     /// OCR and the main-window-local bindings must never be released by a
     /// per-binding toggle.
-    #[cfg(target_os = "windows")]
     #[test]
     fn os_registered_binding_covers_only_module_shortcuts() {
         for name in OS_REGISTERED_GLOBAL_NAMES {
@@ -1095,5 +1349,35 @@ mod tests {
         assert!(!os_registered_binding("toggle_minimal_mode"));
         assert!(!os_registered_binding("turn_taking_local"));
         assert!(!os_registered_binding("bogus"));
+    }
+
+    /// The lifecycle lock admits holders one at a time: a second holder waits
+    /// while the first holds the lock, and is granted it right after the
+    /// release (ROADMAP-154).
+    #[tokio::test]
+    async fn hotkey_operations_lock_serializes_concurrent_holders() {
+        let first = lock_hotkey_operations().await;
+        let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+        let second = tokio::spawn(async move {
+            let _guard = lock_hotkey_operations().await;
+            acquired_tx
+                .send(())
+                .expect("the receiver of the lock test is alive");
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut acquired_rx)
+                .await
+                .is_err(),
+            "the second holder must block while the first holds the lock"
+        );
+
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(2), acquired_rx)
+            .await
+            .expect("the lock must be granted after the release")
+            .expect("the sender of the lock test is alive");
+        second.await.expect("the lock test task joins");
     }
 }

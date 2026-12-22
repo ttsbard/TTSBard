@@ -38,7 +38,7 @@ import {
 } from '../composables/useMainWindowOutputControls'
 import { resolveEditorScopeAction } from './editor/editorScopeActions'
 import { incomingSurfaceHotkey, resolveIncomingTabTransition, type EditorHotkeyAction, type TabCycleDirection } from './editor/incomingHotkeys'
-import { Volume2, Clock, Keyboard, Twitch, ArrowDownToLine, Undo2, Crosshair, Square, RotateCcw } from 'lucide-vue-next'
+import { Volume2, Clock, Keyboard, Twitch, ArrowDownToLine, Undo2, Crosshair, Square, X } from 'lucide-vue-next'
 import { enterOutcomeLabel, locksEditorDuringSubmit, nextQuickMode, submitActionState, resolveKeepText } from './editor/submitAffordance'
 import type { SubmitKeepIntent } from './editor/submitAffordance'
 import RouteSelector from './editor/RouteSelector.vue'
@@ -50,7 +50,7 @@ import { useWebViewRuntimeStatus } from '../composables/useWebViewRuntimeStatus'
 import { useRuAccentRuntime } from '../composables/useRuAccentRuntime'
 import { useInputServerRuntimeStatus } from '../composables/useInputServerRuntimeStatus'
 import { t } from '../i18n'
-import { useNoFocusCapture, toggleNoFocusCapture, retryNoFocusCapture, captureStatus, captureActive, captureLayout, captureErrorKey, captureErrorDetail } from '../composables/useNoFocusCapture'
+import { useNoFocusCapture, toggleNoFocusCapture, dismissCaptureError, captureStatus, captureActive, captureLayout, captureErrorKey, captureErrorDetail } from '../composables/useNoFocusCapture'
 import { isNoFocusCaptureActive } from '../composables/noFocusCaptureState'
 
 const emit = defineEmits<{ 'capture-input-request': [] }>()
@@ -1314,11 +1314,11 @@ defineExpose({ focusEditor })
             type="button"
             class="ui-icon-button capture-hud-btn"
             data-capture-control
-            :title="t('capture.retry')"
-            :aria-label="t('capture.retry')"
-            @click="retryNoFocusCapture()"
+            :title="t('common.close')"
+            :aria-label="t('common.close')"
+            @click="dismissCaptureError()"
           >
-            <RotateCcw :size="13" />
+            <X :size="13" />
           </button>
         </div>
         <EditorTabs
@@ -1534,8 +1534,8 @@ defineExpose({ focusEditor })
 }
 
 .capture-hud-error {
-  border-color: var(--danger-border);
-  color: var(--danger-text);
+  border-color: var(--danger-border-strong);
+  color: var(--ui-action-danger-hover-text);
 }
 
 .capture-hud-icon {
@@ -1544,7 +1544,7 @@ defineExpose({ focusEditor })
 }
 
 .capture-hud-error .capture-hud-icon {
-  color: var(--danger-text);
+  color: inherit;
 }
 
 .capture-hud-label {

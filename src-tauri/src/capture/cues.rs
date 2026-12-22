@@ -201,24 +201,48 @@ fn cue_output_conflicts(local_name: &str, virtual_name: &str) -> bool {
     !local.is_empty() && local == virtual_name
 }
 
+#[derive(Clone, Copy)]
+pub enum LocalSignal {
+    BackgroundInput,
+    TurnTakingPreview,
+}
+
+impl LocalSignal {
+    fn volume(self, enabled: bool, speaker: u8, cue: u8) -> Result<f32, LocalCueError> {
+        if !enabled {
+            return Err(LocalCueError::SpeakerDisabled);
+        }
+        let gain = f32::from(speaker.min(100)) / 100.0;
+        Ok(match self {
+            Self::BackgroundInput => gain * (f32::from(cue.min(100)) / 100.0),
+            Self::TurnTakingPreview => gain,
+        })
+    }
+}
+
 /// Resolve and validate the local output for Lab sounds before any playback
 /// or preview (TASK-130 review): the configured speaker device (or the
 /// system default) is refused when it matches the configured
 /// `virtual_mic_device` or, for the system default, is an obvious virtual
 /// device. A removed device or unavailable state means no sound and a
 /// `device_unavailable` error — the capture itself is unaffected.
-pub fn resolve_cue_output(app: &AppHandle) -> Result<ResolvedCueOutput, LocalCueError> {
+pub fn resolve_cue_output(
+    app: &AppHandle,
+    signal: LocalSignal,
+) -> Result<ResolvedCueOutput, LocalCueError> {
     let Some(state) = app.try_state::<crate::state::AppState>() else {
         return Err(LocalCueError::DeviceUnavailable);
     };
-    // The lab volume is its own control (ROADMAP-148): the speech volume and
-    // its switch never affect cues or their preview.
     let (speaker_device, virtual_mic_device, volume) = {
         let cache = state.settings_cache.read();
         (
             cache.audio.speaker_device.clone(),
             cache.audio.virtual_mic_device.clone(),
-            f32::from(cache.lab.background_input.volume_percent.min(100)) / 100.0,
+            signal.volume(
+                cache.audio.speaker_enabled,
+                cache.audio.speaker_volume,
+                cache.lab.background_input.volume_percent,
+            )?,
         )
     };
     let device = crate::audio::resolve_output_device(&speaker_device, &None).map_err(|_| {
@@ -294,8 +318,9 @@ pub(crate) fn fire_session_cue(app: &AppHandle, session_id: u64, cue: SessionCue
             // Конечный выход проверяется до чтения файла и открытия
             // устройства: конфликт с виртуальным микрофоном или
             // недоступность не должны доходить до звука.
-            let output = match resolve_cue_output(&app) {
+            let output = match resolve_cue_output(&app, LocalSignal::BackgroundInput) {
                 Ok(output) => output,
+                Err(LocalCueError::SpeakerDisabled) => return,
                 Err(failure) => {
                     publish_cue_failure(&app, session_id, &playback, failure, generation, &stop);
                     return;
@@ -377,6 +402,21 @@ fn publish_cue_failure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_signals_follow_speakers_and_only_background_uses_cue_gain() {
+        use LocalSignal::*;
+        for signal in [BackgroundInput, TurnTakingPreview] {
+            assert!(matches!(
+                signal.volume(false, 80, 50),
+                Err(LocalCueError::SpeakerDisabled)
+            ));
+            assert_eq!(signal.volume(true, 0, 100).unwrap(), 0.0);
+        }
+        assert_eq!(BackgroundInput.volume(true, 60, 50).unwrap(), 0.3);
+        assert_eq!(TurnTakingPreview.volume(true, 60, 0).unwrap(), 0.6);
+    }
+
     use std::path::PathBuf;
 
     #[test]

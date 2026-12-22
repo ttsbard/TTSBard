@@ -3475,8 +3475,8 @@ impl SettingsManager {
 
     // ========== Lab Settings (TASK-130) ==========
 
-    /// Update the whole Lab section atomically. Future Lab experiments keep
-    /// using this whole-section setter or add narrower ones beside it.
+    /// Seed the entire Lab section atomically in tests.
+    #[cfg(test)]
     pub fn set_lab_settings(&self, settings: crate::config::LabSettings) -> Result<()> {
         self.update_settings_atomically(move |app_settings| {
             app_settings.lab = settings.sanitized();

@@ -318,6 +318,16 @@ pub struct CaptureController {
 
 static CONTROLLER: OnceLock<Arc<CaptureController>> = OnceLock::new();
 
+/// The transition mutex, exposed for the hotkey recording lifecycle
+/// (ROADMAP-154): `prepare_hotkey_recording` publishes its session and
+/// re-checks `is_active` under this lock, and [`arm_for_target`] checks
+/// `recording_active` under it — so a capture cannot arm into a prepared
+/// recording and a recording cannot be prepared over an armed capture, in
+/// either order.
+pub(crate) fn recording_exclusion_lock() -> parking_lot::MutexGuard<'static, ()> {
+    controller().transition.lock()
+}
+
 fn controller() -> &'static Arc<CaptureController> {
     CONTROLLER.get_or_init(|| {
         Arc::new(CaptureController {
@@ -416,13 +426,6 @@ pub fn arm_for_target(
     target_hwnd: isize,
     start: CaptureStart,
 ) -> Result<u64, String> {
-    // ROADMAP-151: a recording session and a no-focus capture session never
-    // own the keyboard at the same time — starting one while the other runs
-    // is rejected. The recorder rejects a start over an active capture in
-    // turn, so the exclusion holds in both directions.
-    if crate::hotkey_recorder::runtime::recording_active() {
-        return Err("hotkey_recording_active".to_string());
-    }
     if !platform::is_external_target(target_hwnd) {
         return Err("no_focus_capture_target_invalid".to_string());
     }
@@ -434,6 +437,15 @@ pub fn arm_for_target(
         return Err("no_focus_capture_state_unavailable".into());
     }
     let _transition = controller.transition.lock();
+    // ROADMAP-154: a recording session and a no-focus capture session never
+    // own the keyboard at the same time — starting one while the other runs
+    // is rejected, in both directions. The check runs under the transition
+    // lock, the same lock the recording's prepare publishes its session
+    // under, so a prepare cannot slip a session past this arm and this arm
+    // cannot slip a session past a prepare's final check.
+    if crate::hotkey_sessions::recording_active() {
+        return Err("hotkey_recording_active".to_string());
+    }
     let app_state = app_handle.state::<crate::state::AppState>();
     *app_state.previous_foreground_hwnd.lock() = Some(target_hwnd);
     let cancel_binding = app_state.settings_cache.read().hotkeys.no_focus_capture.clone();

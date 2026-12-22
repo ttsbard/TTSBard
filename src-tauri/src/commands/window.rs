@@ -1,16 +1,18 @@
 use crate::config::{
-    CompactView, EditorHotkeySettings, Hotkey, HotkeySettings, SettingsManager, Theme,
-    WindowsManager,
+    is_main_window_local_action, same_combination, validate_new_assignment, AssignmentRejection,
+    AssignmentScope, ConflictOwner, ConflictView, CompactView, EditorHotkeySettings, Hotkey,
+    HotkeySettings, SettingsManager, Theme, WindowsManager,
 };
 use crate::playback_window::update_playback_appearance;
 use crate::soundpanel::intercept::InterceptSettings;
 use crate::soundpanel_window::update_soundpanel_appearance;
 use crate::state::AppState;
 use tauri::{AppHandle, Manager, State};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use tracing::{debug, info, trace, warn};
 
 /// Russian conflict label for a global/main-window-local hotkey name.
-fn global_hotkey_label(name: &str) -> &'static str {
+pub(crate) fn global_hotkey_label(name: &str) -> &'static str {
     match name {
         "main_window" => "главного окна",
         "sound_panel" => "звуковой панели",
@@ -34,7 +36,7 @@ fn global_hotkey_label(name: &str) -> &'static str {
 /// path `soundpanel::intercept::save`/`load` own — so the check sees exactly
 /// what is stored on disk. When the sound panel state is unavailable the
 /// check degrades to an empty configuration, which simply finds no conflict.
-fn load_intercept_settings(app_handle: &AppHandle) -> InterceptSettings {
+pub(crate) fn load_intercept_settings(app_handle: &AppHandle) -> InterceptSettings {
     let Some(state) = app_handle.try_state::<crate::soundpanel::SoundPanelState>() else {
         return InterceptSettings::default();
     };
@@ -49,18 +51,12 @@ fn load_intercept_settings(app_handle: &AppHandle) -> InterceptSettings {
 /// Validate a global/main-window-local binding against every *enabled* other
 /// hotkey. Returns a user-facing conflict message.
 ///
-/// For the hotkey-to-hotkey rules disabled hotkeys are not occupied, so a
-/// disabled binding never blocks them. This function must be called for the
-/// binding as it will be stored (including its `enabled` value).
-///
-/// ROADMAP-140: the NumPad intersection with saved intercept bindings is
-/// checked *before* the enabled guard, by the saved key code alone. The
-/// outcome must not depend on the editing order: a saved intercept binding
-/// blocks even a disabled global NumPad save, exactly as a saved global
-/// NumPad (enabled or not) blocks an intercept save on the other side. Only
-/// an empty key passes the intercept side — it has no code to intersect.
-/// The per-binding switch command keeps disabling working as the way out of
-/// an existing conflict by running this validation only when enabling.
+/// ROADMAP-154: the production save/enable paths moved to
+/// [`contract_conflict_error`] (any candidate scope through
+/// `find_contract_conflicts`); this helper stays `#[cfg(test)]` as the
+/// regression reference for the pre-154 global semantics and as the oracle of
+/// the NumPad coordination proof below.
+#[cfg(test)]
 fn global_hotkey_conflict(
     settings: &HotkeySettings,
     intercept: &InterceptSettings,
@@ -100,6 +96,12 @@ fn global_hotkey_conflict(
 /// their enabled guard; the per-binding switch command must run it only
 /// when enabling, keeping the switch available as the way out of an
 /// existing conflict.
+///
+/// ROADMAP-154: the production save/enable paths moved to
+/// [`contract_conflict_error`] (which covers the same intersection for any
+/// candidate scope through `find_contract_conflicts`); these helpers stay
+/// as the regression reference for the pre-154 editor semantics.
+#[cfg(test)]
 fn editor_numpad_intercept_conflict(
     intercept: &InterceptSettings,
     candidate: &Hotkey,
@@ -116,6 +118,11 @@ fn editor_numpad_intercept_conflict(
 /// checked first, before the enabled guard — see
 /// [`editor_numpad_intercept_conflict`] for the rule; the per-binding switch
 /// command gates the call itself on the enable direction.
+///
+/// ROADMAP-154: production save/enable paths moved to
+/// [`contract_conflict_error`]; kept `#[cfg(test)]` as the regression
+/// reference for the pre-154 editor semantics.
+#[cfg(test)]
 fn editor_hotkey_conflict(
     settings: &HotkeySettings,
     intercept: &InterceptSettings,
@@ -165,32 +172,23 @@ fn editor_hotkey_conflict(
 /// forwards every registration to the UI thread and blocks on its completion,
 /// while the synchronous `set_intercept_binding` command can be waiting for
 /// this very lock on the UI thread; a registrar call inside the section would
-/// close a lock ↔ UI-thread cycle. Persist inside the section, register
-/// outside it: OS work happens after the guard is dropped, as in
-/// [`set_hotkey_binding_enabled`] and [`restore_global_hotkey`].
-pub(crate) fn coordinated_hotkey_section<L, V, W, T>(
+/// close a lock ↔ UI-thread cycle. Persist and register happen in separate
+/// phases of the save transaction below: all OS work runs after the guard is
+/// dropped.
+pub(crate) fn coordinated_hotkey_section<S, L, V, W, T>(
     load: L,
     validate: V,
     write: W,
 ) -> Result<T, String>
 where
-    L: FnOnce() -> Result<HotkeySettings, String>,
-    V: FnOnce(&HotkeySettings) -> Result<(), String>,
-    W: FnOnce(&HotkeySettings) -> Result<T, String>,
+    L: FnOnce() -> Result<S, String>,
+    V: FnOnce(&S) -> Result<(), String>,
+    W: FnOnce(&S) -> Result<T, String>,
 {
     let _guard = crate::soundpanel::intercept::lock_numpad_coordination();
     let settings = load()?;
     validate(&settings)?;
     write(&settings)
-}
-
-/// Whether a per-binding switch request actually changes the stored flag.
-///
-/// A same-state request is a successful no-op: re-applying it would only
-/// re-register (or release) an unchanged shortcut and could disturb unrelated
-/// registrations.
-fn hotkey_toggle_changes_state(current_enabled: bool, requested_enabled: bool) -> bool {
-    current_enabled != requested_enabled
 }
 
 /// Candidate of a per-binding switch, derived from the *fresh* stored record
@@ -217,6 +215,167 @@ fn switch_candidate_from_stored(
     let mut candidate = stored.clone();
     candidate.enabled = enabled;
     Ok(Some(candidate))
+}
+
+// ═══════════ ROADMAP-154: контрактная валидация сохранений горячих клавиш ═══════════
+//
+// Чистые валидаторы контракта (`config::hotkeys`: `validate_new_assignment` —
+// таблица раздела 2, `HotkeySettings::find_contract_conflicts` — конфликты
+// раздела 4) подключаются к командам сохранения, сброса и включения всех
+// областей. Ошибки несут стабильный код для UI: `<code>|<русский текст>`;
+// фронтенд разделяет строку по первому `|`, показывая текст как раньше.
+
+/// Стабильный код отказа раздела 2 для UI (см. `.work/ai/154/08.md`).
+fn assignment_rejection_code(rejection: AssignmentRejection) -> &'static str {
+    match rejection {
+        AssignmentRejection::UnknownKey => "hotkey_reject_unknown_key",
+        AssignmentRejection::NumLockForbidden => "hotkey_reject_numlock",
+        AssignmentRejection::BareF12Global => "hotkey_reject_bare_f12",
+        AssignmentRejection::TypingKeyNeedsModifier => "hotkey_reject_typing_needs_modifier",
+        AssignmentRejection::BareFunctionKey => "hotkey_reject_bare_function_key",
+    }
+}
+
+/// Отказ раздела 2 как ошибка команды с кодом.
+fn assignment_rejection_error(rejection: AssignmentRejection, key: &str) -> String {
+    format!(
+        "{}|{}",
+        assignment_rejection_code(rejection),
+        rejection.message(key)
+    )
+}
+
+/// Проверка НОВОГО назначения по разделу 2 (ROADMAP-154).
+///
+/// Комбинация, уже хранящаяся в этом слоте, — legacy: она проходит без новых
+/// правил (контракт §5 «Сохранить прежние назначения … После замены или
+/// очистки применять новые правила»), включая неизвестные имена и одиночные
+/// F-клавиши. Очистка пустым ключом всегда допустима. Правила применяются
+/// независимо от `enabled` («проверять … в том числе при записи выключенной
+/// команды»). Неблокирующие предупреждения (F12, одиночная глобальная клавиша)
+/// пишутся в журнал — отдельного канала для UI у команд `Result<(), String>`
+/// пока нет.
+fn assignment_validation_error(
+    scope: AssignmentScope,
+    candidate: &Hotkey,
+    stored: Option<&Hotkey>,
+    action: &str,
+) -> Option<String> {
+    if stored.is_some_and(|stored| same_combination(stored, candidate)) {
+        return None;
+    }
+    match validate_new_assignment(scope, candidate) {
+        Err(rejection) => Some(assignment_rejection_error(rejection, &candidate.key)),
+        Ok(warnings) => {
+            for warning in warnings {
+                warn!(
+                    action,
+                    warning = warning.message(),
+                    "New hotkey assignment carries a non-blocking warning"
+                );
+            }
+            None
+        }
+    }
+}
+
+/// Свежий снимок координированной секции сохранения хоткея (ROADMAP-154):
+/// секция хоткеев плюс данные конфликта из другого хранилища того же
+/// `settings.json` — выходная клавиша виртуального PTT, когда секция PTT
+/// включена и клавиша назначена (выключенный PTT не синтезирует ввод,
+/// сочетание не занято и перепроверяется при включении).
+struct HotkeySaveSnapshot {
+    hotkeys: HotkeySettings,
+    ptt_output: Option<Hotkey>,
+}
+
+impl HotkeySaveSnapshot {
+    fn load(manager: &SettingsManager) -> Result<Self, String> {
+        let settings = manager
+            .load()
+            .map_err(|e| format!("Failed to load settings: {}", e))?;
+        let ptt = &settings.lab.virtual_ptt;
+        Ok(Self {
+            ptt_output: (ptt.enabled && !ptt.hotkey.key.is_empty()).then(|| ptt.hotkey.clone()),
+            hotkeys: settings.hotkeys,
+        })
+    }
+}
+
+/// Конфликты раздела 4 для кандидата (глобального/локального или
+/// редакторского) как ошибка команды с кодом и владельцем: действие и раздел
+/// называются в тексте, раздел — в коде. `None` — конфликтов нет; пустой
+/// ключ (очистка) ни с чем не пересекается.
+fn contract_conflict_error(
+    snapshot: &HotkeySaveSnapshot,
+    intercept: &InterceptSettings,
+    skip_global: Option<&str>,
+    skip_editor: Option<&str>,
+    candidate: &Hotkey,
+) -> Option<String> {
+    let intercept_keys: Vec<&str> = intercept
+        .bindings
+        .iter()
+        .map(|binding| binding.key.as_str())
+        .collect();
+    let conflicts = snapshot.hotkeys.find_contract_conflicts(
+        candidate,
+        ConflictView {
+            skip_global,
+            skip_editor,
+            intercept_keys: &intercept_keys,
+            ptt_output: snapshot.ptt_output.as_ref(),
+        },
+    );
+    if let Some(owner) = conflicts.combination {
+        return Some(match owner {
+            ConflictOwner::Global(name) => format!(
+                "hotkey_conflict_global|Этот хоткей уже используется для {}",
+                global_hotkey_label(name)
+            ),
+            ConflictOwner::Editor(id) => format!(
+                "hotkey_conflict_editor|Этот хоткей уже используется для действия редактора ({})",
+                EditorHotkeySettings::action_label(id)
+            ),
+        });
+    }
+    if let Some(key) = conflicts.intercept_key {
+        let message = intercept
+            .bindings
+            .iter()
+            .find(|binding| binding.key == key)
+            .map(|binding| {
+                crate::soundpanel::intercept::numpad_intercept_conflict_message(candidate, binding)
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "Клавиша {} уже назначена в разделе «Перехват клавиш»",
+                    candidate.format_display()
+                )
+            });
+        return Some(format!("hotkey_conflict_intercept|{message}"));
+    }
+    if conflicts.ptt_output {
+        return Some(format!(
+            "hotkey_conflict_ptt|{}",
+            crate::config::ptt_output_conflict_message()
+        ));
+    }
+    None
+}
+
+/// Канонический дефолт глобального/локального слота — та же таблица, которую
+/// persist-ит `SettingsManager::reset_hotkey_to_default` ([`HotkeySettings::default`]).
+fn global_hotkey_default(name: &str) -> Option<Hotkey> {
+    HotkeySettings::default().get_global_by_name(name).cloned()
+}
+
+/// Канонический дефолт редакторского действия — та же таблица, которую
+/// persist-ит `SettingsManager::reset_editor_hotkey` ([`EditorHotkeySettings::default`]).
+fn editor_hotkey_default(action_id: &str) -> Option<Hotkey> {
+    EditorHotkeySettings::default()
+        .get_by_id(action_id)
+        .cloned()
 }
 
 /// Тестируемое ядро `return_to_previous_window`.
@@ -720,29 +879,17 @@ pub async fn get_hotkey_settings(
 
 /// Enable or disable a single global/main-window-local hotkey.
 ///
-/// The assigned combination is preserved. Enabling re-checks conflicts against
-/// enabled hotkeys only; disabling unregisters the shortcut (for OCR the
-/// `OcrService` owner is asked to release it while keeping OCR itself enabled).
-/// Only the switched binding is touched: other global registrations keep
-/// working.
-///
-/// The NumPad-coordinated section re-loads a fresh snapshot under the shared
-/// lock and commits the conflict check and the persisted switch atomically —
-/// so a concurrent intercept save can never slip between the check and the
-/// persisted write. The switched candidate is re-derived from that fresh
-/// snapshot ([`switch_candidate_from_stored`]) instead of the pre-section
-/// one: a concurrent `set_hotkey` that re-assigned the combination while this
-/// command waited for the lock is validated, persisted and registered under
-/// its own combination, and a record that already carries the requested flag
-/// is a success no-op. The OS registration itself deliberately happens
-/// *outside* the section (review 009 deadlock fix): the Windows
-/// global-shortcut plugin forwards registration to the UI thread and blocks
-/// on its completion, while the synchronous `set_intercept_binding` command
-/// can be waiting for this very lock on the UI thread — a registrar call
-/// inside the section would close a lock ↔ UI-thread cycle. The persisted
-/// switch therefore lands first, and a runtime change that Windows rejects is
-/// rolled back with [`rollback_hotkey_enabled_switch`], so the stored flag
-/// never keeps claiming a registration that does not exist.
+/// ROADMAP-154 §4 transaction under `lock_hotkey_operations`: the candidate
+/// ([`switch_candidate_from_stored`], so a record that already carries the
+/// requested flag is a success no-op) is conflict-checked when enabling in
+/// one coordinated section, the runtime then moves through the owner —
+/// `set_global_binding_runtime_state` for this module's bindings, the OCR
+/// rebind/register/unregister seams for `ocr_capture` — and the persisted
+/// switch lands in a second coordinated section that re-checks the §4
+/// conflicts on a fresh snapshot. A refused persist rolls the runtime change
+/// back. Local, empty and disabled candidates register nothing; unrelated
+/// registrations are never touched. Enabling never re-applies the §2 rules:
+/// the combination does not change here (contract §5).
 #[tauri::command]
 pub async fn set_hotkey_binding_enabled(
     name: String,
@@ -750,123 +897,146 @@ pub async fn set_hotkey_binding_enabled(
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let settings = settings_manager
-        .load()
-        .map_err(|e| format!("Failed to load settings: {}", e))?;
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
 
-    let current = settings
-        .hotkeys
-        .get_global_by_name(&name)
-        .ok_or_else(|| format!("Invalid hotkey name: {}", name))?
-        .clone();
-
-    if !hotkey_toggle_changes_state(current.enabled, enabled) {
-        debug!(
-            hotkey = %name,
-            enabled,
-            "Hotkey switch already reflects the requested state"
-        );
-        return Ok(());
-    }
-
-    // Conflicts are validated only when enabling. Switching a binding off
-    // registers nothing and must stay available as the way out of an existing
-    // NumPad/intercept intersection (ROADMAP-140); before the intercept check
-    // existed, the enabled guard short-circuited every check on disable, so
-    // gating here also preserves that behavior verbatim.
-    //
-    // The section persists the switch only: the runtime work for both the OCR
-    // and the non-OCR bindings happens after the lock is released (deadlock
-    // fix, see the command doc). The persisted NumPad assignment still blocks
-    // a concurrent intercept save on the same code — the intercept side
-    // checks the stored bindings regardless of any `enabled` flag.
-    //
-    // The candidate is re-derived from the fresh snapshot inside the section,
-    // so a concurrent re-assignment that landed while this command waited for
-    // the lock is validated, persisted and registered under its own
-    // combination — never under the stale pre-section one.
-    let is_ocr = name == "ocr_capture";
-    let mgr = settings_manager.inner().clone();
+    let manager = settings_manager.inner().clone();
     let handle = app_handle.clone();
-    let coordinated_name = name.clone();
-    let updated: Option<Hotkey> = tauri::async_runtime::spawn_blocking(move || {
+    let validate_name = name.clone();
+    let candidate: Option<Hotkey> = tauri::async_runtime::spawn_blocking(move || {
         coordinated_hotkey_section(
-            || {
-                mgr.load()
-                    .map(|s| s.hotkeys)
-                    .map_err(|e| format!("Failed to load settings: {}", e))
-            },
-            |hotkeys| {
-                let candidate = switch_candidate_from_stored(
-                    hotkeys.get_global_by_name(&coordinated_name),
-                    &coordinated_name,
-                    enabled,
-                )?;
-                let Some(candidate) = candidate else {
+            || HotkeySaveSnapshot::load(&manager),
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .get_global_by_name(&validate_name)
+                    .ok_or_else(|| format!("Invalid hotkey name: {validate_name}"))?;
+                let Some(candidate) =
+                    switch_candidate_from_stored(Some(stored), &validate_name, enabled)?
+                else {
                     return Ok(());
                 };
+                // Disabling stays available as the way out of an existing
+                // conflict (ROADMAP-140): only the enable direction
+                // conflict-checks.
                 if !enabled {
                     return Ok(());
                 }
                 let intercept = load_intercept_settings(&handle);
-                global_hotkey_conflict(hotkeys, &intercept, &coordinated_name, &candidate)
-                    .map_or(Ok(()), Err)
+                contract_conflict_error(
+                    snapshot,
+                    &intercept,
+                    Some(&validate_name),
+                    None,
+                    &candidate,
+                )
+                .map_or(Ok(()), Err)
             },
-            |hotkeys| {
-                let candidate = switch_candidate_from_stored(
-                    hotkeys.get_global_by_name(&coordinated_name),
-                    &coordinated_name,
-                    enabled,
-                )?;
-                match candidate {
-                    Some(candidate) => {
-                        mgr.set_hotkey_enabled_flag(&coordinated_name, enabled)
-                            .map_err(|error| {
-                                format!("Failed to persist hotkey state: {}", error)
-                            })?;
-                        Ok(Some(candidate))
-                    }
-                    None => Ok(None),
-                }
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .get_global_by_name(&validate_name)
+                    .ok_or_else(|| format!("Invalid hotkey name: {validate_name}"))?;
+                switch_candidate_from_stored(Some(stored), &validate_name, enabled)
             },
         )
     })
     .await
     .map_err(|e| format!("blocking task panicked: {}", e))??;
 
-    // A concurrent save already switched this binding to the requested state:
-    // nothing to validate, persist or register — and that save has already
-    // announced its own change.
-    let Some(updated) = updated else {
+    let Some(candidate) = candidate else {
+        debug!(
+            hotkey = %name,
+            enabled,
+            "Hotkey switch already reflects the requested state"
+        );
         return Ok(());
     };
 
-    if is_ocr {
-        apply_ocr_capture_binding_toggle(&name, &updated, settings_manager.inner(), &app_handle)
-            .await?;
-    } else if let Err(runtime_error) =
-        apply_global_binding_runtime_change(&name, &updated, &app_handle)
-    {
-        // The switch is already persisted, so the failure must flip it back,
-        // guarded by [`rollback_hotkey_enabled_switch`]: only this
-        // transaction's own commit is undone, never a newer save.
-        let mgr = settings_manager.inner().clone();
-        let rollback_name = name.clone();
-        let committed = updated.clone();
-        let rollback = tauri::async_runtime::spawn_blocking(move || {
-            rollback_hotkey_enabled_switch(&mgr, &rollback_name, &committed, !enabled)
-        })
-        .await
-        .map_err(|e| format!("blocking task panicked: {}", e))
-        .and_then(|inner| inner);
-        let direction = if enabled { "register" } else { "release" };
-        let stays = if enabled { "off" } else { "on" };
-        return Err(match rollback {
-            Ok(()) => format!("Failed to {direction} the shortcut: {runtime_error}; the hotkey stays {stays}"),
-            Err(rollback_error) => format!(
-                "Failed to {direction} the shortcut: {runtime_error}; restoring the persisted switch failed: {rollback_error}"
-            ),
-        });
+    // The runtime step runs before the persisted switch and outside the
+    // coordinated section (review 009). Against the candidate record itself:
+    // a toggle only moves the flag, the combination is the same on both sides.
+    let app_state = app_handle
+        .try_state::<AppState>()
+        .ok_or_else(|| "Application state is unavailable".to_string())?
+        .inner()
+        .clone();
+    let change = if name == "ocr_capture" {
+        apply_ocr_binding_toggle(&app_handle, &app_state, &candidate, enabled).await?
+    } else {
+        apply_module_binding_change(
+            &ProductionModuleRegistrar {
+                app_handle: &app_handle,
+                app_state: &app_state,
+            },
+            &name,
+            &candidate,
+            &candidate,
+        )?
+    };
+
+    let manager = settings_manager.inner().clone();
+    let handle = app_handle.clone();
+    let persist_name = name.clone();
+    let persisted: Result<(), String> = tauri::async_runtime::spawn_blocking(move || {
+        coordinated_hotkey_section(
+            || HotkeySaveSnapshot::load(&manager),
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .get_global_by_name(&persist_name)
+                    .ok_or_else(|| format!("Invalid hotkey name: {persist_name}"))?;
+                let Some(candidate) =
+                    switch_candidate_from_stored(Some(stored), &persist_name, enabled)?
+                else {
+                    return Ok(());
+                };
+                if !enabled {
+                    return Ok(());
+                }
+                let intercept = load_intercept_settings(&handle);
+                contract_conflict_error(snapshot, &intercept, Some(&persist_name), None, &candidate)
+                    .map_or(Ok(()), Err)
+            },
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .get_global_by_name(&persist_name)
+                    .ok_or_else(|| format!("Invalid hotkey name: {persist_name}"))?;
+                if switch_candidate_from_stored(Some(stored), &persist_name, enabled)?.is_none() {
+                    return Ok(());
+                }
+                manager
+                    .set_hotkey_enabled_flag(&persist_name, enabled)
+                    .map_err(|error| format!("Failed to persist hotkey state: {error}"))
+            },
+        )
+    })
+    .await
+    .map_err(|e| format!("blocking task panicked: {}", e))
+    .and_then(|inner| inner);
+
+    if let Err(persist_error) = persisted {
+        // The disable direction derives its candidate with the flag already
+        // off; the rollback restores the live registration, so it must carry
+        // the enabled record.
+        let mut restored = candidate.clone();
+        restored.enabled = true;
+        let rollback = if name == "ocr_capture" {
+            rollback_ocr_binding_change(&app_handle, &app_state, &restored, &candidate, &change)
+                .await
+        } else {
+            rollback_module_binding_change(
+                &ProductionModuleRegistrar {
+                    app_handle: &app_handle,
+                    app_state: &app_state,
+                },
+                &name,
+                &restored,
+                &candidate,
+                &change,
+            )
+        };
+        return Err(combine_with_rollback(persist_error, rollback));
     }
 
     super::emit_settings_changed(&app_handle);
@@ -874,276 +1044,482 @@ pub async fn set_hotkey_binding_enabled(
     Ok(())
 }
 
-/// Apply the OS registration side of a per-binding switch, outside any
-/// NumPad-coordinated section.
-///
-/// The coordinated section has already persisted the switch when this runs
-/// (see [`set_hotkey_binding_enabled`]); this only registers or releases the
-/// one shortcut, never touching other registrations, including the OCR-owned
-/// capture shortcut. A failure here is compensated by
-/// [`rollback_hotkey_enabled_switch`], which restores the persisted switch —
-/// this function itself leaves the runtime state to the plugin's ownership
-/// rules ([`crate::hotkeys::set_global_binding_runtime_state`]).
-fn apply_global_binding_runtime_change(
+// ═══════════ ROADMAP-154: транзакция сохранения глобальной привязки (§4) ═══════════
+//
+// `set_hotkey` / `reset_hotkey_to_default` / `set_hotkey_binding_enabled`
+// выполняются как одна транзакция под `lock_hotkey_operations`: валидация
+// (§2 и §4) в coordinated-секции → регистрация активного кандидата до записи
+// профиля → persist с повторной проверкой §4 на свежем снимке → при отказе
+// откат только что созданных изменений runtime. Независимые привязки не
+// затрагиваются (никаких полных перерегистраций), sync-локи не держатся
+// через await и вызовы OS (review 009): все шаги с OS идут вне
+// coordinated-секций.
+
+/// What the runtime step of a transaction actually changed, so a refused
+/// persist undoes exactly that and nothing else.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct GlobalRuntimeChange {
+    /// The candidate's combination was newly registered by this transaction.
+    registered_candidate: bool,
+    /// The previous registration was released by this transaction.
+    released_previous: bool,
+}
+
+/// OS registrar seam of this module's bindings: production delegates to
+/// `crate::hotkeys::set_global_binding_runtime_state`, tests script the
+/// outcomes and record the step order.
+trait ModuleBindingRegistrar {
+    /// Whether another in-app owner (for example `OcrService`) holds the
+    /// registration of `hotkey`.
+    fn foreign_ownership(&self, name: &str, hotkey: &Hotkey) -> bool;
+    /// `Ok(changed)` — the registration moved or needed no move; `Err` —
+    /// the OS or a foreign owner refused.
+    fn set_runtime_state(&self, name: &str, hotkey: &Hotkey, enabled: bool)
+        -> Result<bool, String>;
+}
+
+struct ProductionModuleRegistrar<'a> {
+    app_handle: &'a AppHandle,
+    app_state: &'a AppState,
+}
+
+impl ModuleBindingRegistrar for ProductionModuleRegistrar<'_> {
+    fn foreign_ownership(&self, _name: &str, hotkey: &Hotkey) -> bool {
+        hotkey.to_shortcut().is_ok_and(|shortcut| {
+            crate::hotkeys::shortcut_ownership(
+                self.app_handle.global_shortcut().is_registered(shortcut),
+                crate::hotkeys::is_tracked_shortcut(shortcut),
+            ) == crate::hotkeys::ShortcutOwnership::Foreign
+        })
+    }
+
+    fn set_runtime_state(
+        &self,
+        name: &str,
+        hotkey: &Hotkey,
+        enabled: bool,
+    ) -> Result<bool, String> {
+        crate::hotkeys::set_global_binding_runtime_state(
+            self.app_handle,
+            self.app_state,
+            name,
+            hotkey,
+            enabled,
+        )
+    }
+}
+
+/// Whether an active candidate of `name` reaches the OS at all: disabled and
+/// empty candidates register nothing, main-window-local names are never
+/// OS-registered.
+fn module_binding_registers(name: &str, candidate: &Hotkey) -> bool {
+    candidate.enabled && !candidate.key.is_empty() && crate::hotkeys::os_registered_binding(name)
+}
+
+/// Release the registration `hotkey` holds through this module. A legacy
+/// unparseable key can never have been registered, so it releases nothing —
+/// disabling stays available for old profiles.
+fn release_module_binding(
+    registrar: &dyn ModuleBindingRegistrar,
     name: &str,
-    updated: &Hotkey,
-    app_handle: &AppHandle,
+    hotkey: &Hotkey,
+) -> Result<bool, String> {
+    if hotkey.to_shortcut().is_err() {
+        return Ok(false);
+    }
+    registrar.set_runtime_state(name, hotkey, false)
+}
+
+/// Runtime half of a global save: register the active candidate first (§4:
+/// before the profile write), then release the replaced registration. A
+/// foreign in-app registration refuses the save before anything moves; a
+/// Windows refusal of the new combination fails the save and leaves the
+/// previous registration and profile untouched — the «Недоступно» state is
+/// only for bindings stored earlier (startup/restore) and is surfaced by
+/// `get_hotkey_status`. A failed release of the previous registration rolls
+/// the new registration back instead of holding both combinations.
+fn apply_module_binding_change(
+    registrar: &dyn ModuleBindingRegistrar,
+    name: &str,
+    previous: &Hotkey,
+    candidate: &Hotkey,
+) -> Result<GlobalRuntimeChange, String> {
+    let mut change = GlobalRuntimeChange::default();
+    let candidate_registers = module_binding_registers(name, candidate);
+    if candidate_registers && registrar.foreign_ownership(name, candidate) {
+        return Err("Этот хоткей уже занят другим компонентом приложения".to_string());
+    }
+    if candidate_registers {
+        change.registered_candidate = registrar.set_runtime_state(name, candidate, true)?;
+    }
+    if !candidate_registers || !same_combination(previous, candidate) {
+        match release_module_binding(registrar, name, previous) {
+            Ok(changed) => change.released_previous = changed,
+            Err(release_error) => {
+                let rollback =
+                    rollback_module_binding_change(registrar, name, previous, candidate, &change);
+                return Err(combine_with_rollback(release_error, rollback));
+            }
+        }
+    }
+    Ok(change)
+}
+
+/// Undo a recorded runtime change: release the just-registered candidate,
+/// bring the released registration back. Order matters — the candidate is
+/// released before the previous one is restored.
+fn rollback_module_binding_change(
+    registrar: &dyn ModuleBindingRegistrar,
+    name: &str,
+    restored: &Hotkey,
+    released: &Hotkey,
+    change: &GlobalRuntimeChange,
 ) -> Result<(), String> {
+    if change.registered_candidate {
+        registrar.set_runtime_state(name, released, false)?;
+    }
+    if change.released_previous && restored.to_shortcut().is_ok() {
+        registrar.set_runtime_state(name, restored, restored.enabled)?;
+    }
+    Ok(())
+}
+
+/// Runtime half of an `ocr_capture` save: the `OcrService` owner performs the
+/// transition through its own seams. An active candidate rebinds
+/// (register-new-first, release-old-after inside the owner), a disabled or
+/// empty candidate releases; an inactive runtime holds nothing to move. The
+/// owner's errors propagate, so a refused rebind fails the save with the
+/// previous binding kept. When the owner already holds exactly this
+/// combination, nothing moves — a registration this transaction did not
+/// create must not be released by its rollback.
+async fn apply_ocr_binding_change(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    _previous: &Hotkey,
+    candidate: &Hotkey,
+) -> Result<GlobalRuntimeChange, String> {
+    let mut change = GlobalRuntimeChange::default();
+    if !app_state.ocr.is_runtime_active() {
+        return Ok(change);
+    }
+    if candidate.enabled
+        && !candidate.key.is_empty()
+        && app_state
+            .ocr
+            .registered_hotkey()
+            .as_ref()
+            .is_some_and(|held| same_combination(held, candidate))
+    {
+        return Ok(change);
+    }
+    if candidate.enabled && !candidate.key.is_empty() {
+        crate::commands::ocr::rebind_ocr_capture_hotkey(app_handle, app_state, candidate).await?;
+        change.registered_candidate = true;
+        change.released_previous = true;
+    } else {
+        crate::commands::ocr::unregister_ocr_capture_while_running(app_handle, app_state).await?;
+        change.released_previous = true;
+    }
+    Ok(change)
+}
+
+/// Runtime half of the `ocr_capture` per-binding toggle: register through the
+/// owner when enabling (bringing the runtime up is part of enabling a hotkey
+/// of an otherwise enabled OCR), release when disabling. An empty combination
+/// registers nothing on enable; a combination the owner already holds is a
+/// no-op the rollback must not release.
+async fn apply_ocr_binding_toggle(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    candidate: &Hotkey,
+    enabled: bool,
+) -> Result<GlobalRuntimeChange, String> {
+    let mut change = GlobalRuntimeChange::default();
+    if !enabled {
+        if app_state.ocr.is_runtime_active() {
+            crate::commands::ocr::unregister_ocr_capture_while_running(app_handle, app_state)
+                .await?;
+            change.released_previous = true;
+        }
+        return Ok(change);
+    }
+    if candidate.key.is_empty() {
+        return Ok(change);
+    }
+    if app_state.ocr.is_runtime_active() {
+        let owner_holds_candidate = app_state
+            .ocr
+            .registered_hotkey()
+            .as_ref()
+            .is_some_and(|held| same_combination(held, candidate));
+        if !owner_holds_candidate {
+            crate::commands::ocr::register_ocr_capture_while_running(
+                app_handle, app_state, candidate,
+            )
+            .await?;
+            change.registered_candidate = true;
+        }
+    } else {
+        let ocr_enabled = app_state.ocr.settings.read().await.enabled;
+        if ocr_enabled {
+            crate::commands::ocr::start_ocr_runtime(app_handle, app_state, candidate).await;
+            change.registered_candidate = true;
+        }
+    }
+    Ok(change)
+}
+
+/// Undo a recorded OCR runtime change through the owner: a rebind is undone
+/// by rebinding the restored value, a release by registering the restored
+/// binding back. `registered_candidate` is only set when this transaction
+/// actually created the registration, so the same-combination branch here
+/// releases exactly what the transaction brought up.
+async fn rollback_ocr_binding_change(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    restored: &Hotkey,
+    released: &Hotkey,
+    change: &GlobalRuntimeChange,
+) -> Result<(), String> {
+    if !app_state.ocr.is_runtime_active() {
+        return Ok(());
+    }
+    if change.registered_candidate {
+        if same_combination(restored, released) || restored.key.is_empty() || !restored.enabled {
+            crate::commands::ocr::unregister_ocr_capture_while_running(app_handle, app_state)
+                .await?;
+        } else {
+            crate::commands::ocr::rebind_ocr_capture_hotkey(app_handle, app_state, restored)
+                .await?;
+        }
+    } else if change.released_previous && restored.enabled && !restored.key.is_empty() {
+        crate::commands::ocr::register_ocr_capture_while_running(app_handle, app_state, restored)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Dispatch the runtime half of a save to the binding's owner.
+async fn apply_global_binding_change(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    name: &str,
+    previous: &Hotkey,
+    candidate: &Hotkey,
+) -> Result<GlobalRuntimeChange, String> {
+    if name == "ocr_capture" {
+        apply_ocr_binding_change(app_handle, app_state, previous, candidate).await
+    } else {
+        apply_module_binding_change(
+            &ProductionModuleRegistrar {
+                app_handle,
+                app_state,
+            },
+            name,
+            previous,
+            candidate,
+        )
+    }
+}
+
+/// Dispatch the rollback to the binding's owner.
+async fn rollback_global_binding_change(
+    app_handle: &AppHandle,
+    app_state: &AppState,
+    name: &str,
+    restored: &Hotkey,
+    released: &Hotkey,
+    change: &GlobalRuntimeChange,
+) -> Result<(), String> {
+    if name == "ocr_capture" {
+        rollback_ocr_binding_change(app_handle, app_state, restored, released, change).await
+    } else {
+        rollback_module_binding_change(
+            &ProductionModuleRegistrar {
+                app_handle,
+                app_state,
+            },
+            name,
+            restored,
+            released,
+            change,
+        )
+    }
+}
+
+/// Report a failed transaction step together with the rollback outcome: the
+/// step's cause is never masked by a clean rollback, and a failing rollback
+/// is reported on top instead of being swallowed.
+fn combine_with_rollback(error: String, rollback: Result<(), String>) -> String {
+    match rollback {
+        Ok(()) => format!("{error}; the runtime change was rolled back"),
+        Err(rollback_error) => {
+            format!("{error}; rolling the runtime change back failed: {rollback_error}")
+        }
+    }
+}
+
+/// Which write `set_hotkey` / `reset_hotkey_to_default` perform: the request
+/// itself, or the canonical default with the stored `enabled` switch kept.
+#[derive(Clone)]
+enum GlobalBindingSave {
+    Set(Hotkey),
+    Reset,
+}
+
+impl GlobalBindingSave {
+    /// `(previous, candidate)` from a snapshot: the stored record plus the
+    /// value this save would store.
+    fn candidate(
+        &self,
+        snapshot: &HotkeySaveSnapshot,
+        name: &str,
+    ) -> Result<(Hotkey, Hotkey), String> {
+        let stored = snapshot
+            .hotkeys
+            .get_global_by_name(name)
+            .ok_or_else(|| format!("Invalid hotkey name: {name}"))?;
+        let candidate = match self {
+            Self::Set(hotkey) => hotkey.clone(),
+            Self::Reset => {
+                let mut default = global_hotkey_default(name)
+                    .ok_or_else(|| format!("Invalid hotkey name: {name}"))?;
+                default.enabled = stored.enabled;
+                default
+            }
+        };
+        Ok((stored.clone(), candidate))
+    }
+
+    fn persist(
+        &self,
+        manager: &SettingsManager,
+        name: &str,
+        candidate: &Hotkey,
+    ) -> Result<Hotkey, String> {
+        match self {
+            Self::Set(_) => manager
+                .set_hotkey(name, candidate)
+                .map(|_| candidate.clone())
+                .map_err(|e| e.to_string()),
+            Self::Reset => manager
+                .reset_hotkey_to_default(name)
+                .map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// The §4 transaction of `set_hotkey` and `reset_hotkey_to_default` under
+/// `lock_hotkey_operations`:
+///
+/// 1. validate §2 (new-assignment rules with the legacy same-combination
+///    skip; an empty key is a clearing) and §4 (globals, editor, saved
+///    «Перехват», PTT output — owner and section in the error) in one
+///    coordinated section;
+/// 2. register the active candidate before the profile write — this module's
+///    bindings through `set_global_binding_runtime_state`, `ocr_capture`
+///    through its owner's seams; local, empty and disabled candidates
+///    register nothing;
+/// 3. persist in a second coordinated section that re-checks §4 on a fresh
+///    snapshot (a concurrent intercept save may have claimed the code during
+///    the OS step);
+/// 4. a refused persist rolls the runtime change back. A combination Windows
+///    refuses fails the save: the previous value stays in the profile and its
+///    registration stays live; the «Недоступно» state is only for bindings
+///    stored earlier (startup/restore) and is surfaced by `get_hotkey_status`.
+async fn save_global_binding(
+    app_handle: &AppHandle,
+    settings_manager: &SettingsManager,
+    name: &str,
+    save: GlobalBindingSave,
+) -> Result<Hotkey, String> {
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
+    let scope = if is_main_window_local_action(name) {
+        AssignmentScope::MainWindowLocal
+    } else {
+        AssignmentScope::Global
+    };
+
+    let manager = settings_manager.clone();
+    let handle = app_handle.clone();
+    let validate_name = name.to_string();
+    let validate_save = save.clone();
+    let (previous, candidate) = tauri::async_runtime::spawn_blocking(move || {
+        coordinated_hotkey_section(
+            || HotkeySaveSnapshot::load(&manager),
+            |snapshot| {
+                let (previous, candidate) = validate_save.candidate(snapshot, &validate_name)?;
+                if let Some(error) =
+                    assignment_validation_error(scope, &candidate, Some(&previous), &validate_name)
+                {
+                    return Err(error);
+                }
+                let intercept = load_intercept_settings(&handle);
+                contract_conflict_error(
+                    snapshot,
+                    &intercept,
+                    Some(&validate_name),
+                    None,
+                    &candidate,
+                )
+                .map_or(Ok(()), Err)?;
+                Ok(())
+            },
+            |snapshot| validate_save.candidate(snapshot, &validate_name),
+        )
+    })
+    .await
+    .map_err(|e| format!("blocking task panicked: {}", e))??;
+
+    // OS work outside the coordinated section (review 009).
     let app_state = app_handle
         .try_state::<AppState>()
         .ok_or_else(|| "Application state is unavailable".to_string())?
         .inner()
         .clone();
+    let change =
+        apply_global_binding_change(app_handle, &app_state, name, &previous, &candidate).await?;
 
-    crate::hotkeys::set_global_binding_runtime_state(
-        app_handle,
-        &app_state,
-        name,
-        updated,
-        updated.enabled,
-    )?;
-    Ok(())
-}
-
-/// Roll a persisted per-binding switch back after the runtime change failed.
-///
-/// The flip is judged on a fresh snapshot under the shared NumPad
-/// coordination lock, which closes the check-then-write window against a
-/// concurrent hotkey/intercept save: it lands only while the stored binding
-/// is still the one the failed transaction committed (`stored == committed`),
-/// so a newer save that landed during the failure keeps its own switch.
-/// Only the flag moves — the stored combination is never rewritten.
-///
-/// Everything under the lock stays synchronous, and the runtime registrar is
-/// deliberately never called here: holding the coordination lock while
-/// waiting on the UI-thread-bound global-shortcut plugin is exactly the
-/// deadlock this module fixed (review 009).
-fn rollback_hotkey_enabled_switch(
-    settings_manager: &SettingsManager,
-    name: &str,
-    committed: &Hotkey,
-    restored_flag: bool,
-) -> Result<(), String> {
-    let _guard = crate::soundpanel::intercept::lock_numpad_coordination();
-    let hotkeys = settings_manager
-        .load()
-        .map_err(|e| format!("Failed to load settings: {}", e))?
-        .hotkeys;
-    if hotkeys.get_global_by_name(name) != Some(committed) {
-        return Err("the rollback was skipped: a newer binding was saved for this hotkey during the failure; its switch was not rolled back"
-            .to_string());
-    }
-    settings_manager
-        .set_hotkey_enabled_flag(name, restored_flag)
-        .map_err(|e| e.to_string())
-}
-
-/// Apply the `ocr_capture` runtime registration after the coordinated section
-/// has already persisted the switch.
-///
-/// The service keeps the previous registration when a new one is rejected, so
-/// the only rollback needed here is restoring the persisted switch. That
-/// rollback is guarded like the key restore: it flips the flag only while the
-/// stored binding is still the one this transaction persisted, so a newer
-/// save that landed during the failure keeps its own switch. OCR readiness
-/// and the OCR enable flag are otherwise untouched.
-async fn apply_ocr_capture_binding_toggle(
-    name: &str,
-    updated: &Hotkey,
-    settings_manager: &SettingsManager,
-    app_handle: &AppHandle,
-) -> Result<(), String> {
-    let enabled = updated.enabled;
-
-    let Some(app_state) = app_handle.try_state::<AppState>() else {
-        return Ok(());
-    };
-    let app_state = app_state.inner().clone();
-
-    if enabled {
-        if app_state.ocr.is_runtime_active() {
-            if let Err(error) = crate::commands::ocr::register_ocr_capture_while_running(
-                app_handle, &app_state, updated,
-            )
-            .await
-            {
-                // Keep the persisted switch truthful with the runtime:
-                // registration failed, so the hotkey stays disabled.
-                let mgr = settings_manager.clone();
-                let rollback_name = name.to_string();
-                let committed = updated.clone();
-                let rollback = tauri::async_runtime::spawn_blocking(move || {
-                    rollback_hotkey_enabled_switch(&mgr, &rollback_name, &committed, false)
-                })
-                .await
-                .map_err(|e| format!("blocking task panicked: {}", e))
-                .and_then(|inner| inner);
-                return Err(match rollback {
-                    Ok(()) => format!(
-                        "Failed to register the OCR capture shortcut: {}; the hotkey stays off",
-                        error
-                    ),
-                    Err(rollback_error) => format!(
-                        "Failed to register the OCR capture shortcut: {}; restoring the disabled state failed: {}",
-                        error, rollback_error
-                    ),
-                });
-            }
-        } else {
-            // OCR stayed enabled while this hotkey was off, but the
-            // runtime was never started (e.g. boot skipped it). Turning
-            // the hotkey back on is the moment to bring OCR up.
-            let ocr_enabled = app_state.ocr.settings.read().await.enabled;
-            if ocr_enabled {
-                crate::commands::ocr::start_ocr_runtime(app_handle, &app_state, updated).await;
-            }
-        }
-    } else if app_state.ocr.is_runtime_active() {
-        crate::commands::ocr::unregister_ocr_capture_while_running(app_handle, &app_state).await;
-    }
-
-    Ok(())
-}
-
-/// Outcome of the coordinated rollback decision for a registration the OS
-/// rejected ([`restore_global_hotkey`]).
-#[derive(Debug, PartialEq, Eq)]
-enum GlobalHotkeyRestore {
-    /// The failed write is still the stored binding and the previous value
-    /// passes the save conflict rules: the rollback may persist it.
-    Restore,
-    /// A newer save replaced the failed binding while the registration was
-    /// being rejected: the stale rollback must not overwrite it.
-    SkipNewerSave,
-    /// Restoring the previous value would recreate a state the save rules
-    /// reject — e.g. a NumPad code an intercept binding reserved in the
-    /// failure window: the conflicting entry is not written, and the caller
-    /// reports an explicit error instead.
-    Refused(String),
-}
-
-/// Decide whether the post-rejection rollback may restore `previous`, judged
-/// on a fresh snapshot under the NumPad coordination lock.
-///
-/// The rollback is applicable only while the stored binding is still the
-/// failed write itself (`stored == failed`): anything else is a newer save
-/// that a stale rollback must not overwrite. An applicable restore still has
-/// to pass the same conflict rules a fresh save of `previous` would face
-/// (NumPad intersection with saved intercept bindings first, then the enabled
-/// hotkey-to-hotkey rules) — otherwise the freed-code race between
-/// `set_hotkey` and `set_intercept_binding` ends with both stores owning the
-/// same NumPad code.
-fn decide_global_hotkey_restore(
-    name: &str,
-    hotkeys: &HotkeySettings,
-    failed: &Hotkey,
-    previous: &Hotkey,
-    intercept: &InterceptSettings,
-) -> GlobalHotkeyRestore {
-    if hotkeys.get_global_by_name(name) != Some(failed) {
-        return GlobalHotkeyRestore::SkipNewerSave;
-    }
-    if let Some(conflict) = global_hotkey_conflict(hotkeys, intercept, name, previous) {
-        return GlobalHotkeyRestore::Refused(conflict);
-    }
-    GlobalHotkeyRestore::Restore
-}
-
-/// Restore the previously persisted binding after the OS rejected the new one.
-///
-/// `reregister_hotkeys` releases every module-owned shortcut before it registers
-/// the new set, so a rejected combination must not stay in `settings.json`: the
-/// stored value would claim a registration Windows never accepted. On an
-/// applicable restore the previous value is persisted and hotkeys are
-/// re-registered from it, which brings the previous shortcut back.
-///
-/// The restore is not blind: it runs inside the shared NumPad coordination
-/// section on a fresh snapshot ([`decide_global_hotkey_restore`]), because the
-/// failure window lets concurrent saves land — most notably
-/// `set_intercept_binding` reserving the just-freed NumPad code, or a newer
-/// binding for the same name. An inapplicable rollback reports an explicit
-/// error without writing anything, so the rollback never recreates a rejected
-/// dual ownership and never overwrites a newer save.
-///
-/// The compensation re-register runs on **every** outcome (review 009 fix):
-/// the failed registration pass already released the whole module-owned set,
-/// so a skipped or refused rollback must still bring every still-valid
-/// registration back. Nothing is persisted in those branches, and the
-/// intercept-reserved NumPad code is never given back: the stored rejected
-/// combination simply fails its registration again without stranding the
-/// others, because [`crate::hotkeys::register_from_settings`] continues past
-/// individual failures.
-async fn restore_global_hotkey(
-    name: &str,
-    previous: &Hotkey,
-    failed: &Hotkey,
-    settings_manager: &SettingsManager,
-    app_handle: &AppHandle,
-) -> Result<(), String> {
-    let mgr = settings_manager.clone();
+    let manager = settings_manager.clone();
     let handle = app_handle.clone();
-    let restore_name = name.to_string();
-    let restore_hotkey = previous.clone();
-    let failed_hotkey = failed.clone();
-    // The coordination lock is the outermost one and everything under it is
-    // synchronous: no await, no UI-thread wait and no shortcut registrar run
-    // while it is held.
-    let restore_outcome = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = crate::soundpanel::intercept::lock_numpad_coordination();
-        let hotkeys = mgr
-            .load()
-            .map(|s| s.hotkeys)
-            .map_err(|e| format!("Failed to load settings: {}", e))?;
-        let intercept = load_intercept_settings(&handle);
-        match decide_global_hotkey_restore(
-            &restore_name,
-            &hotkeys,
-            &failed_hotkey,
-            &restore_hotkey,
-            &intercept,
-        ) {
-            GlobalHotkeyRestore::Restore => mgr
-                .set_hotkey(&restore_name, &restore_hotkey)
-                .map_err(|e| e.to_string()),
-            GlobalHotkeyRestore::SkipNewerSave => Err(
-                "the rollback was skipped: a newer binding was saved for this hotkey during the failure; the previous setting was not restored over it"
-                    .to_string(),
-            ),
-            GlobalHotkeyRestore::Refused(conflict) => Err(format!(
-                "the rollback was refused: {conflict}; the rejected combination stays stored unregistered",
-            )),
-        }
+    let persist_name = name.to_string();
+    let persist_save = save.clone();
+    let persisted = tauri::async_runtime::spawn_blocking(move || {
+        coordinated_hotkey_section(
+            || HotkeySaveSnapshot::load(&manager),
+            |snapshot| {
+                let (_, candidate) = persist_save.candidate(snapshot, &persist_name)?;
+                let intercept = load_intercept_settings(&handle);
+                contract_conflict_error(snapshot, &intercept, Some(&persist_name), None, &candidate)
+                    .map_or(Ok(()), Err)
+            },
+            |snapshot| {
+                let (_, candidate) = persist_save.candidate(snapshot, &persist_name)?;
+                persist_save.persist(&manager, &persist_name, &candidate)
+            },
+        )
     })
     .await
     .map_err(|e| format!("blocking task panicked: {}", e))
     .and_then(|inner| inner);
 
-    let registration =
-        crate::hotkeys::reregister_hotkeys(app_handle).map_err(|error| error.to_string());
-    combine_restore_with_reregister(restore_outcome, registration)
+    let stored = match persisted {
+        Ok(stored) => stored,
+        Err(persist_error) => {
+            let rollback = rollback_global_binding_change(
+                app_handle, &app_state, name, &previous, &candidate, &change,
+            )
+            .await;
+            return Err(combine_with_rollback(persist_error, rollback));
+        }
+    };
+
+    super::emit_settings_changed(app_handle);
+    Ok(stored)
 }
 
-/// Combine the coordinated rollback outcome with the compensation
-/// re-register result. Both always run ([`restore_global_hotkey`]): neither
-/// success masks the other's failure, and the compensation failure never
-/// replaces the rollback verdict — both are reported together.
-fn combine_restore_with_reregister(
-    restore: Result<(), String>,
-    reregistration: Result<(), String>,
-) -> Result<(), String> {
-    match (restore, reregistration) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Ok(()), Err(registration_error)) => Err(format!(
-            "re-registering the previous shortcuts failed: {registration_error}"
-        )),
-        (Err(restore_error), Ok(())) => Err(restore_error),
-        (Err(restore_error), Err(registration_error)) => Err(format!(
-            "{restore_error}; re-registering the remaining shortcuts failed: {registration_error}"
-        )),
-    }
-}
-
-/// Set a hotkey
+/// Set a hotkey (`set_hotkey`, contract §4): the §4 save transaction in
+/// [`save_global_binding`] with the request as the candidate.
 #[tauri::command]
 pub async fn set_hotkey(
     name: String,
@@ -1151,214 +1527,43 @@ pub async fn set_hotkey(
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
-    let _shortcut = hotkey
-        .to_shortcut()
-        .map_err(|e| format!("Invalid hotkey: {}", e))?;
-    if crate::config::is_main_window_local_action(&name) {
-        crate::config::validate_main_window_local_hotkey(&hotkey)?;
-    }
-
-    // Хоткей-конфликты (глобальные/редактор) — только с включёнными: выключенные
-    // сохраняют комбинацию, но не занимают её. NumPad-пересечение с сохранённым
-    // перехватом проверяется до enabled-guard: отклоняется в любом состоянии
-    // кандидата, иначе итог зависел бы от порядка редактирования (ROADMAP-140).
-    // Очистка пустым ключом проходит и остаётся выходом из конфликта.
-    //
-    // Проверка и запись атомарны: координированная секция перечитывает свежий
-    // снимок под общим локом и persist-ит под ним же, поэтому параллельное
-    // сохранение биндинга перехвата не может вклиниться между проверкой и
-    // записью — несовместимые сохранения взаимно исключаются.
-    let mgr = settings_manager.inner().clone();
-    let handle = app_handle.clone();
-    let coordinated_name = name.clone();
-    let coordinated_hotkey = hotkey.clone();
-    let previous: Hotkey = tauri::async_runtime::spawn_blocking(move || {
-        coordinated_hotkey_section(
-            || {
-                mgr.load()
-                    .map(|s| s.hotkeys)
-                    .map_err(|e| format!("Failed to load settings: {}", e))
-            },
-            |hotkeys| {
-                let intercept = load_intercept_settings(&handle);
-                global_hotkey_conflict(hotkeys, &intercept, &coordinated_name, &coordinated_hotkey)
-                    .map_or(Ok(()), Err)
-            },
-            |hotkeys| {
-                // Snapshot of the stored binding: if the OS rejects the new
-                // combination, the persisted setting is rolled back to this
-                // value. Read from the same coordinated snapshot the check
-                // validated against.
-                let previous = hotkeys
-                    .get_global_by_name(&coordinated_name)
-                    .ok_or_else(|| format!("Invalid hotkey name: {}", coordinated_name))?
-                    .clone();
-                mgr.set_hotkey(&coordinated_name, &coordinated_hotkey)
-                    .map_err(|e| e.to_string())?;
-                Ok(previous)
-            },
-        )
-    })
+    save_global_binding(
+        &app_handle,
+        settings_manager.inner(),
+        &name,
+        GlobalBindingSave::Set(hotkey),
+    )
     .await
-    .map_err(|e| format!("blocking task panicked: {}", e))??;
-
-    super::emit_settings_changed(&app_handle);
-
-    // `reregister_hotkeys` reports `Box<dyn Error>`, which is not `Send`;
-    // convert it before any await so the rollback below can run.
-    let registration =
-        crate::hotkeys::reregister_hotkeys(&app_handle).map_err(|error| error.to_string());
-    if let Err(registration_error) = registration {
-        return Err(
-            match restore_global_hotkey(
-                &name,
-                &previous,
-                &hotkey,
-                settings_manager.inner(),
-                &app_handle,
-            )
-            .await
-            {
-                Ok(()) => {
-                    super::emit_settings_changed(&app_handle);
-                    format!(
-                        "Failed to re-register hotkeys: {}; the shortcut was restored to its previous setting",
-                        registration_error
-                    )
-                }
-                Err(restore_error) => format!(
-                    "Failed to re-register hotkeys: {}; restoring the previous shortcut setting failed: {}",
-                    registration_error, restore_error
-                ),
-            },
-        );
-    }
-
-    if name == "ocr_capture" {
-        if let Some(app_state) = app_handle.try_state::<AppState>() {
-            if app_state.ocr.is_runtime_active() {
-                if hotkey.enabled {
-                    let hotkey_clone = hotkey.clone();
-                    let app_handle_clone = app_handle.clone();
-                    let state_clone = app_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::commands::ocr::rebind_ocr_capture_hotkey(
-                            &app_handle_clone,
-                            &state_clone,
-                            &hotkey_clone,
-                        )
-                        .await;
-                    });
-                } else {
-                    // A disabled `ocr_capture` must stop intercepting the
-                    // combination, while OCR itself stays enabled.
-                    let app_handle_clone = app_handle.clone();
-                    let state_clone = app_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::commands::ocr::unregister_ocr_capture_while_running(
-                            &app_handle_clone,
-                            &state_clone,
-                        )
-                        .await;
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(())
+    .map(|_| ())
 }
 
-/// Reset a hotkey to its default value
+/// Reset a hotkey to its default value: the §4 save transaction in
+/// [`save_global_binding`] with the canonical default (stored `enabled`
+/// switch kept) as the candidate.
 #[tauri::command]
 pub async fn reset_hotkey_to_default(
     name: String,
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<Hotkey, String> {
-    // Snapshot of the stored binding: the default combination may already be
-    // taken by another enabled hotkey, in which case the OS registration is
-    // rejected and the persisted setting must be rolled back.
-    let previous = settings_manager
-        .load()
-        .map_err(|e| format!("Failed to load settings: {}", e))?
-        .hotkeys
-        .get_global_by_name(&name)
-        .ok_or_else(|| format!("Invalid hotkey name: {}", name))?
-        .clone();
-
-    let name_clone = name.clone();
-    let default = super::persist_blocking(settings_manager.inner(), move |mgr| {
-        mgr.reset_hotkey_to_default(&name_clone)
-    })
-    .await?;
-
-    super::emit_settings_changed(&app_handle);
-
-    // `reregister_hotkeys` reports `Box<dyn Error>`, which is not `Send`;
-    // convert it before any await so the rollback below can run.
-    let registration =
-        crate::hotkeys::reregister_hotkeys(&app_handle).map_err(|error| error.to_string());
-    if let Err(registration_error) = registration {
-        return Err(
-            match restore_global_hotkey(
-                &name,
-                &previous,
-                &default,
-                settings_manager.inner(),
-                &app_handle,
-            )
-            .await
-            {
-                Ok(()) => {
-                    super::emit_settings_changed(&app_handle);
-                    format!(
-                        "Failed to re-register hotkeys: {}; the shortcut was restored to its previous setting",
-                        registration_error
-                    )
-                }
-                Err(restore_error) => format!(
-                    "Failed to re-register hotkeys: {}; restoring the previous shortcut setting failed: {}",
-                    registration_error, restore_error
-                ),
-            },
-        );
-    }
-
-    if name == "ocr_capture" {
-        if let Some(app_state) = app_handle.try_state::<AppState>() {
-            if app_state.ocr.is_runtime_active() {
-                if default.enabled {
-                    let default_clone = default.clone();
-                    let app_handle_clone = app_handle.clone();
-                    let state_clone = app_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::commands::ocr::rebind_ocr_capture_hotkey(
-                            &app_handle_clone,
-                            &state_clone,
-                            &default_clone,
-                        )
-                        .await;
-                    });
-                } else {
-                    let app_handle_clone = app_handle.clone();
-                    let state_clone = app_state.inner().clone();
-                    tauri::async_runtime::spawn(async move {
-                        crate::commands::ocr::unregister_ocr_capture_while_running(
-                            &app_handle_clone,
-                            &state_clone,
-                        )
-                        .await;
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(default)
+    save_global_binding(
+        &app_handle,
+        settings_manager.inner(),
+        &name,
+        GlobalBindingSave::Reset,
+    )
+    .await
 }
 
 /// Set an editor-scoped hotkey (never registers global shortcut)
+///
+/// ROADMAP-154: the command takes `lock_hotkey_operations`; the candidate is
+/// validated by the contract validators inside the coordinated section —
+/// `validate_new_assignment` §2 (editor scope: unparseable names; the stored
+/// combination is legacy and passes unchanged, an empty key is a clearing)
+/// and `find_contract_conflicts` §4 (enabled editor siblings and globals by
+/// combination, saved intercept bindings by key, the virtual-PTT output key)
+/// with owner and section in the error.
 #[tauri::command]
 pub async fn set_editor_hotkey(
     action_id: String,
@@ -1366,19 +1571,14 @@ pub async fn set_editor_hotkey(
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<(), String> {
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
+
     if hotkey.key.is_empty() {
         // Empty key is allowed: disabled binding. Validate modifiers are also empty.
         if !hotkey.modifiers.is_empty() {
             return Err(
                 "Пустой ключ должен иметь пустые модификаторы (disabled binding)".to_string(),
             );
-        }
-    } else {
-        let _ = hotkey
-            .to_shortcut()
-            .map_err(|e| format!("Invalid hotkey: {}", e))?;
-        if crate::config::is_main_window_local_action(&action_id) {
-            crate::config::validate_main_window_local_hotkey(&hotkey)?;
         }
     }
 
@@ -1396,17 +1596,50 @@ pub async fn set_editor_hotkey(
     let coordinated_action = action_id.clone();
     tauri::async_runtime::spawn_blocking(move || {
         coordinated_hotkey_section(
-            || {
-                mgr.load()
-                    .map(|s| s.hotkeys)
-                    .map_err(|e| format!("Failed to load settings: {}", e))
-            },
-            |_hotkeys| {
+            || HotkeySaveSnapshot::load(&mgr),
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .editor
+                    .get_by_id(&coordinated_action)
+                    .ok_or_else(|| format!("Invalid editor action: {}", coordinated_action))?;
+                // Правила редактора (§2 Editor: нечитаемые имена) — правила
+                // редактора живут в его keymap. Прежнее локальное правило
+                // главного окна для редакторских действий из его области
+                // (toggle_virtual_mic, toggle_vban, toggle_virtual_ptt)
+                // сохраняется: паритет с `validate_main_window_local_hotkey`
+                // для включённых кандидатов гарантирован тестом валидатора.
+                // Комбинация, уже хранящаяся в слоте, — legacy и проходит
+                // без новых правил.
+                if let Some(error) = assignment_validation_error(
+                    AssignmentScope::Editor,
+                    &coordinated_hotkey,
+                    Some(stored),
+                    &coordinated_action,
+                ) {
+                    return Err(error);
+                }
+                if is_main_window_local_action(&coordinated_action) {
+                    if let Some(error) = assignment_validation_error(
+                        AssignmentScope::MainWindowLocal,
+                        &coordinated_hotkey,
+                        Some(stored),
+                        &coordinated_action,
+                    ) {
+                        return Err(error);
+                    }
+                }
                 let intercept = load_intercept_settings(&handle);
-                editor_numpad_intercept_conflict(&intercept, &coordinated_hotkey)
-                    .map_or(Ok(()), Err)
+                contract_conflict_error(
+                    snapshot,
+                    &intercept,
+                    None,
+                    Some(&coordinated_action),
+                    &coordinated_hotkey,
+                )
+                .map_or(Ok(()), Err)
             },
-            |_hotkeys| {
+            |_snapshot| {
                 mgr.set_editor_hotkey(&coordinated_action, &coordinated_hotkey)
                     .map_err(|e| e.to_string())
             },
@@ -1422,17 +1655,58 @@ pub async fn set_editor_hotkey(
 }
 
 /// Reset an editor-scoped hotkey to its canonical default
+///
+/// ROADMAP-154: the default combination is validated like a new assignment
+/// inside a coordinated section (§2 editor scope with the legacy same-
+/// combination skip; §4 conflicts with owner and section in the error), so
+/// the check and the persist are atomic. The stored `enabled` switch is
+/// preserved by the reset.
 #[tauri::command]
 pub async fn reset_editor_hotkey(
     action_id: String,
     settings_manager: State<'_, SettingsManager>,
     app_handle: AppHandle,
 ) -> Result<Hotkey, String> {
-    let action_id_clone = action_id.clone();
-    let default = super::persist_blocking(settings_manager.inner(), move |mgr| {
-        mgr.reset_editor_hotkey(&action_id_clone)
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
+
+    let mgr = settings_manager.inner().clone();
+    let handle = app_handle.clone();
+    let coordinated_action = action_id.clone();
+    let default: Hotkey = tauri::async_runtime::spawn_blocking(move || {
+        coordinated_hotkey_section(
+            || HotkeySaveSnapshot::load(&mgr),
+            |snapshot| {
+                let stored = snapshot
+                    .hotkeys
+                    .editor
+                    .get_by_id(&coordinated_action)
+                    .ok_or_else(|| format!("Invalid editor action: {}", coordinated_action))?;
+                let mut candidate = editor_hotkey_default(&coordinated_action)
+                    .ok_or_else(|| format!("Invalid editor action: {}", coordinated_action))?;
+                candidate.enabled = stored.enabled;
+                if let Some(error) = assignment_validation_error(
+                    AssignmentScope::Editor,
+                    &candidate,
+                    Some(stored),
+                    &coordinated_action,
+                ) {
+                    return Err(error);
+                }
+                let intercept = load_intercept_settings(&handle);
+                contract_conflict_error(
+                    snapshot,
+                    &intercept,
+                    None,
+                    Some(&coordinated_action),
+                    &candidate,
+                )
+                .map_or(Ok(()), Err)
+            },
+            |_snapshot| mgr.reset_editor_hotkey(&coordinated_action).map_err(|e| e.to_string()),
+        )
     })
-    .await?;
+    .await
+    .map_err(|e| format!("blocking task panicked: {}", e))??;
 
     super::emit_settings_changed(&app_handle);
     // Never call reregister_hotkeys for editor bindings
@@ -1442,10 +1716,14 @@ pub async fn reset_editor_hotkey(
 
 /// Enable or disable a single editor-scoped hotkey.
 ///
-/// The assigned combination is preserved. Enabling re-checks conflicts against
-/// saved intercept NumPad codes, enabled editor/global hotkeys; editor
-/// bindings are never registered as OS shortcuts, so nothing is unregistered
-/// here.
+/// The assigned combination is preserved. Enabling re-checks the contract §4
+/// conflicts (enabled editor siblings and globals by combination, saved
+/// intercept bindings by key, the virtual-PTT output key) against a fresh
+/// snapshot under the shared lock; editor bindings are never registered as
+/// OS shortcuts, so nothing is unregistered here. Enabling never re-applies
+/// the §2 new-assignment rules: the combination does not change here, and a
+/// combination stored before the rules keeps working until replaced
+/// (contract §5). The command takes `lock_hotkey_operations` (ROADMAP-154).
 #[tauri::command]
 pub async fn set_editor_hotkey_enabled(
     action_id: String,
@@ -1457,16 +1735,7 @@ pub async fn set_editor_hotkey_enabled(
         return Err(format!("Invalid editor action: {}", action_id));
     }
 
-    let settings = settings_manager
-        .load()
-        .map_err(|e| format!("Failed to load settings: {}", e))?;
-    let current = settings
-        .hotkeys
-        .editor
-        .get_by_id(&action_id)
-        .ok_or_else(|| format!("Invalid editor action: {}", action_id))?;
-    let mut updated = current.clone();
-    updated.enabled = enabled;
+    let _operations = crate::hotkeys::lock_hotkey_operations().await;
 
     // Conflicts are validated only when enabling — mirrors
     // `set_hotkey_binding_enabled`: switching off registers nothing and must
@@ -1478,28 +1747,35 @@ pub async fn set_editor_hotkey_enabled(
     let mgr = settings_manager.inner().clone();
     let handle = app_handle.clone();
     let coordinated_action = action_id.clone();
-    let coordinated_updated = updated.clone();
     tauri::async_runtime::spawn_blocking(move || {
         coordinated_hotkey_section(
-            || {
-                mgr.load()
-                    .map(|s| s.hotkeys)
-                    .map_err(|e| format!("Failed to load settings: {}", e))
-            },
-            |hotkeys| {
+            || HotkeySaveSnapshot::load(&mgr),
+            |snapshot| {
                 if !enabled {
                     return Ok(());
                 }
+                // Candidate from the fresh snapshot: a concurrent
+                // `set_editor_hotkey` that re-assigned the combination while
+                // this command waited for the lock is validated under its own
+                // combination.
+                let stored = snapshot
+                    .hotkeys
+                    .editor
+                    .get_by_id(&coordinated_action)
+                    .ok_or_else(|| format!("Invalid editor action: {}", coordinated_action))?;
+                let mut candidate = stored.clone();
+                candidate.enabled = enabled;
                 let intercept = load_intercept_settings(&handle);
-                editor_hotkey_conflict(
-                    hotkeys,
+                contract_conflict_error(
+                    snapshot,
                     &intercept,
-                    &coordinated_action,
-                    &coordinated_updated,
+                    None,
+                    Some(&coordinated_action),
+                    &candidate,
                 )
                 .map_or(Ok(()), Err)
             },
-            |_hotkeys| {
+            |_snapshot| {
                 mgr.set_editor_hotkey_enabled_flag(&coordinated_action, enabled)
                     .map_err(|e| e.to_string())
             },
@@ -1546,26 +1822,37 @@ pub async fn set_hotkey_recording(app_handle: AppHandle, recording: bool) {
     }
 }
 
-/// Start a native hotkey recording session (ROADMAP-151).
+/// Prepare a hotkey recording session (ROADMAP-154; contract §3.1
+/// «Подготовка»).
 ///
-/// The session lives in Rust over the already-installed `WH_KEYBOARD_LL` hook;
-/// progress arrives as `hotkey-recorder-event` payloads tagged `preview`,
-/// `completed` and `cancelled`. When the hook is not really available the
-/// answer is `id: null` with `hook_available: false` and the panel keeps its
-/// legacy DOM recording path.
+/// Finishes the previous recording if one runs, checks that no background
+/// capture session owns the keyboard, suspends the app's own registrations —
+/// the module's global shortcuts and, through its separate owner, the OCR
+/// capture shortcut — and answers with the id of the session. The window
+/// records the combination itself; when it is done (or the field is left) the
+/// id goes to [`restore_hotkey_recording`]. On failure the registrations are
+/// restored before the error is reported; a main window destroyed mid-flight
+/// is restored at once (`hotkey_recording_window_destroyed`).
 #[tauri::command]
-pub fn start_hotkey_recording(
-    mode: crate::hotkey_recorder::runtime::RecordModeWire,
-) -> Result<crate::hotkey_recorder::runtime::RecorderStartDto, String> {
-    crate::hotkey_recorder::runtime::start_session(mode.into())
+pub async fn prepare_hotkey_recording(app_handle: AppHandle) -> Result<u64, String> {
+    crate::hotkey_sessions::prepare(app_handle).await
 }
 
-/// Cancel a native hotkey recording session by its id. A foreign, replaced or
-/// already closed id ends nothing and reports stale, so the panel restores its
-/// field without waiting for an event that will not come.
+/// Restore the registrations a recording session suspended (contract §3.4
+/// «Возврат к работе»): the module's global shortcuts per the current
+/// settings, the OCR capture shortcut as the session saved it. A restore of
+/// the session that was restored just before — by the window, the monitor or
+/// the destroyed-window path — is a safe no-op; a foreign, replaced or stale
+/// id restores nothing and reports stale, so a late answer never changes the
+/// session that runs now. After the restore new presses work immediately,
+/// even with the modifiers still held: the original press and its repeats run
+/// nothing on their own (`MOD_NOREPEAT`, the DOM drain, the hook gate).
 #[tauri::command]
-pub fn cancel_hotkey_recording(session_id: u64) -> Result<(), String> {
-    crate::hotkey_recorder::runtime::cancel_session(session_id)
+pub async fn restore_hotkey_recording(
+    app_handle: AppHandle,
+    session_id: u64,
+) -> Result<(), String> {
+    crate::hotkey_sessions::restore(app_handle, session_id).await
 }
 
 /// Notify all windows that appearance settings changed so panels update on the fly
@@ -2225,14 +2512,6 @@ mod tests {
         assert!(error.contains("действия редактора"), "unexpected: {error}");
     }
 
-    #[test]
-    fn same_state_toggle_is_a_noop() {
-        assert!(!hotkey_toggle_changes_state(true, true));
-        assert!(!hotkey_toggle_changes_state(false, false));
-        assert!(hotkey_toggle_changes_state(false, true));
-        assert!(hotkey_toggle_changes_state(true, false));
-    }
-
     /// The switch candidate is derived from the fresh stored record, never
     /// from the pre-section snapshot: a concurrent re-assignment is validated
     /// and registered under its own combination (the requested flag on the
@@ -2662,330 +2941,6 @@ mod tests {
         );
     }
 
-    // ============== Rollback after a rejected registration (restore coordination) ==============
-
-    /// The confirmed rollback race, replayed store-by-store: `sound_panel`
-    /// held NUMPAD1, `set_hotkey` committed F5 and released the coordination
-    /// lock, `set_intercept_binding` reserved the freed NUMPAD1, and Windows
-    /// rejected F5. The rollback re-checks on a fresh snapshot: restoring
-    /// NUMPAD1 would leave both stores owning the same code, so it must be
-    /// refused with an explicit conflict — never written.
-    #[test]
-    fn rollback_refused_when_intercept_reserved_the_freed_numpad_code() {
-        let previous = Hotkey {
-            modifiers: vec![],
-            key: "NUMPAD1".to_string(),
-            enabled: true,
-        };
-        let failed = Hotkey {
-            modifiers: vec![],
-            key: "F5".to_string(),
-            enabled: true,
-        };
-
-        // Step 1 — the `set_hotkey` coordinated section commits F5.
-        let stored = HotkeySettings {
-            sound_panel: previous.clone(),
-            ..Default::default()
-        };
-        assert!(global_hotkey_conflict(
-            &stored,
-            &InterceptSettings::default(),
-            "sound_panel",
-            &failed
-        )
-        .is_none());
-        let hotkeys = HotkeySettings {
-            sound_panel: failed.clone(),
-            ..Default::default()
-        };
-
-        // Step 2 — the `set_intercept_binding` section commits the freed code.
-        assert!(
-            crate::soundpanel::intercept::find_numpad_global_conflict(&hotkeys, "NUMPAD1")
-                .is_none()
-        );
-        let intercept = intercept_with_binding("NUMPAD1", "show_main_window");
-
-        // Step 3 — F5 registration is rejected; the rollback decides.
-        let decision =
-            decide_global_hotkey_restore("sound_panel", &hotkeys, &failed, &previous, &intercept);
-        match decision {
-            GlobalHotkeyRestore::Refused(message) => {
-                assert!(message.contains("NUMPAD1"), "unexpected: {message}");
-                assert!(message.contains("Перехват клавиш"), "unexpected: {message}");
-            }
-            other => panic!("the rollback must be refused, got: {other:?}"),
-        }
-    }
-
-    /// A newer save that replaced the failed binding during the failure
-    /// window wins: the stale rollback skips the restore instead of
-    /// overwriting it, regardless of any conflict.
-    #[test]
-    fn rollback_skipped_when_a_newer_save_replaced_the_failed_binding() {
-        let previous = Hotkey {
-            modifiers: vec![],
-            key: "NUMPAD1".to_string(),
-            enabled: true,
-        };
-        let failed = Hotkey {
-            modifiers: vec![],
-            key: "F5".to_string(),
-            enabled: true,
-        };
-        let hotkeys = HotkeySettings {
-            sound_panel: Hotkey {
-                modifiers: vec![],
-                key: "NUMPAD3".to_string(),
-                enabled: true,
-            },
-            ..Default::default()
-        };
-        let intercept = intercept_with_binding("NUMPAD1", "show_main_window");
-
-        assert_eq!(
-            decide_global_hotkey_restore("sound_panel", &hotkeys, &failed, &previous, &intercept),
-            GlobalHotkeyRestore::SkipNewerSave
-        );
-        // Even without any conflict the newer save is kept.
-        assert_eq!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &previous,
-                &InterceptSettings::default()
-            ),
-            GlobalHotkeyRestore::SkipNewerSave
-        );
-    }
-
-    /// A still-applicable restore passes: the failed write is still stored
-    /// and the previous value conflicts with nothing. Non-NumPad overlaps
-    /// with intercept bindings stay out of scope, exactly as on the save
-    /// path.
-    #[test]
-    fn rollback_restores_when_the_failed_write_is_still_stored_and_compatible() {
-        let previous = Hotkey {
-            modifiers: vec![],
-            key: "F2".to_string(),
-            enabled: true,
-        };
-        let failed = Hotkey {
-            modifiers: vec![],
-            key: "F5".to_string(),
-            enabled: true,
-        };
-        let hotkeys = HotkeySettings {
-            sound_panel: failed.clone(),
-            ..Default::default()
-        };
-
-        assert_eq!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &previous,
-                &InterceptSettings::default()
-            ),
-            GlobalHotkeyRestore::Restore
-        );
-
-        // An unrelated F-key in intercept does not block restoring F2, while
-        // a conflicting F2 in intercept refuses restore under ROADMAP-152.
-        let unrelated_intercept = intercept_with_binding("F5", "playback_stop");
-        assert_eq!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &previous,
-                &unrelated_intercept
-            ),
-            GlobalHotkeyRestore::Restore
-        );
-        let conflicting_intercept = intercept_with_binding("F2", "playback_stop");
-        assert!(matches!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &previous,
-                &conflicting_intercept
-            ),
-            GlobalHotkeyRestore::Refused(_)
-        ));
-    }
-
-    /// The refusal follows the full save rules, not just the intercept check:
-    /// another enabled global that claimed the code in the failure window
-    /// blocks the restore too, and a disabled previous is still judged by the
-    /// saved code alone (the intercept check precedes the enabled guard).
-    #[test]
-    fn rollback_refusal_follows_the_save_rules() {
-        let previous = Hotkey {
-            modifiers: vec![],
-            key: "NUMPAD1".to_string(),
-            enabled: true,
-        };
-        let failed = Hotkey {
-            modifiers: vec![],
-            key: "F5".to_string(),
-            enabled: true,
-        };
-
-        // Another enabled global claimed NUMPAD1 meanwhile.
-        let hotkeys = HotkeySettings {
-            sound_panel: failed.clone(),
-            main_window: previous.clone(),
-            ..Default::default()
-        };
-        assert!(matches!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &previous,
-                &InterceptSettings::default()
-            ),
-            GlobalHotkeyRestore::Refused(_)
-        ));
-
-        // A disabled previous is refused on the saved code alone.
-        let hotkeys = HotkeySettings {
-            sound_panel: failed.clone(),
-            ..Default::default()
-        };
-        let disabled_previous = Hotkey {
-            modifiers: vec![],
-            key: "NUMPAD1".to_string(),
-            enabled: false,
-        };
-        let intercept = intercept_with_binding("NUMPAD1", "show_main_window");
-        assert!(matches!(
-            decide_global_hotkey_restore(
-                "sound_panel",
-                &hotkeys,
-                &failed,
-                &disabled_previous,
-                &intercept
-            ),
-            GlobalHotkeyRestore::Refused(_)
-        ));
-    }
-
-    // ====== Compensation on a skipped or refused rollback (review 009) ======
-
-    /// The compensation re-register runs on every rollback outcome and
-    /// neither result masks the other: a refused or skipped verdict is
-    /// preserved verbatim even when the remaining shortcuts re-register
-    /// cleanly, a compensation failure is reported on its own, and both
-    /// failures surface together.
-    #[test]
-    fn combine_restore_with_reregister_reports_both_failures_without_masking() {
-        let restore_err = || Err("the rollback was refused: conflict".to_string());
-        let reregister_err = || Err("os rejected the combination".to_string());
-
-        assert!(combine_restore_with_reregister(Ok(()), Ok(())).is_ok());
-
-        // The verdict survives a clean compensation, verbatim.
-        assert_eq!(
-            combine_restore_with_reregister(restore_err(), Ok(())),
-            Err("the rollback was refused: conflict".to_string())
-        );
-
-        // A compensation failure is reported even when the rollback itself
-        // persisted fine.
-        assert_eq!(
-            combine_restore_with_reregister(Ok(()), reregister_err()),
-            Err(
-                "re-registering the previous shortcuts failed: os rejected the combination"
-                    .to_string(),
-            )
-        );
-
-        // Both failures surface together.
-        let both = combine_restore_with_reregister(restore_err(), reregister_err()).unwrap_err();
-        assert!(
-            both.contains("the rollback was refused"),
-            "unexpected: {both}"
-        );
-        assert!(
-            both.contains("re-registering the remaining shortcuts failed"),
-            "unexpected: {both}"
-        );
-        assert!(
-            both.contains("os rejected the combination"),
-            "unexpected: {both}"
-        );
-    }
-
-    // ========= Persist-first toggle rollback (review 009 deadlock fix) =========
-
-    /// A rejected runtime change flips the persisted switch back while this
-    /// transaction's commit is still stored: only the flag moves, the saved
-    /// combination stays untouched.
-    #[test]
-    fn switch_rollback_flips_the_flag_while_the_commit_is_still_stored() {
-        let (mgr, dir) = temp_settings_manager();
-        let committed = Hotkey {
-            modifiers: vec![],
-            key: "F9".to_string(),
-            enabled: true,
-        };
-        mgr.set_hotkey("sound_panel", &committed).unwrap();
-
-        rollback_hotkey_enabled_switch(&mgr, "sound_panel", &committed, false)
-            .expect("the guarded flip-back must land on the fresh snapshot");
-
-        let stored = mgr.load().unwrap().hotkeys.sound_panel;
-        assert_eq!(
-            stored,
-            Hotkey {
-                modifiers: vec![],
-                key: "F9".to_string(),
-                enabled: false,
-            },
-            "only the flag moves"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A newer save that landed during the failure keeps its own switch: the
-    /// guarded rollback refuses to undo a commit it can no longer see.
-    #[test]
-    fn switch_rollback_skipped_when_a_newer_save_replaced_the_commit() {
-        let (mgr, dir) = temp_settings_manager();
-        let committed = Hotkey {
-            modifiers: vec![],
-            key: "F9".to_string(),
-            enabled: true,
-        };
-        mgr.set_hotkey("sound_panel", &committed).unwrap();
-        let newer = Hotkey {
-            modifiers: vec![],
-            key: "F10".to_string(),
-            enabled: true,
-        };
-        mgr.set_hotkey("sound_panel", &newer).unwrap();
-
-        let error = rollback_hotkey_enabled_switch(&mgr, "sound_panel", &committed, false)
-            .expect_err("a replaced commit must not be rolled back");
-        assert!(
-            error.contains("newer binding was saved"),
-            "unexpected: {error}"
-        );
-
-        let stored = mgr.load().unwrap().hotkeys.sound_panel;
-        assert_eq!(stored.key, "F10", "the newer save stays");
-        assert!(stored.enabled, "the newer save keeps its own switch");
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn editor_conflict_rejects_duplicate_with_enabled_editor_binding() {
         let settings = HotkeySettings::default();
@@ -3123,6 +3078,645 @@ mod tests {
         assert!(
             editor_numpad_intercept_conflict(&intercept, &cleared).is_none(),
             "clearing over a saved binding must stay allowed"
+        );
+    }
+
+    // ═══════════ ROADMAP-154: контрактная валидация сохранений ═══════════
+
+    use crate::config::HotkeyModifier;
+
+    fn plain_hotkey(modifiers: Vec<HotkeyModifier>, key: &str) -> Hotkey {
+        Hotkey {
+            modifiers,
+            key: key.to_string(),
+            enabled: true,
+        }
+    }
+
+    fn snapshot_of(hotkeys: HotkeySettings, ptt_output: Option<Hotkey>) -> HotkeySaveSnapshot {
+        HotkeySaveSnapshot {
+            hotkeys,
+            ptt_output,
+        }
+    }
+
+    /// Отказы раздела 2 несут стабильные коды `<code>|<текст>` для UI.
+    #[test]
+    fn assignment_rejections_carry_stable_codes() {
+        let cases: [(AssignmentRejection, &str); 5] = [
+            (
+                AssignmentRejection::UnknownKey,
+                "hotkey_reject_unknown_key",
+            ),
+            (
+                AssignmentRejection::NumLockForbidden,
+                "hotkey_reject_numlock",
+            ),
+            (AssignmentRejection::BareF12Global, "hotkey_reject_bare_f12"),
+            (
+                AssignmentRejection::TypingKeyNeedsModifier,
+                "hotkey_reject_typing_needs_modifier",
+            ),
+            (
+                AssignmentRejection::BareFunctionKey,
+                "hotkey_reject_bare_function_key",
+            ),
+        ];
+        for (rejection, code) in cases {
+            let error = assignment_rejection_error(rejection, "X");
+            assert!(
+                error.starts_with(&format!("{code}|")),
+                "{rejection:?} must map to {code}: {error}"
+            );
+        }
+    }
+
+    /// Комбинация, уже хранящаяся в слоте, — legacy: проходит без новых
+    /// правил (контракт §5), даже если она нарушает их теперь. Порядок и
+    /// сторона модификаторов не важны. Новая комбинация проверяется.
+    #[test]
+    fn assignment_validation_preserves_legacy_same_combination() {
+        let stored = plain_hotkey(
+            vec![HotkeyModifier::Ctrl, HotkeyModifier::Shift],
+            "F5",
+        );
+
+        // Та же комбинация с другим порядком модификаторов — legacy.
+        assert!(assignment_validation_error(
+            AssignmentScope::Global,
+            &plain_hotkey(
+                vec![HotkeyModifier::Shift, HotkeyModifier::Ctrl],
+                "F5",
+            ),
+            Some(&stored),
+            "playback_stop",
+        )
+        .is_none());
+
+        // Новая одиночная F5 отклоняется с кодом.
+        let error = assignment_validation_error(
+            AssignmentScope::Global,
+            &plain_hotkey(vec![], "F5"),
+            Some(&stored),
+            "playback_stop",
+        )
+        .expect("bare F5 is a new assignment now");
+        assert!(error.starts_with("hotkey_reject_bare_function_key|"), "{error}");
+
+        // Без хранимого значения (новый слот) правила применяются всегда.
+        assert!(assignment_validation_error(
+            AssignmentScope::Global,
+            &plain_hotkey(vec![], "F5"),
+            None,
+            "playback_stop",
+        )
+        .is_some());
+
+        // Очистка пустым ключом всегда допустима.
+        assert!(assignment_validation_error(
+            AssignmentScope::Global,
+            &plain_hotkey(vec![], ""),
+            None,
+            "playback_stop",
+        )
+        .is_none());
+    }
+
+    /// Конфликт раздела 4 называет владельца и раздел: код `hotkey_conflict_*`
+    /// плюс действие в тексте. Выключенные привязки и сам слот (skip) не
+    /// конфликтуют, пустая очистка проходит.
+    #[test]
+    fn contract_conflict_error_names_owner_and_section() {
+        let settings = HotkeySettings::default();
+        // Включённый sound_panel = Ctrl+Shift+F2 — кандидат-дубль от имени
+        // main_window конфликтует с владельцем «звуковой панели».
+        let candidate = settings.sound_panel.clone();
+        let error = contract_conflict_error(
+            &snapshot_of(settings.clone(), None),
+            &InterceptSettings::default(),
+            Some("main_window"),
+            None,
+            &candidate,
+        )
+        .expect("duplicate global combination must conflict");
+        assert!(error.starts_with("hotkey_conflict_global|"), "{error}");
+        assert!(error.contains("звуковой панели"), "{error}");
+
+        // Редакторский владелец: одиночная F7 редактора против кандидата.
+        let f7_candidate = plain_hotkey(vec![], "F7");
+        let error = contract_conflict_error(
+            &snapshot_of(HotkeySettings::default(), None),
+            &InterceptSettings::default(),
+            Some("main_window"),
+            None,
+            &f7_candidate,
+        )
+        .expect("editor owner must conflict");
+        assert!(error.starts_with("hotkey_conflict_editor|"), "{error}");
+        assert!(
+            error.contains(EditorHotkeySettings::action_label("next_spelling_error")),
+            "{error}"
+        );
+
+        // Владелец — выходная клавиша включённого PTT: та же комбинация
+        // (порядок модификаторов не важен) отклоняется, чужая — нет.
+        let ptt = plain_hotkey(vec![HotkeyModifier::Ctrl], "F13");
+        let error = contract_conflict_error(
+            &snapshot_of(HotkeySettings::default(), Some(ptt.clone())),
+            &InterceptSettings::default(),
+            Some("main_window"),
+            None,
+            &plain_hotkey(vec![HotkeyModifier::Ctrl], "F13"),
+        )
+        .expect("PTT output key must conflict");
+        assert!(error.starts_with("hotkey_conflict_ptt|"), "{error}");
+
+        // Выключенный PTT сочетание не резервирует: view не передаётся,
+        // кандидат ничего не занимает.
+        assert!(contract_conflict_error(
+            &snapshot_of(HotkeySettings::default(), None),
+            &InterceptSettings::default(),
+            Some("main_window"),
+            None,
+            &plain_hotkey(vec![], "F13"),
+        )
+        .is_none());
+    }
+
+    /// Сохранённый биндинг «Перехвата» блокирует кандидата по основной
+    /// клавише независимо от модификаторов и переключателей (раздел 4).
+    #[test]
+    fn contract_conflict_error_reports_saved_intercept_binding() {
+        let mut intercept = InterceptSettings::default();
+        intercept.bindings.push(crate::soundpanel::intercept::InterceptBinding {
+            key: "F13".to_string(),
+            action: "show_main_window".to_string(),
+        });
+
+        let candidate = plain_hotkey(vec![HotkeyModifier::Ctrl, HotkeyModifier::Alt], "F13");
+        let error = contract_conflict_error(
+            &snapshot_of(HotkeySettings::default(), None),
+            &intercept,
+            Some("main_window"),
+            None,
+            &candidate,
+        )
+        .expect("intercept key intersection must conflict");
+        assert!(error.starts_with("hotkey_conflict_intercept|"), "{error}");
+        assert!(error.contains("Перехват"), "{error}");
+
+        // Очистка пустым ключом пересекаться не может.
+        assert!(contract_conflict_error(
+            &snapshot_of(HotkeySettings::default(), None),
+            &intercept,
+            Some("main_window"),
+            None,
+            &plain_hotkey(vec![], ""),
+        )
+        .is_none());
+    }
+
+    /// Дефолтная таблица сброса совпадает с тем, что persist-ит менеджер:
+    /// все дефолты глобальных слотов и редактора проходят правила раздела 2
+    /// (иначе сброс стал бы невозможен).
+    #[test]
+    fn canonical_defaults_pass_new_assignment_rules() {
+        for name in HotkeySettings::GLOBAL_HOTKEY_NAMES {
+            let default = global_hotkey_default(name)
+                .unwrap_or_else(|| panic!("default for {name} must exist"));
+            let scope = if is_main_window_local_action(name) {
+                AssignmentScope::MainWindowLocal
+            } else {
+                AssignmentScope::Global
+            };
+            assert!(
+                validate_new_assignment(scope, &default).is_ok(),
+                "default {name} must pass §2 rules"
+            );
+        }
+        for (id, _) in EditorHotkeySettings::default().iter() {
+            let default = editor_hotkey_default(id)
+                .unwrap_or_else(|| panic!("editor default for {id} must exist"));
+            assert!(
+                validate_new_assignment(AssignmentScope::Editor, &default).is_ok(),
+                "editor default {id} must pass §2 rules"
+            );
+        }
+    }
+
+    // ═══════════ §4 transaction: runtime order, refusals, rollback ═══════════
+    //
+    // OS-шаги транзакции проверяются через ModuleBindingRegistrar-шов:
+    // сценарный регистратор отдаёт заготовленные исходы и записывает порядок
+    // шагов, поэтому тесты виден порядок релиз/регистрация и поведение при
+    // отказах без запущенного Tauri-приложения.
+
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ScriptedStep {
+        key: String,
+        enabled: bool,
+        outcome: Result<bool, String>,
+    }
+
+    struct ScriptedRegistrar {
+        foreign: bool,
+        outcomes: RefCell<VecDeque<Result<bool, String>>>,
+        steps: RefCell<Vec<ScriptedStep>>,
+    }
+
+    impl ScriptedRegistrar {
+        fn serving(outcomes: Vec<Result<bool, String>>) -> Self {
+            Self {
+                foreign: false,
+                outcomes: RefCell::new(outcomes.into()),
+                steps: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn steps(&self) -> Vec<ScriptedStep> {
+            self.steps.borrow().clone()
+        }
+    }
+
+    impl ModuleBindingRegistrar for ScriptedRegistrar {
+        fn foreign_ownership(&self, _name: &str, _hotkey: &Hotkey) -> bool {
+            self.foreign
+        }
+
+        fn set_runtime_state(
+            &self,
+            _name: &str,
+            hotkey: &Hotkey,
+            enabled: bool,
+        ) -> Result<bool, String> {
+            let outcome = self.outcomes.borrow_mut().pop_front().unwrap_or(Ok(false));
+            self.steps.borrow_mut().push(ScriptedStep {
+                key: hotkey.key.clone(),
+                enabled,
+                outcome: outcome.clone(),
+            });
+            outcome
+        }
+    }
+
+    /// §4: the active candidate is registered before the profile write, and
+    /// the replaced registration is released only after the new one is live —
+    /// otherwise a refusal could lose both combinations.
+    #[test]
+    fn module_save_registers_the_candidate_then_releases_the_previous() {
+        let previous = plain_hotkey(vec![HotkeyModifier::Ctrl], "F9");
+        let candidate = plain_hotkey(vec![HotkeyModifier::Ctrl], "F10");
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true), Ok(true)]);
+
+        let change = apply_module_binding_change(&registrar, "sound_panel", &previous, &candidate)
+            .expect("a clean save must apply");
+
+        assert_eq!(
+            change,
+            GlobalRuntimeChange {
+                registered_candidate: true,
+                released_previous: true,
+            }
+        );
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 2, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F10", true),
+            "the candidate registers first"
+        );
+        assert_eq!(
+            (steps[1].key.as_str(), steps[1].enabled),
+            ("F9", false),
+            "the replaced registration is released after the new one is live"
+        );
+    }
+
+    /// Re-saving the stored combination keeps the live registration: no
+    /// release, and the register call reports a no-op change.
+    #[test]
+    fn module_save_of_the_same_combination_keeps_the_registration() {
+        let previous = plain_hotkey(vec![HotkeyModifier::Ctrl], "F9");
+        let candidate = previous.clone();
+        let registrar = ScriptedRegistrar::serving(vec![Ok(false)]);
+
+        let change = apply_module_binding_change(&registrar, "sound_panel", &previous, &candidate)
+            .expect("the re-save must apply");
+
+        assert!(!change.registered_candidate);
+        assert!(!change.released_previous);
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F9", true),
+            "only the ownership check of the own combination runs"
+        );
+    }
+
+    /// A Windows refusal of the new combination fails the save: only the
+    /// register attempt runs, the previous registration is never released —
+    /// profile and runtime both keep the previous binding.
+    #[test]
+    fn module_save_os_refusal_fails_without_releasing_the_previous() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+        let registrar = ScriptedRegistrar::serving(vec![Err(
+            "error 1409: the combination is in use".to_string(),
+        )]);
+
+        let error = apply_module_binding_change(&registrar, "sound_panel", &previous, &candidate)
+            .expect_err("an OS refusal must fail the save");
+        assert!(error.contains("in use"), "{error}");
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F10", true),
+            "only the register attempt runs; the previous registration stays"
+        );
+    }
+
+    /// A foreign in-app registration refuses the save before anything moves.
+    #[test]
+    fn module_save_refuses_a_foreign_registration_without_touching_anything() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+        let mut registrar = ScriptedRegistrar::serving(vec![]);
+        registrar.foreign = true;
+
+        let error = apply_module_binding_change(&registrar, "sound_panel", &previous, &candidate)
+            .expect_err("a foreign in-app registration must refuse the save");
+        assert!(error.contains("другим компонентом"), "{error}");
+        assert!(
+            registrar.steps().is_empty(),
+            "the runtime must stay untouched on a foreign refusal"
+        );
+    }
+
+    /// A failed release of the previous registration rolls the new
+    /// registration back instead of holding both combinations.
+    #[test]
+    fn module_save_failed_release_rolls_the_new_registration_back() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+        let registrar = ScriptedRegistrar::serving(vec![
+            Ok(true),
+            Err("Windows refused the release".to_string()),
+            Ok(true),
+        ]);
+
+        let error = apply_module_binding_change(&registrar, "sound_panel", &previous, &candidate)
+            .expect_err("a failed release must fail the step");
+        assert!(error.contains("refused the release"), "{error}");
+        assert!(
+            error.contains("the runtime change was rolled back"),
+            "{error}"
+        );
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 3, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F10", true),
+            "the candidate registers first"
+        );
+        assert_eq!(
+            (steps[1].key.as_str(), steps[1].enabled),
+            ("F9", false),
+            "the release of the previous one fails"
+        );
+        assert_eq!(
+            (steps[2].key.as_str(), steps[2].enabled),
+            ("F10", false),
+            "the rollback releases the just-registered candidate"
+        );
+    }
+
+    /// Local, empty and disabled candidates register nothing: only the
+    /// replaced registration is released, through the ownership rules.
+    #[test]
+    fn module_save_local_disabled_and_empty_candidates_never_register() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+
+        // A main-window-local name never reaches the OS register path.
+        let registrar = ScriptedRegistrar::serving(vec![Ok(false)]);
+        let change = apply_module_binding_change(
+            &registrar,
+            "return_previous_window",
+            &previous,
+            &candidate,
+        )
+        .expect("a local save must apply");
+        assert!(!change.registered_candidate);
+        assert!(!change.released_previous);
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert!(!steps[0].enabled);
+
+        // A disabled candidate releases the stored registration instead.
+        let mut disabled = candidate.clone();
+        disabled.enabled = false;
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+        let change = apply_module_binding_change(&registrar, "sound_panel", &previous, &disabled)
+            .expect("a disabled save must apply");
+        assert!(!change.registered_candidate);
+        assert!(change.released_previous);
+
+        // An empty candidate (clearing) does the same.
+        let cleared = Hotkey {
+            modifiers: vec![],
+            key: String::new(),
+            enabled: true,
+        };
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+        let change = apply_module_binding_change(&registrar, "sound_panel", &previous, &cleared)
+            .expect("a clearing save must apply");
+        assert!(!change.registered_candidate);
+        assert!(change.released_previous);
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert!(!steps[0].enabled);
+    }
+
+    /// The rollback undoes the recorded change in reverse: the
+    /// just-registered candidate is released first, the previous
+    /// registration comes back after.
+    #[test]
+    fn module_rollback_releases_the_candidate_then_restores_the_previous() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+        let change = GlobalRuntimeChange {
+            registered_candidate: true,
+            released_previous: true,
+        };
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true), Ok(true)]);
+
+        rollback_module_binding_change(&registrar, "sound_panel", &previous, &candidate, &change)
+            .expect("the rollback must land");
+
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 2, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F10", false),
+            "the just-registered candidate is released first"
+        );
+        assert_eq!(
+            (steps[1].key.as_str(), steps[1].enabled),
+            ("F9", true),
+            "the previous registration is restored last"
+        );
+    }
+
+    /// A save that only released the stored registration (a disabled or empty
+    /// candidate) is rolled back by restoring exactly that registration;
+    /// there is nothing of its own to release.
+    #[test]
+    fn module_rollback_of_a_pure_release_restores_the_previous_registration() {
+        let previous = plain_hotkey(vec![], "F9");
+        let candidate = plain_hotkey(vec![], "F10");
+        let change = GlobalRuntimeChange {
+            registered_candidate: false,
+            released_previous: true,
+        };
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+
+        rollback_module_binding_change(&registrar, "sound_panel", &previous, &candidate, &change)
+            .expect("the rollback must land");
+
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert_eq!((steps[0].key.as_str(), steps[0].enabled), ("F9", true));
+    }
+
+    /// Rolling a disable back re-registers the released combination: the
+    /// restored record carries the enabled flag even though the disable's own
+    /// candidate has it off.
+    #[test]
+    fn module_toggle_disable_rollback_re_registers_the_released_combination() {
+        let stored = plain_hotkey(vec![], "F9");
+        let mut disabled = stored.clone();
+        disabled.enabled = false;
+        let change = GlobalRuntimeChange {
+            registered_candidate: false,
+            released_previous: true,
+        };
+        let mut restored = disabled.clone();
+        restored.enabled = true;
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+
+        rollback_module_binding_change(&registrar, "sound_panel", &restored, &disabled, &change)
+            .expect("the rollback must land");
+
+        let steps = registrar.steps();
+        assert_eq!(steps.len(), 1, "unexpected steps: {steps:?}");
+        assert_eq!(
+            (steps[0].key.as_str(), steps[0].enabled),
+            ("F9", true),
+            "the released registration must come back"
+        );
+    }
+
+    /// The toggle shape is the save transition against the candidate record
+    /// itself: enabling registers only, disabling releases only.
+    #[test]
+    fn module_toggle_enable_and_disable_drive_the_registration_both_ways() {
+        let candidate = plain_hotkey(vec![], "F9");
+
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+        let change = apply_module_binding_change(&registrar, "sound_panel", &candidate, &candidate)
+            .expect("the enable must apply");
+        assert!(change.registered_candidate);
+        assert!(!change.released_previous);
+        assert_eq!(registrar.steps().len(), 1);
+
+        let mut off = candidate.clone();
+        off.enabled = false;
+        let registrar = ScriptedRegistrar::serving(vec![Ok(true)]);
+        let change = apply_module_binding_change(&registrar, "sound_panel", &candidate, &off)
+            .expect("the disable must apply");
+        assert!(!change.registered_candidate);
+        assert!(change.released_previous);
+        assert_eq!(registrar.steps().len(), 1);
+        assert!(!registrar.steps()[0].enabled);
+    }
+
+    /// `GlobalBindingSave` derives `(previous, candidate)` per mode and
+    /// persists exactly the validated candidate: Set writes the request,
+    /// Reset writes the canonical default with the stored switch kept.
+    #[test]
+    fn global_binding_save_derives_the_candidate_and_persists_it() {
+        let (mgr, dir) = temp_settings_manager();
+
+        let request = plain_hotkey(vec![HotkeyModifier::Ctrl], "F9");
+        let snapshot = snapshot_of(mgr.load().unwrap().hotkeys, None);
+        let (previous, candidate) = GlobalBindingSave::Set(request.clone())
+            .candidate(&snapshot, "sound_panel")
+            .expect("a listed name must resolve");
+        assert_eq!(previous, snapshot.hotkeys.sound_panel);
+        assert_eq!(candidate, request);
+
+        let mut disabled_profile = HotkeySettings::default();
+        disabled_profile.sound_panel.enabled = false;
+        let (_, reset_candidate) = GlobalBindingSave::Reset
+            .candidate(&snapshot_of(disabled_profile, None), "sound_panel")
+            .expect("a listed name must resolve");
+        let default = global_hotkey_default("sound_panel").unwrap();
+        assert_eq!(
+            reset_candidate,
+            Hotkey {
+                enabled: false,
+                ..default.clone()
+            },
+            "the reset keeps the stored switch"
+        );
+
+        assert!(GlobalBindingSave::Set(request.clone())
+            .candidate(&snapshot, "bogus")
+            .is_err());
+        assert!(GlobalBindingSave::Reset
+            .candidate(&snapshot, "bogus")
+            .is_err());
+
+        GlobalBindingSave::Set(request.clone())
+            .persist(&mgr, "sound_panel", &request)
+            .expect("the Set persist must land");
+        assert_eq!(mgr.load().unwrap().hotkeys.sound_panel, request);
+
+        let stored = mgr.load().unwrap().hotkeys.sound_panel;
+        let persisted = GlobalBindingSave::Reset
+            .persist(&mgr, "sound_panel", &stored)
+            .expect("the Reset persist must land");
+        assert_eq!(
+            persisted,
+            Hotkey {
+                enabled: true,
+                ..default.clone()
+            }
+        );
+        assert_eq!(mgr.load().unwrap().hotkeys.sound_panel, persisted);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed step is reported with the rollback outcome: a clean rollback
+    /// is stated, a failing one is named on top instead of being swallowed.
+    #[test]
+    fn combine_with_rollback_reports_both_outcomes() {
+        let error = "persist failed: disk".to_string();
+        assert_eq!(
+            combine_with_rollback(error.clone(), Ok(())),
+            "persist failed: disk; the runtime change was rolled back"
+        );
+        let both = combine_with_rollback(error, Err("os refused".to_string()));
+        assert!(both.contains("persist failed: disk"), "{both}");
+        assert!(
+            both.contains("rolling the runtime change back failed: os refused"),
+            "{both}"
         );
     }
 }

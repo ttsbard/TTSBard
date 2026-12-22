@@ -745,6 +745,7 @@ pub enum LocalCueError {
     /// The local output device could not be resolved (removed, invalid id,
     /// no system default).
     DeviceUnavailable,
+    SpeakerDisabled,
     /// The resolved local output matches the configured virtual microphone
     /// or is an obvious virtual device: playing it would leak the cue into
     /// a broadcast, so the playback is refused.
@@ -758,6 +759,7 @@ impl LocalCueError {
             Self::FileUnreadable => "file_unreadable",
             Self::DecodeFailed => "decode_failed",
             Self::DeviceUnavailable => "device_unavailable",
+            Self::SpeakerDisabled => "speaker_disabled",
             Self::VirtualMicConflict => "virtual_mic_conflict",
         }
     }

@@ -336,11 +336,10 @@ impl AppState {
         {
             return true;
         }
-        // ROADMAP-151: a native recording session suppresses the same
+        // ROADMAP-154: a prepared recording session suppresses the same
         // consumers as the DOM flag — the OCR key, the sound panel, the main
-        // window — and keeps them quiet until the keys it left held are
-        // released.
-        crate::hotkey_recorder::runtime::own_commands_blocked()
+        // window — for exactly as long as the session runs.
+        crate::hotkey_sessions::own_commands_blocked()
     }
 
     pub fn set_hotkey_recording(&self, recording: bool) {

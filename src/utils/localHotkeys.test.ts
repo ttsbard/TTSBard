@@ -3,12 +3,14 @@ import {
   storedKeyToCode,
   modifiersMatch,
   matchesLocalHotkey,
+  isNumpadNavigation,
   type LocalHotkeyEvent,
 } from './localHotkeys'
 
 function ev(partial: Partial<LocalHotkeyEvent> & Pick<LocalHotkeyEvent, 'code'>): LocalHotkeyEvent {
   return {
     code: partial.code,
+    key: partial.key,
     ctrlKey: partial.ctrlKey ?? false,
     shiftKey: partial.shiftKey ?? false,
     altKey: partial.altKey ?? false,
@@ -45,6 +47,40 @@ describe('modifiersMatch', () => {
   })
 })
 
+describe('isNumpadNavigation', () => {
+  it('detects navigation names on digit and decimal codes', () => {
+    expect(isNumpadNavigation({ code: 'Numpad1', key: 'End' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad7', key: 'Home' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad0', key: 'Insert' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'NumpadDecimal', key: 'Delete' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad5', key: 'Clear' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad9', key: 'PageUp' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad3', key: 'PageDown' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad4', key: 'ArrowLeft' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad8', key: 'ArrowUp' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad6', key: 'ArrowRight' })).toBe(true)
+    expect(isNumpadNavigation({ code: 'Numpad2', key: 'ArrowDown' })).toBe(true)
+  })
+
+  it('keeps digits, decimal, arithmetic and NumpadEnter executable', () => {
+    expect(isNumpadNavigation({ code: 'Numpad1', key: '1' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadDecimal', key: '.' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadDecimal', key: ',' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadAdd', key: '+' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadSubtract', key: '-' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadMultiply', key: '*' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadDivide', key: '/' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'NumpadEnter', key: 'Enter' })).toBe(false)
+  })
+
+  it('ignores navigation names on keys outside the numeric pad', () => {
+    expect(isNumpadNavigation({ code: 'End', key: 'End' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'Home', key: 'Home' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'Delete', key: 'Delete' })).toBe(false)
+    expect(isNumpadNavigation({ code: 'Digit1', key: '1' })).toBe(false)
+  })
+})
+
 describe('matchesLocalHotkey', () => {
   it('matches a bare NumPad binding by physical code', () => {
     const binding = { modifiers: [], key: 'NUMPAD5' }
@@ -53,10 +89,10 @@ describe('matchesLocalHotkey', () => {
     expect(matchesLocalHotkey(binding, ev({ code: 'Numpad6' }))).toBe(false)
   })
 
-  it('ignores the key text, so a Num-Lock-off event still fires the binding', () => {
+  it('passes Num-Lock navigation through instead of firing the binding', () => {
     // With Num Lock off the same physical key reports a navigation `key`
-    // ('ArrowLeft' for Numpad4) while `code` stays 'Numpad4'; the event below
-    // carries that navigation text and must still match.
+    // ('ArrowLeft' for Numpad4). The command must neither fire nor suppress
+    // the event, so the editor keeps its navigation action.
     const binding = { modifiers: [], key: 'NUMPAD4' }
     const numLockOffEvent = {
       code: 'Numpad4',
@@ -66,7 +102,27 @@ describe('matchesLocalHotkey', () => {
       altKey: false,
       metaKey: false,
     }
-    expect(matchesLocalHotkey(binding, numLockOffEvent)).toBe(true)
+    expect(matchesLocalHotkey(binding, numLockOffEvent)).toBe(false)
+  })
+
+  it('still fires the NumPad binding when the pad delivers a digit', () => {
+    const binding = { modifiers: [], key: 'NUMPAD4' }
+    expect(matchesLocalHotkey(binding, { code: 'Numpad4', key: '4', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false })).toBe(true)
+    expect(matchesLocalHotkey({ modifiers: [], key: 'NUMPAD_DECIMAL' }, { code: 'NumpadDecimal', key: '.', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false })).toBe(true)
+  })
+
+  it('decides by the delivered key text without compensating Shift', () => {
+    const binding = { modifiers: ['shift'], key: 'NUMPAD1' }
+    // Num Lock on + Shift delivers navigation (End) — pass through.
+    expect(matchesLocalHotkey(binding, { code: 'Numpad1', key: 'End', ctrlKey: false, shiftKey: true, altKey: false, metaKey: false })).toBe(false)
+    // Num Lock off + Shift delivers the digit — fire.
+    expect(matchesLocalHotkey(binding, { code: 'Numpad1', key: '1', ctrlKey: false, shiftKey: true, altKey: false, metaKey: false })).toBe(true)
+  })
+
+  it('keeps the code-only comparison for keyless synthetic events', () => {
+    // Real keyboard events always carry `key`; only synthetic payloads omit
+    // it, and those cannot be classified as navigation.
+    expect(matchesLocalHotkey({ modifiers: [], key: 'NUMPAD4' }, ev({ code: 'Numpad4' }))).toBe(true)
   })
 
   it('matches NumPad operators with modifiers', () => {

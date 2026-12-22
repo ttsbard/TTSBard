@@ -8,9 +8,11 @@
  *
  * Num Lock contract: the DOM reports `event.code` as the physical key
  * (`Numpad5`) in both Num Lock states, while `event.key` switches between the
- * digit and a navigation name. Matching below uses `event.code` only, so a
- * local NumPad binding fires with Num Lock off too — unlike OS-registered
- * globals, which the system translates to navigation VKs in that state.
+ * digit and a navigation name. `isNumpadNavigation` flags the navigation half
+ * (Num Lock off, or Shift inverting the Num Lock state) and matching passes
+ * those events through unsuppressed so the editor keeps End/arrows — the
+ * contract's "Локальный запуск" rule. Digit events still fire the binding;
+ * arithmetic NumPad keys and NumpadEnter never navigate.
  */
 
 import { numpadCodeFromKeyName } from './interceptKeys'
@@ -23,6 +25,8 @@ export interface LocalHotkeyBinding {
 
 export interface LocalHotkeyEvent {
   code: string
+  /** DOM key text; optional because only synthetic events omit it. */
+  key?: string
   ctrlKey: boolean
   shiftKey: boolean
   altKey: boolean
@@ -38,6 +42,37 @@ export function storedKeyToCode(key: string): string {
   if (/^[A-Z]$/.test(key)) return `Key${key}`
   if (/^[0-9]$/.test(key)) return `Digit${key}`
   return key
+}
+
+/**
+ * NumPad navigation-capable codes: only the digit keys and the decimal key can
+ * deliver a navigation name (Num Lock off, or Shift inverting the Num Lock
+ * state). Arithmetic keys and NumpadEnter are available in both modes and are
+ * deliberately excluded.
+ */
+const NUMPAD_NAVIGATION_CODES = new Set([
+  'Numpad0', 'Numpad1', 'Numpad2', 'Numpad3', 'Numpad4',
+  'Numpad5', 'Numpad6', 'Numpad7', 'Numpad8', 'Numpad9',
+  'NumpadDecimal',
+])
+
+/** DOM `key` names the numeric pad delivers when navigation wins over digits. */
+const NUMPAD_NAVIGATION_KEYS = new Set([
+  'Home', 'End', 'Insert', 'Delete', 'Clear',
+  'PageUp', 'PageDown',
+  'ArrowLeft', 'ArrowUp', 'ArrowRight', 'ArrowDown',
+])
+
+/**
+ * Whether a `keydown` event is the numeric pad delivering navigation instead
+ * of a digit (Num Lock off, or Shift overriding the Num Lock state). Detected
+ * purely from the event — Num Lock is not tracked and Shift is not
+ * compensated. Such events must stay unsuppressed so the editor keeps
+ * End/arrows; matching helpers below skip them before the physical code
+ * comparison. Physical navigation keys (`code=End`) are not affected.
+ */
+export function isNumpadNavigation(event: Pick<KeyboardEvent, 'code' | 'key'>): boolean {
+  return NUMPAD_NAVIGATION_CODES.has(event.code) && NUMPAD_NAVIGATION_KEYS.has(event.key)
 }
 
 export function modifiersMatch(event: LocalHotkeyEvent, hotkeyModifiers: string[]): boolean {
@@ -58,12 +93,17 @@ export function modifiersMatch(event: LocalHotkeyEvent, hotkeyModifiers: string[
 /**
  * Whether a `keydown` event matches an enabled stored binding: physical code
  * plus the exact modifier set. Disabled or empty bindings never match.
+ * NumPad navigation events (`code=Numpad1`, `key=End`) never match so the
+ * command neither fires nor suppresses the editor's own action; keyless
+ * synthetic events cannot be classified and keep the code-only comparison.
  */
 export function matchesLocalHotkey(
   binding: LocalHotkeyBinding | undefined | null,
   event: LocalHotkeyEvent,
 ): boolean {
   if (!binding || !binding.key || binding.enabled === false) return false
+  const { key } = event
+  if (key !== undefined && isNumpadNavigation({ code: event.code, key })) return false
   return event.code === storedKeyToCode(binding.key) && modifiersMatch(event, binding.modifiers)
 }
 

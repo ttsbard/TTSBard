@@ -4,10 +4,15 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { createAsyncCleanupScope } from '../utils/asyncCleanup'
 import { resolveInterceptKey, formatInterceptKey, isKnownInterceptKey } from '../utils/interceptKeys'
-import { createNativeRecorderController } from '../composables/useNativeHotkeyRecorder'
+import {
+  getSharedWindowHotkeyRecorder,
+  HOTKEY_RECORDING_FORCE_RESTORED_EVENT,
+  forceRestoredSessionId,
+  presentHotkeyFailure,
+  type WindowHotkeyCapture,
+} from '../composables/useWindowHotkeyRecorder'
 import { normalizeCommandError } from '../ipc/commandError'
 import {
-  isMainWindowOutputControlsRecording,
   setMainWindowOutputControlsRecording,
 } from '../composables/useMainWindowOutputControls'
 import { Crosshair, Trash2, Keyboard, Check, X, TriangleAlert } from 'lucide-vue-next'
@@ -30,20 +35,16 @@ const isLoading = ref(false)
 const settings = ref<InterceptSettingsDto | null>(null)
 const recordingKey = ref(false)
 const recordingBusy = ref(false)
-let recordingGeneration = 0
 let recordingOperation: Promise<void> = Promise.resolve()
-// Session isolation (same contract as HotkeysPanel, different key rules):
-// capture-phase listeners swallow every key event while the session lives;
-// after it ends they stay only for the release drain of the keys still held,
-// so the release of the assigned key and Escape repeats leak nowhere.
-let sessionActive = false
-let sessionDraining = false
-const sessionHeldCodes = new Set<string>()
-let drainTimeoutId: ReturnType<typeof setTimeout> | null = null
-let nativeModeActive = false
-let usedDomFallback = false
+
+// The window-level recorder shared with the other recording surfaces; this
+// panel's sessions are identified by their own owner object, so a cancel
+// from a stale instance never touches a newer panel's session.
+const hotkeyRecorder = getSharedWindowHotkeyRecorder()
+const panelOwner = { surface: 'intercept-panel' }
+
 // Panel-level mirror of the shared recording claim: every release idempotent,
-// so a strip path and the in-flight start's own rollback can both call it.
+// so a cancel path and the session callbacks can both call it.
 let sessionClaimActive = false
 
 function claimRecordingGuard() {
@@ -56,13 +57,6 @@ function releaseRecordingGuard() {
   if (!sessionClaimActive) return
   sessionClaimActive = false
   setMainWindowOutputControlsRecording('intercept-panel', false)
-}
-
-// Whether a recording surface other than this panel currently holds the
-// shared frontend claim: such an owner is responsible for the shared backend
-// flag, so this panel's cleanup must not clear it.
-function hasOtherRecordingClaim(): boolean {
-  return isMainWindowOutputControlsRecording() && !sessionClaimActive
 }
 
 const keyOccupied = ref(false)
@@ -81,44 +75,71 @@ const messageState = ref<'error' | 'success' | 'warning' | null>(null)
 let messageTimeoutId: ReturnType<typeof setTimeout> | null = null
 const listenerScope = createAsyncCleanupScope()
 
-function finishNativeRecording(drainHeldKeys: boolean) {
+// The backend session id of this panel's live recording (hotkey_sessions.rs):
+// `prepare_hotkey_recording` hands it out, `restore` consumes it, and the
+// force-restored event is matched against it. Recording sessions are
+// serialized by the shared recorder, so at most one id lives here at a time.
+let preparedSessionId: number | null = null
+
+// The Rust recording monitor restores a session abandoned past the emergency
+// timeout and announces it with `hotkey-recording://force-restored`
+// (hotkey_sessions.rs). The panel that prepared that exact session cancels
+// its recording without saving; foreign ids change nothing here.
+listenerScope.track(
+  listen(HOTKEY_RECORDING_FORCE_RESTORED_EVENT, (event) => {
+    const sessionId = forceRestoredSessionId(event.payload)
+    if (sessionId === null || sessionId !== preparedSessionId) return
+    cancelRecordingKey()
+    if (props.active) showMessage(t('hotkeys.recording_force_restored'), 'warning')
+  }),
+)
+
+/** Ends the recording UI: the controller keeps draining the held keys. */
+function finishRecordingUi() {
   recordingKey.value = false
-  if (drainHeldKeys && sessionHeldCodes.size > 0) {
-    sessionDraining = true
-    armDrainTimeout()
-    releaseRecordingGuard()
-  } else {
-    detachSessionListeners()
-    releaseRecordingGuard()
-  }
+  releaseRecordingGuard()
 }
 
-const nativeRecorder = createNativeRecorderController({
-  onCompleted(combo) {
-    if (!nativeModeActive || !recordingKey.value) return
-    nativeModeActive = false
-    usedDomFallback = false
-    const canonicalName = combo.key?.name ?? null
-    if (!canonicalName) {
-      finishNativeRecording(true)
-      return
+function showSessionError(error: unknown) {
+  if (!props.active || listenerScope.disposed) return
+  // Coded refusals of the recording lifecycle (PTT busy, a running background
+  // capture, …) are presented through the shared localization map — codes and
+  // backend text never reach the user; the benign stale-session answer stays
+  // silent; anything else keeps the generic prefix with the IPC detail.
+  const view = presentHotkeyFailure(error)
+  if (view.message !== null) {
+    showMessage(view.message, 'error')
+    return
+  }
+  if (view.benign) return
+  showMessage(t('intercept.error.generic', { detail: normalizeCommandError(error).message }), 'error')
+}
+
+/**
+ * Intercept key rules on top of the captured physical key (hotkeys-contract
+ * §1 «Перехват»: the stored key matches regardless of modifiers). Returns
+ * `null` for a key this panel must keep waiting on: an unsuitable key in
+ * restricted mode or a key already bound here — the recording continues.
+ */
+function resolveInterceptCandidate(capture: WindowHotkeyCapture, allowAnyKey: boolean): string | null {
+  const canonicalName = resolveInterceptKey(
+    { key: capture.key ?? '', code: capture.code, keyCode: capture.keyCode ?? 0, repeat: false },
+    allowAnyKey,
+  )
+  if (canonicalName === null) {
+    if (!allowAnyKey) {
+      showMessage(t('intercept.error.numpad_only'), 'warning')
     }
-    if (settings.value?.bindings.some((binding) => binding.key === canonicalName)) {
-      finishNativeRecording(true)
-      showMessage(t('intercept.key_occupied'), 'warning')
-      return
-    }
+    return null
+  }
+  if (settings.value?.bindings.some((binding) => binding.key === canonicalName)) {
     clearOccupied()
-    recordingKeyFor.value = canonicalName
-    finishNativeRecording(true)
-  },
-  onCancelled() {
-    if (!nativeModeActive && !recordingKey.value) return
-    nativeModeActive = false
-    usedDomFallback = false
-    finishNativeRecording(true)
-  },
-})
+    keyOccupied.value = true
+    occupiedTimeoutId = setTimeout(clearOccupied, 2000)
+    return null
+  }
+  return canonicalName
+}
 
 const ACTION_IDS = [
   'show_main_window',
@@ -177,252 +198,83 @@ async function toggleAllowAnyKey(event: Event) {
   }
 }
 
-function attachSessionListeners() {
-  document.addEventListener('keydown', handleKeyDown, true)
-  document.addEventListener('keyup', handleKeyUp, true)
-  window.addEventListener('blur', handleWindowBlur)
-}
-
-function detachSessionListeners() {
-  document.removeEventListener('keydown', handleKeyDown, true)
-  document.removeEventListener('keyup', handleKeyUp, true)
-  window.removeEventListener('blur', handleWindowBlur)
-  sessionActive = false
-  sessionDraining = false
-  sessionHeldCodes.clear()
-  if (drainTimeoutId !== null) {
-    clearTimeout(drainTimeoutId)
-    drainTimeoutId = null
-  }
-}
-
-// The swallow stays only while the keys held at session end are physically
-// down; a lost keyup (grabbed keyboard, focus change without blur delivery)
-// must not keep it installed forever.
-function armDrainTimeout() {
-  if (drainTimeoutId !== null) return
-  drainTimeoutId = setTimeout(() => {
-    detachSessionListeners()
-    releaseRecordingGuard()
-  }, 10_000)
-}
-
-// Strip a session that owns no live capture — a start still in flight or a
-// release drain: the swallowing listeners and the frontend claim go now; the
-// in-flight start rolls the shared backend state back when it settles.
-function stripSession() {
-  if (!sessionActive) return
-  detachSessionListeners()
-  releaseRecordingGuard()
-}
-
-async function restoreRecording(unregistered: boolean) {
-  let failure: unknown
-  // A newer recording session (the hotkeys panel) owns the shared flag: only
-  // the last claimant clears it; its own cleanup will restore the state.
-  if (!hasOtherRecordingClaim()) {
-    try {
-      await invoke('set_hotkey_recording', { recording: false })
-    } catch (e) {
-      failure = e
-    }
-  }
-  // A failed flag reset must not prevent restoring global registrations.
-  if (unregistered) {
-    try {
-      await invoke('reregister_hotkeys_cmd')
-    } catch (e) {
-      failure ??= e
-    }
-  }
-  if (failure && props.active && !listenerScope.disposed) {
-    showMessage(t('intercept.error.generic', { detail: normalizeCommandError(failure).message }), 'error')
-  }
-}
-
 function startRecordingKey(): Promise<void> {
   if (!settings.value || !props.active || listenerScope.disposed || isLoading.value || savingAllowAnyKey.value || recordingBusy.value || recordingKey.value || recordingKeyFor.value) return Promise.resolve()
-  const generation = ++recordingGeneration
   recordingBusy.value = true
-  // Same frontend guard contract as HotkeysPanel: the guard and the session
-  // listeners go up before the backend answers, so the window between the
-  // record click and the IPC response is isolated too — the root output
-  // listener must not consume the key being recorded. Every exit path tears
-  // the session down (restoreRecording rollback, cancel, unmount), regardless
-  // of IPC success.
+  // Same frontend guard contract as the other recording surfaces: the claim
+  // goes up before the backend answers, so the window between the record
+  // click and the IPC response is isolated too — the root output listener
+  // must not consume the key being recorded. Every exit path releases it
+  // (capture, cancel, error), regardless of IPC success.
   claimRecordingGuard()
-  sessionActive = true
-  sessionDraining = false
-  sessionHeldCodes.clear()
-  attachSessionListeners()
   clearOccupied()
   recordingKeyFor.value = null
   errorMessage.value = null
-  recordingOperation = (async () => {
-    let setRecordingFlag = false
-    let unregistered = false
-    let started = false
-    try {
-      const outcome = await nativeRecorder.start(
-        { mode: 'intercept', allow_any_key: settings.value?.allow_any_key ?? false },
-        () => {
-          nativeModeActive = true
-          usedDomFallback = false
-          recordingKey.value = true
-        },
-      )
-      if (outcome === 'cancelled' || !props.active || listenerScope.disposed || generation !== recordingGeneration) {
-        if (outcome === 'native') {
-          nativeModeActive = false
-          nativeRecorder.cancel()
-        }
-        return
+  const allowAnyKey = settings.value.allow_any_key
+  recordingOperation = hotkeyRecorder
+    .start({
+      owner: panelOwner,
+      // Restricted mode keeps the Escape cancel; unrestricted mode records
+      // Escape like any other key.
+      escapeCancels: !allowAnyKey,
+      prepare: async () => {
+        preparedSessionId = await invoke<number>('prepare_hotkey_recording')
+      },
+      restore: async () => {
+        const sessionId = preparedSessionId
+        preparedSessionId = null
+        // A failed prepare rolled the backend back itself: nothing to restore.
+        if (typeof sessionId !== 'number') return
+        await invoke('restore_hotkey_recording', { sessionId })
+      },
+      toCandidate: (capture) => resolveInterceptCandidate(capture, allowAnyKey),
+      // The intercept binding is persisted by the confirmation row after the
+      // user picks an action; the session itself persists nothing.
+      save: async () => {},
+      onCaptured: (canonicalName) => {
+        clearOccupied()
+        recordingKeyFor.value = canonicalName
+        finishRecordingUi()
+      },
+      onCancelled: () => finishRecordingUi(),
+      onPrepareError: (error) => {
+        finishRecordingUi()
+        showSessionError(error)
+      },
+      onRestoreError: (error) => showSessionError(error),
+    })
+    .then((outcome) => {
+      if (outcome === 'recording') {
+        recordingKey.value = true
+      } else {
+        // The callbacks above already tore the UI down; keep it consistent
+        // for any path that could skip them.
+        finishRecordingUi()
       }
-      if (outcome === 'native') {
-        started = true
-        return
-      }
-
-      // Legacy DOM fallback when the Windows low-level hook is unavailable.
-      usedDomFallback = true
-      setRecordingFlag = true
-      await invoke('set_hotkey_recording', { recording: true })
-      if (!props.active || listenerScope.disposed || generation !== recordingGeneration) return
-      // Even a partial unregister failure needs registration restoration.
-      unregistered = true
-      await invoke('unregister_hotkeys')
-      if (!props.active || listenerScope.disposed || generation !== recordingGeneration) return
-      recordingKey.value = true
-      started = true
-    } catch (e) {
-      if (props.active && !listenerScope.disposed && generation === recordingGeneration) {
-        showMessage(t('intercept.error.generic', { detail: normalizeCommandError(e).message }), 'error')
-      }
-    } finally {
-      if (!started) {
-        // This start owns the listeners and the claim until a teardown replaced
-        // them; no newer session can exist while it is in flight.
-        nativeModeActive = false
-        usedDomFallback = false
-        detachSessionListeners()
-        releaseRecordingGuard()
-        if (setRecordingFlag) {
-          await restoreRecording(unregistered)
-        }
-      }
+    })
+    .finally(() => {
       recordingBusy.value = false
-    }
-  })()
+    })
   return recordingOperation
 }
 
-function cancelRecordingKey(clearSelection = true, drainHeldKeys = false): Promise<void> {
-  recordingGeneration += 1
-  const wasRecording = recordingKey.value
-  const wasDomFallback = usedDomFallback
-  nativeModeActive = false
-  usedDomFallback = false
-  nativeRecorder.cancel()
+function cancelRecordingKey(clearSelection = true): void {
+  hotkeyRecorder.cancel(panelOwner)
   clearOccupied()
-  recordingKey.value = false
+  // A live session fires `onCancelled` synchronously; a start still in flight
+  // (or queued behind another surface's restore) is marked cancelled and
+  // finishes through the same callback when the backend settles it.
+  finishRecordingUi()
   if (clearSelection) recordingKeyFor.value = null
-  // An in-flight start (or a leftover drain) owns no live capture: strip it
-  // now; the in-flight start rolls the backend state back when it settles.
-  if (!wasRecording) {
-    stripSession()
-    return recordingOperation
-  }
-  // Live session: with `drainHeldKeys` the swallowing listeners stay until
-  // the held keys (the assigned key, Escape) are released, so their releases
-  // and repeats leak nowhere; the frontend guard itself drops now — the
-  // capture is over and the surface contract keeps the actions usable.
-  if (drainHeldKeys && sessionHeldCodes.size > 0) {
-    sessionDraining = true
-    armDrainTimeout()
-    releaseRecordingGuard()
-  } else {
-    detachSessionListeners()
-    releaseRecordingGuard()
-  }
-  if (!wasDomFallback) {
-    return recordingOperation
-  }
-  recordingBusy.value = true
-  recordingOperation = restoreRecording(true).finally(() => { recordingBusy.value = false })
-  return recordingOperation
 }
 
 watch(() => props.active, (active) => {
   if (!active) {
-    void cancelRecordingKey()
+    cancelRecordingKey()
     recordingKeyFor.value = null
     newBindingAction.value = 'show_main_window'
   }
 }, { flush: 'sync' })
-
-// Focus loss ends the session: the keys that would finish or cancel it are
-// gone with the focus, so nothing may stay half-armed across the blur.
-function handleWindowBlur() {
-  void cancelRecordingKey()
-}
-
-function handleKeyDown(e: KeyboardEvent) {
-  if (!sessionActive || !props.active) return
-  // The session owns the keyboard: no default action and no later window
-  // handler may observe any key while it is live (repeats included).
-  e.preventDefault()
-  e.stopImmediatePropagation()
-  if (sessionDraining) {
-    // Release drain: swallow only, until the held keys are released.
-    return
-  }
-  sessionHeldCodes.add(e.code)
-  if (nativeModeActive) return
-  if (!recordingKey.value) return
-  if (e.repeat) return
-
-  const allowAnyKey = settings.value?.allow_any_key ?? false
-
-  if (e.key === 'Escape' && !allowAnyKey) {
-    // Only the recording ends; the Escape release and its auto-repeat are
-    // drained by the session listeners. The next separate Escape works
-    // normally again.
-    void cancelRecordingKey(true, true)
-    return
-  }
-
-  const canonicalName = resolveInterceptKey(e, allowAnyKey)
-  if (canonicalName === null) {
-    if (!allowAnyKey) {
-      showMessage(t('intercept.error.numpad_only'), 'warning')
-    }
-    return
-  }
-
-  if (settings.value?.bindings.some((binding) => binding.key === canonicalName)) {
-    clearOccupied()
-    keyOccupied.value = true
-    occupiedTimeoutId = setTimeout(clearOccupied, 2000)
-    return
-  }
-
-  clearOccupied()
-  recordingKeyFor.value = canonicalName
-  void cancelRecordingKey(false, true)
-}
-
-function handleKeyUp(e: KeyboardEvent) {
-  if (!sessionActive) return
-  e.preventDefault()
-  e.stopImmediatePropagation()
-  sessionHeldCodes.delete(e.code)
-  if (sessionDraining && sessionHeldCodes.size === 0) {
-    // The swallow ends once every key held at session end is released.
-    detachSessionListeners()
-    releaseRecordingGuard()
-  }
-  if (nativeModeActive) return
-}
 
 async function saveBinding() {
   if (!recordingKeyFor.value || !settings.value || recordingBusy.value) return
@@ -468,7 +320,6 @@ function showMessage(msg: string, type: 'error' | 'success' | 'warning') {
 }
 
 onMounted(async () => {
-  void nativeRecorder.prepare()
   await loadSettings()
   // Payload приходит как весь AppEvent enum ({"InterceptionChanged": <bool>}),
   // а НЕ как чистый bool. Извлекаем реальное значение, иначе toggle «залипает»
@@ -488,13 +339,12 @@ onMounted(async () => {
 
 onUnmounted(() => {
   listenerScope.dispose()
-  nativeModeActive = false
-  nativeRecorder.dispose()
-  void cancelRecordingKey()
+  cancelRecordingKey()
   // Unconditional: the panel's own claim is dropped even if the session book
   // above had nothing left to roll back — a failed backend cleanup must not
-  // leave the main-window output toggles blocked after unmount.
-  detachSessionListeners()
+  // leave the main-window output toggles blocked after unmount. The shared
+  // recorder itself stays alive for the other recording surfaces; its
+  // session finishes (restore included) on its own.
   releaseRecordingGuard()
   clearOccupied()
   if (messageTimeoutId !== null) clearTimeout(messageTimeoutId)

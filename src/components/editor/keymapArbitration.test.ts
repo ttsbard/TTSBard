@@ -10,6 +10,7 @@ import type { HotkeyDto } from '../../types/settings'
 function event(init: Partial<KeyboardEvent> & Pick<KeyboardEvent, 'code'>) {
   return {
     code: init.code,
+    key: init.key,
     ctrlKey: init.ctrlKey ?? false,
     shiftKey: init.shiftKey ?? false,
     altKey: init.altKey ?? false,
@@ -159,12 +160,28 @@ describe('editor hotkey matching', () => {
     expect(matchesEditorHotkey(numpad5, event({ code: 'Numpad5', ctrlKey: true }))).toBe(false)
     expect(matchesEditorHotkey(numpad5, event({ code: 'Numpad6' }))).toBe(false)
 
-    // Num-Lock-off: the same physical key reports a navigation `key` text while
-    // `code` stays physical; matching below only reads the code, so this fires.
+    // Keyless synthetic events cannot be classified as navigation and keep the
+    // code-only comparison; the payload below stays `Numpad4`-only.
     expect(matchesEditorHotkey(
       { modifiers: [], key: 'NUMPAD4' },
       { code: 'Numpad4', ctrlKey: false, shiftKey: false, altKey: false, metaKey: false },
     )).toBe(true)
+
+    // Num-Lock-off navigation on the same physical keys stays unsuppressed for
+    // the editor: the binding must not steal End, but a digit event still
+    // fires (contract "Локальный запуск").
+    expect(matchesEditorHotkey(
+      { modifiers: [], key: 'NUMPAD1' },
+      event({ code: 'Numpad1', key: 'End' }),
+    )).toBe(false)
+    expect(matchesEditorHotkey(
+      { modifiers: [], key: 'NUMPAD1' },
+      event({ code: 'Numpad1', key: '1' }),
+    )).toBe(true)
+    expect(matchesEditorHotkey(
+      { modifiers: [], key: 'NUMPAD_DECIMAL' },
+      event({ code: 'NumpadDecimal', key: 'Delete' }),
+    )).toBe(false)
 
     const ctrlNumpadAdd: HotkeyDto = { modifiers: ['ctrl'], key: 'NUMPAD_ADD' }
     expect(matchesEditorHotkey(ctrlNumpadAdd, event({ code: 'NumpadAdd', ctrlKey: true }))).toBe(true)

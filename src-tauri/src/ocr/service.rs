@@ -48,6 +48,28 @@ pub enum OcrStatus {
     },
 }
 
+/// Where a start stopped (the outcome of [`OcrService::start`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// The runtime is live and the capture shortcut is registered.
+    Started,
+    /// An equivalent start is already running (`Starting`/`Ready`): a no-op,
+    /// not a failure.
+    AlreadyRunning,
+    /// The model/discovery/build stage failed and no runtime was installed.
+    /// The command layer unticks the persisted enable flag so the checkbox
+    /// stays truthful — a retry of the shortcut cannot repair a missing or
+    /// broken model.
+    StartFailed,
+    /// The shortcut registration was refused (the combination is occupied by
+    /// another process, or the combination is invalid). The rebuilt runtime
+    /// stays installed and the persisted binding/profile stay enabled: the
+    /// contract §4 «Недоступно» binding state, repairable by `retry_hotkey`
+    /// without a model reload («сохранить значение в профиле, показать
+    /// „Недоступно“ и предложить повторную активацию»).
+    RegistrationRefused,
+}
+
 /// Lifecycle delta to apply after an OCR settings save.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrTransition {
@@ -477,10 +499,13 @@ impl OcrService {
         &self.runtime
     }
 
-    /// Start the OCR runtime: scan packs, resolve the selected model, build the
-    /// runtime and register the capture shortcut. Any failure lands in a
-    /// terminal `Error` status.
-    pub async fn start<E, R>(&self, hotkey: &Hotkey, mut emit: E, register: R)
+    /// Start the OCR runtime: scan packs, resolve the selected model, build
+    /// the runtime and register the capture shortcut. Returns where the start
+    /// stopped (see [`StartOutcome`]): model-stage failures land in a terminal
+    /// `Error` with no runtime behind them, while a refused shortcut
+    /// registration keeps the rebuilt runtime installed — the contract §4
+    /// «Недоступно» binding state, repairable by a retry of the registration.
+    pub async fn start<E, R>(&self, hotkey: &Hotkey, mut emit: E, register: R) -> StartOutcome
     where
         E: FnMut(&OcrStatus),
         R: FnOnce(&Hotkey) -> Result<(), String>,
@@ -489,10 +514,19 @@ impl OcrService {
 
         // A concurrent or already-complete start is a no-op.
         if matches!(self.status(), OcrStatus::Ready | OcrStatus::Starting) {
-            return;
+            return StartOutcome::AlreadyRunning;
         }
 
         self.publish_status(OcrStatus::Starting, &mut emit);
+
+        // A start may find a runtime left installed by a previous start whose
+        // registration was refused (the busy state below). It is replaced
+        // wholesale: shut it down first so no ONNX session outlives the
+        // start, and a failed rebuild leaves nothing behind.
+        let previous = self.runtime.lock().await.take();
+        if let Some(previous) = previous {
+            let _ = previous.shutdown().await;
+        }
 
         let model_id = self.settings.read().await.model_id.clone();
 
@@ -503,7 +537,7 @@ impl OcrService {
                 },
                 &mut emit,
             );
-            return;
+            return StartOutcome::StartFailed;
         };
 
         let packs = self.discover_packs_blocking().await;
@@ -514,7 +548,7 @@ impl OcrService {
                 },
                 &mut emit,
             );
-            return;
+            return StartOutcome::StartFailed;
         };
 
         let runtime = match OcrRuntime::new(&descriptor).await {
@@ -526,15 +560,22 @@ impl OcrService {
                     },
                     &mut emit,
                 );
-                return;
+                return StartOutcome::StartFailed;
             }
         };
 
         if let Err(message) = register(hotkey) {
-            // A failed registration must not leak a live runtime.
-            let _ = runtime.shutdown().await;
+            // The registration was refused: the model is good, so the rebuilt
+            // runtime stays installed and the persisted binding/profile stay
+            // enabled — the honest state is the «Недоступно» binding, not an
+            // unticked feature. `retry_hotkey` (via `register_hotkey`, whose
+            // gate accepts exactly this `Error`-without-held-binding state)
+            // re-registers without a model reload; a stop or a settings
+            // change tears the runtime down as usual.
+            *self.runtime.lock().await = Some(runtime);
+            *self.runtime_active.lock() = true;
             self.publish_status(OcrStatus::Error { message }, &mut emit);
-            return;
+            return StartOutcome::RegistrationRefused;
         }
 
         *self.runtime.lock().await = Some(runtime);
@@ -542,6 +583,7 @@ impl OcrService {
         *self.runtime_active.lock() = true;
 
         self.publish_status(OcrStatus::Ready, &mut emit);
+        StartOutcome::Started
     }
 
     /// Stop the OCR runtime: release the shortcut, shut the runtime down, drop
@@ -625,93 +667,153 @@ impl OcrService {
     }
 
     /// Re-register the capture shortcut for a changed binding while the OCR
-    /// feature is enabled (`Ready`, `SelectingArea` or `Recognizing`).
+    /// feature is enabled (`Ready`, `SelectingArea` or `Recognizing`), and as
+    /// a repair of the busy-start `Error` (a refused registration with
+    /// nothing held): rebinding to the freshly saved combination IS the
+    /// repair, and success returns the honest status to `Ready`.
     ///
     /// The new binding is registered first and the old one released only after
-    /// that succeeds. On registration failure the old binding stays active and
-    /// `Error` is surfaced, keeping the persisted setting and the runtime in
-    /// agreement (roadmap «Настройки и runtime truth»).
+    /// that succeeds. On registration failure the old binding stays active,
+    /// the owner truth is unchanged and the error is returned — no `Error`
+    /// status is published, so a later rebind attempt stays possible. If the
+    /// old release is refused after the new registration landed, the new
+    /// registration is rolled back so the previous binding stays the only
+    /// held one and the old release error is reported. The rollback is
+    /// best-effort: if it is refused too, the error reports both reasons and
+    /// states that both combinations may be held — no clean rollback is
+    /// promised, and the owner truth keeps naming the previous binding.
     pub async fn reregister_hotkey<E, R, U>(
         &self,
         new_hotkey: &Hotkey,
         mut emit: E,
         register: R,
-        unregister: U,
-    ) where
+        mut unregister: U,
+    ) -> Result<(), String>
+    where
         E: FnMut(&OcrStatus),
         R: FnOnce(&Hotkey) -> Result<(), String>,
-        U: Fn(&Hotkey) -> Result<(), String>,
+        U: FnMut(&Hotkey) -> Result<(), String>,
     {
         let _guard = self.transition_lock.lock().await;
 
         // A rebind is valid while the feature is enabled, including during an
         // active one-shot session (`SelectingArea`/`Recognizing`): the new
         // binding is registered and the old released without disturbing the
-        // stored frame. Any other status (disabled, starting, error) is a no-op.
+        // stored frame. The busy-start `Error` (refused registration, nothing
+        // held) passes too. Any other status (disabled, starting, an `Error`
+        // WITH a held binding — a failed rebind that kept the old shortcut)
+        // is a no-op: a different binding must not silently displace the held
+        // one.
         match self.status() {
             OcrStatus::Ready | OcrStatus::SelectingArea | OcrStatus::Recognizing => {}
-            _ => return,
+            OcrStatus::Error { .. } if self.registered_hotkey.lock().is_none() => {}
+            _ => return Ok(()),
         }
 
         let old_hotkey = self.registered_hotkey.lock().clone();
         if old_hotkey.as_ref() == Some(new_hotkey) {
-            return;
+            return Ok(());
         }
 
         if let Err(message) = register(new_hotkey) {
-            self.publish_status(OcrStatus::Error { message }, &mut emit);
-            return;
+            // The new combination is refused: the old binding stays live and
+            // the owner truth is unchanged. The status is left as it is so a
+            // later rebind attempt stays possible; the caller reports the
+            // failure.
+            return Err(message);
         }
 
         if let Some(old) = &old_hotkey {
             if let Err(error) = unregister(old) {
-                tracing::warn!(
-                    error = %error,
-                    "Failed to unregister old OCR hotkey after rebind"
-                );
+                // The new registration landed but the previous release was
+                // refused: roll the new registration back so the previous
+                // binding stays the only held one. The rollback itself can
+                // also be refused — then Windows holds both combinations
+                // while the owner truth still names the previous one, so both
+                // reasons are surfaced instead of promising a clean rollback.
+                return Err(match unregister(new_hotkey) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            error = %error,
+                            "Failed to release the previous OCR hotkey after a rebind; the new registration was rolled back"
+                        );
+                        format!(
+                            "Failed to release the previous OCR combination: {error}; the new registration was rolled back and the previous binding stays active"
+                        )
+                    }
+                    Err(rollback_error) => {
+                        tracing::warn!(
+                            error = %error,
+                            rollback_error = %rollback_error,
+                            "Failed to release the previous OCR hotkey after a rebind; the rollback was refused too and both combinations may be held"
+                        );
+                        format!(
+                            "Failed to release the previous OCR combination: {error}; the rollback of the new registration was also refused ({rollback_error}): both combinations may be held until the next successful release"
+                        )
+                    }
+                });
             }
         }
 
         *self.registered_hotkey.lock() = Some(new_hotkey.clone());
+
+        // A repaired busy start returns to the honest live status.
+        if matches!(self.status(), OcrStatus::Error { .. }) {
+            self.publish_status(OcrStatus::Ready, &mut emit);
+        }
+        Ok(())
     }
 
     /// Release the capture shortcut while keeping the OCR runtime enabled.
     ///
-    /// Used when the per-hotkey `enabled` switch is turned off: OCR stays
-    /// enabled (and its status is left unchanged), but Windows must stop
-    /// intercepting the combination immediately. Clearing `registered_hotkey`
-    /// is not enough — the injected `unregister` releases the OS registration
-    /// owned by [`crate::ocr::OcrService`]. Errors are logged, never surfaced as
-    /// an OCR runtime `Error`: this is an expected part of a normal disable.
-    pub async fn unregister_hotkey<U>(&self, mut unregister: U)
+    /// Used when the per-hotkey `enabled` switch is turned off and when a
+    /// recording session suspends the shortcut (ROADMAP-154). The binding is
+    /// released first and cleared from the owner state only after the release
+    /// succeeded: a failure leaves the owner truth intact — the binding stays
+    /// «registered», so a later disable or restore retries the release instead
+    /// of forgetting a shortcut Windows still holds. The released binding is
+    /// returned for the caller that must register exactly it back; `None` —
+    /// nothing was registered. The error is the caller's to handle: a normal
+    /// disable only logs it, the recording suspend propagates it.
+    pub async fn unregister_hotkey<U>(&self, mut unregister: U) -> Result<Option<Hotkey>, String>
     where
         U: FnMut(&Hotkey) -> Result<(), String>,
     {
         let _guard = self.transition_lock.lock().await;
-        let hotkey = self.registered_hotkey.lock().take();
+        let hotkey = self.registered_hotkey.lock().clone();
         if let Some(hotkey) = &hotkey {
-            if let Err(error) = unregister(hotkey) {
-                tracing::warn!(
-                    error = %error,
-                    "Failed to release OCR hotkey after it was disabled"
-                );
-            }
+            unregister(hotkey)?;
+            *self.registered_hotkey.lock() = None;
         }
+        Ok(hotkey)
     }
 
     /// Register the capture shortcut again while the OCR runtime is active.
     ///
-    /// Used when the per-hotkey `enabled` switch is turned back on without
-    /// restarting OCR. A disabled/empty binding or an inactive runtime is a
-    /// no-op. On registration failure the old binding (if any) stays untouched
-    /// and the error is returned so the command can keep the switch off.
-    pub async fn register_hotkey<R, U>(
+    /// Used when the per-hotkey `enabled` switch is turned back on, when a
+    /// recording session restores the saved binding and when `retry_hotkey`
+    /// repairs a start whose registration was refused. A disabled/empty
+    /// binding or an inactive runtime is a no-op. On registration failure the
+    /// old binding (if any) stays untouched and the error is returned so the
+    /// caller can keep the switch off or report the retry as failed.
+    ///
+    /// Besides the live statuses, exactly one `Error` shape passes: `Error`
+    /// with NO held binding — the state a refused start leaves behind
+    /// ([`StartOutcome::RegistrationRefused`]). Registering the shortcut is the
+    /// repair there, and success returns the honest status to `Ready`. An
+    /// `Error` WITH a held binding (a failed rebind that kept the old
+    /// shortcut live) is left alone: retrying the stored binding is already
+    /// an owner-truth match, and a different binding must not silently
+    /// displace the held one.
+    pub async fn register_hotkey<E, R, U>(
         &self,
         new_hotkey: &Hotkey,
+        mut emit: E,
         register: R,
         unregister: U,
     ) -> Result<(), String>
     where
+        E: FnMut(&OcrStatus),
         R: FnOnce(&Hotkey) -> Result<(), String>,
         U: Fn(&Hotkey) -> Result<(), String>,
     {
@@ -726,6 +828,7 @@ impl OcrService {
         }
         match self.status() {
             OcrStatus::Ready | OcrStatus::SelectingArea | OcrStatus::Recognizing => {}
+            OcrStatus::Error { .. } if self.registered_hotkey.lock().is_none() => {}
             _ => return Ok(()),
         }
 
@@ -746,6 +849,13 @@ impl OcrService {
         }
 
         *self.registered_hotkey.lock() = Some(new_hotkey.clone());
+
+        // A repaired busy start returns to the honest live status; a capture
+        // session in flight (`SelectingArea`/`Recognizing`) must not be
+        // downgraded.
+        if matches!(self.status(), OcrStatus::Error { .. }) {
+            self.publish_status(OcrStatus::Ready, &mut emit);
+        }
         Ok(())
     }
 
@@ -2526,7 +2636,8 @@ mod tests {
                     Ok(())
                 },
             )
-            .await;
+            .await
+            .expect("the rebind succeeds");
 
         assert_eq!(*registered.lock().unwrap(), vec!["O".to_string()]);
         assert_eq!(*unregistered.lock().unwrap(), vec![old_key]);
@@ -2565,7 +2676,8 @@ mod tests {
                     Ok(())
                 },
             )
-            .await;
+            .await
+            .expect("the rebind succeeds");
 
         assert_eq!(*registered.lock().unwrap(), vec!["O".to_string()]);
         assert_eq!(*unregistered.lock().unwrap(), vec![old_key]);
@@ -2593,7 +2705,8 @@ mod tests {
                 },
                 noop_unregister(),
             )
-            .await;
+            .await
+            .expect("the no-op rebind succeeds");
 
         assert!(!registered, "no register call with an empty runtime slot");
         assert_eq!(service.status(), OcrStatus::Disabled);
@@ -2607,14 +2720,16 @@ mod tests {
         let service = ready_service();
         let mut released = Vec::<String>::new();
 
-        service
+        let released_binding = service
             .unregister_hotkey(|hotkey| {
                 released.push(hotkey.key.clone());
                 Ok(())
             })
-            .await;
+            .await
+            .expect("the release succeeds");
 
         assert_eq!(released, vec![dummy_hotkey().key]);
+        assert_eq!(released_binding, Some(dummy_hotkey()));
         assert_eq!(service.registered_hotkey(), None);
         assert!(
             service.is_runtime_active(),
@@ -2623,13 +2738,50 @@ mod tests {
         assert_eq!(service.status(), OcrStatus::Ready);
     }
 
+    /// A failed release keeps the owner truth: the binding stays registered,
+    /// so a retry — a disable, or a recording session's restore — can repeat
+    /// the release instead of forgetting a shortcut Windows still holds
+    /// (ROADMAP-154).
+    #[tokio::test]
+    async fn unregister_hotkey_failure_keeps_the_binding_registered() {
+        let service = ready_service();
+
+        let error = service
+            .unregister_hotkey(|_| Err("release failed".to_string()))
+            .await
+            .expect_err("the release failure surfaces");
+
+        assert_eq!(error, "release failed");
+        assert_eq!(service.registered_hotkey(), Some(dummy_hotkey()));
+        assert_eq!(service.status(), OcrStatus::Ready);
+
+        // The retry releases it for real.
+        let released_binding = service
+            .unregister_hotkey(noop_unregister())
+            .await
+            .expect("the retry succeeds");
+        assert_eq!(released_binding, Some(dummy_hotkey()));
+        assert_eq!(service.registered_hotkey(), None);
+    }
+
     #[tokio::test]
     async fn unregister_hotkey_is_noop_without_registered_shortcut() {
         let service = ready_service();
-        service.unregister_hotkey(noop_unregister()).await;
 
+        // `ready_service` already holds Ctrl+Shift+P: the first release
+        // returns exactly that original registration and empties the slot.
+        let outcome = service.unregister_hotkey(noop_unregister()).await;
+        assert_eq!(
+            outcome,
+            Ok(Some(dummy_hotkey())),
+            "the original registration is released"
+        );
+        assert_eq!(service.registered_hotkey(), None);
+
+        // With nothing registered the release is a no-op: the closure is not
+        // called and nothing is reported as released.
         let mut called = false;
-        service
+        let outcome = service
             .unregister_hotkey(|_| {
                 called = true;
                 Ok(())
@@ -2637,13 +2789,17 @@ mod tests {
             .await;
 
         assert!(!called);
+        assert_eq!(outcome, Ok(None));
         assert!(service.is_runtime_active());
     }
 
     #[tokio::test]
     async fn register_hotkey_registers_again_after_disable() {
         let service = ready_service();
-        service.unregister_hotkey(noop_unregister()).await;
+        service
+            .unregister_hotkey(noop_unregister())
+            .await
+            .expect("the release succeeds");
         assert_eq!(service.registered_hotkey(), None);
 
         let mut new_hotkey = dummy_hotkey();
@@ -2653,6 +2809,7 @@ mod tests {
         service
             .register_hotkey(
                 &new_hotkey,
+                |_| {},
                 |hotkey| {
                     registered.push(hotkey.key.clone());
                     Ok(())
@@ -2671,7 +2828,10 @@ mod tests {
     #[tokio::test]
     async fn register_hotkey_skips_disabled_binding_and_inactive_runtime() {
         let service = ready_service();
-        service.unregister_hotkey(noop_unregister()).await;
+        service
+            .unregister_hotkey(noop_unregister())
+            .await
+            .expect("the release succeeds");
         let mut disabled = dummy_hotkey();
         disabled.enabled = false;
         let mut called = false;
@@ -2679,6 +2839,7 @@ mod tests {
         service
             .register_hotkey(
                 &disabled,
+                |_| {},
                 |_| {
                     called = true;
                     Ok(())
@@ -2696,6 +2857,7 @@ mod tests {
         inactive
             .register_hotkey(
                 &enabled,
+                |_| {},
                 |_| {
                     called = true;
                     Ok(())
@@ -2714,13 +2876,17 @@ mod tests {
     #[tokio::test]
     async fn register_hotkey_failure_keeps_shortcut_released() {
         let service = ready_service();
-        service.unregister_hotkey(noop_unregister()).await;
+        service
+            .unregister_hotkey(noop_unregister())
+            .await
+            .expect("the release succeeds");
         let mut new_hotkey = dummy_hotkey();
         new_hotkey.key = "O".to_string();
 
         let error = service
             .register_hotkey(
                 &new_hotkey,
+                |_| {},
                 |_| Err("registration failed".to_string()),
                 noop_unregister(),
             )
@@ -2730,6 +2896,306 @@ mod tests {
         assert_eq!(error, "registration failed");
         assert_eq!(service.registered_hotkey(), None);
         assert!(service.is_runtime_active());
+    }
+
+    // --- Repairing the busy start (registration refused, ROADMAP-154) ---
+
+    /// The busy-start state — `Error` with the runtime installed and no held
+    /// binding (`StartOutcome::RegistrationRefused`) — is repaired by
+    /// `register_hotkey`: the shortcut is registered and the status returns
+    /// to the honest live value, so `retry_hotkey` brings the binding back
+    /// without a model reload (contract §4 «повторная активация»).
+    #[tokio::test]
+    async fn register_hotkey_repairs_the_busy_start_state() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.set_status(OcrStatus::Error {
+            message: "occupied".to_string(),
+        });
+        *service.runtime_active.lock() = true;
+        assert_eq!(service.registered_hotkey(), None);
+        assert!(service.is_runtime_active());
+
+        let mut registered = Vec::<String>::new();
+        service
+            .register_hotkey(
+                &dummy_hotkey(),
+                |_| {},
+                |hotkey| {
+                    registered.push(hotkey.key.clone());
+                    Ok(())
+                },
+                noop_unregister(),
+            )
+            .await
+            .expect("the repair registration succeeds");
+
+        assert_eq!(registered, vec![dummy_hotkey().key]);
+        assert_eq!(service.registered_hotkey(), Some(dummy_hotkey()));
+        assert_eq!(
+            service.status(),
+            OcrStatus::Ready,
+            "the repair returns the honest live status"
+        );
+    }
+
+    /// The busy-start state is also repaired by the external rebind seam
+    /// ([`OcrService::reregister_hotkey`], driven by `set_hotkey`): a binding
+    /// saved while the registration was refused registers directly and the
+    /// status returns to `Ready` — the hotkey change never silently no-ops.
+    #[tokio::test]
+    async fn reregister_hotkey_repairs_the_busy_start_state() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.set_status(OcrStatus::Error {
+            message: "occupied".to_string(),
+        });
+        *service.runtime_active.lock() = true;
+
+        let mut new_hotkey = dummy_hotkey();
+        new_hotkey.key = "O".to_string();
+
+        let mut published = Vec::new();
+        service
+            .reregister_hotkey(
+                &new_hotkey,
+                |status| published.push(status.clone()),
+                noop_register(),
+                noop_unregister(),
+            )
+            .await
+            .expect("the repair rebind succeeds");
+
+        assert_eq!(service.registered_hotkey(), Some(new_hotkey));
+        assert_eq!(service.status(), OcrStatus::Ready);
+        assert_eq!(published, vec![OcrStatus::Ready]);
+    }
+
+    /// A refused registration of the new combination keeps the old binding
+    /// live, leaves the owner truth untouched and returns the error without
+    /// publishing an `Error` status — so a later rebind attempt stays
+    /// possible and the caller reports the failure.
+    #[tokio::test]
+    async fn reregister_refusal_keeps_the_old_binding_and_allows_a_retry() {
+        let service = ready_service();
+        let old = dummy_hotkey();
+        let mut new_hotkey = dummy_hotkey();
+        new_hotkey.key = "O".to_string();
+
+        let mut published = Vec::new();
+        let error = service
+            .reregister_hotkey(
+                &new_hotkey,
+                |status| published.push(status.clone()),
+                |_| Err("the new combination is refused".to_string()),
+                noop_unregister(),
+            )
+            .await
+            .expect_err("the refused rebind surfaces");
+
+        assert_eq!(error, "the new combination is refused");
+        assert_eq!(service.registered_hotkey(), Some(old));
+        assert_eq!(service.status(), OcrStatus::Ready);
+        assert!(published.is_empty(), "no Error is published: {published:?}");
+
+        // The next attempt with a working registration rebinds normally.
+        let mut registered = Vec::<String>::new();
+        service
+            .reregister_hotkey(
+                &new_hotkey,
+                |_| {},
+                |hotkey| {
+                    registered.push(hotkey.key.clone());
+                    Ok(())
+                },
+                noop_unregister(),
+            )
+            .await
+            .expect("the retry rebind succeeds");
+        assert_eq!(registered, vec!["O".to_string()]);
+        assert_eq!(service.registered_hotkey(), Some(new_hotkey));
+    }
+
+    /// If the old release is refused after the new registration landed, the
+    /// new registration is rolled back: the previous binding stays live and
+    /// the old release error is reported instead of holding both
+    /// combinations.
+    #[tokio::test]
+    async fn reregister_old_release_failure_rolls_the_new_registration_back() {
+        let service = ready_service();
+        let old = dummy_hotkey();
+        let mut new_hotkey = dummy_hotkey();
+        new_hotkey.key = "O".to_string();
+
+        let mut registered = Vec::<String>::new();
+        let mut unregistered = Vec::<String>::new();
+        let error = service
+            .reregister_hotkey(
+                &new_hotkey,
+                |_| {},
+                |hotkey| {
+                    registered.push(hotkey.key.clone());
+                    Ok(())
+                },
+                |hotkey| {
+                    unregistered.push(hotkey.key.clone());
+                    if hotkey.key == old.key {
+                        Err("release refused".to_string())
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await
+            .expect_err("the failed release surfaces");
+
+        assert!(error.contains("release refused"), "{error}");
+        assert!(error.contains("rolled back"), "{error}");
+        // Register the new one once, fail the release of the old one, then
+        // roll the new registration back.
+        assert_eq!(registered, vec!["O".to_string()]);
+        assert_eq!(unregistered, vec![old.key.clone(), "O".to_string()]);
+        assert_eq!(service.registered_hotkey(), Some(old));
+        assert_eq!(service.status(), OcrStatus::Ready);
+    }
+
+    /// A refused rollback is reported honestly: when the old release fails
+    /// AND the new registration cannot be released back, the error carries
+    /// both reasons and notes that both combinations may be held — it must
+    /// not claim a clean rollback. The owner truth keeps naming the previous
+    /// binding and no status is published.
+    #[tokio::test]
+    async fn reregister_rollback_refusal_reports_both_reasons() {
+        let service = ready_service();
+        let old = dummy_hotkey();
+        let mut new_hotkey = dummy_hotkey();
+        new_hotkey.key = "O".to_string();
+
+        let mut registered = Vec::<String>::new();
+        let mut unregistered = Vec::<String>::new();
+        let mut published = Vec::new();
+        let error = service
+            .reregister_hotkey(
+                &new_hotkey,
+                |status| published.push(status.clone()),
+                |hotkey| {
+                    registered.push(hotkey.key.clone());
+                    Ok(())
+                },
+                |hotkey| {
+                    unregistered.push(hotkey.key.clone());
+                    if hotkey.key == old.key {
+                        Err("release refused".to_string())
+                    } else {
+                        Err("rollback refused too".to_string())
+                    }
+                },
+            )
+            .await
+            .expect_err("the double failure surfaces");
+
+        assert!(error.contains("release refused"), "{error}");
+        assert!(error.contains("rollback refused too"), "{error}");
+        assert!(
+            error.contains("both combinations"),
+            "the error must not promise a clean rollback: {error}"
+        );
+        assert_eq!(registered, vec!["O".to_string()]);
+        assert_eq!(
+            unregistered,
+            vec![old.key.clone(), "O".to_string()],
+            "the rollback was attempted against the new registration"
+        );
+        assert_eq!(service.registered_hotkey(), Some(old));
+        assert_eq!(service.status(), OcrStatus::Ready);
+        assert!(published.is_empty(), "no status is published: {published:?}");
+    }
+
+    /// An `Error` WITH a held binding (a failed rebind that kept the old
+    /// shortcut live) is not a repairable state: `register_hotkey` must not
+    /// silently displace the held binding with a different one.
+    #[tokio::test]
+    async fn register_hotkey_error_gate_requires_no_held_binding() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.set_status(OcrStatus::Error {
+            message: "rebind refused".to_string(),
+        });
+        *service.registered_hotkey.lock() = Some(dummy_hotkey());
+        *service.runtime_active.lock() = true;
+
+        let mut new_hotkey = dummy_hotkey();
+        new_hotkey.key = "O".to_string();
+        let mut called = false;
+        service
+            .register_hotkey(
+                &new_hotkey,
+                |_| {},
+                |_| {
+                    called = true;
+                    Ok(())
+                },
+                noop_unregister(),
+            )
+            .await
+            .expect("the gate is a silent no-op");
+
+        assert!(!called, "the held binding must not be displaced");
+        assert_eq!(service.registered_hotkey(), Some(dummy_hotkey()));
+        assert_eq!(
+            service.status(),
+            OcrStatus::Error {
+                message: "rebind refused".to_string()
+            }
+        );
+    }
+
+    /// A registration that repairs nothing but is allowed by the live-status
+    /// gate never downgrades a capture session in flight: `SelectingArea`
+    /// stays even though the shortcut changed hands.
+    #[tokio::test]
+    async fn register_hotkey_never_downgrades_selecting_area() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.set_status(OcrStatus::SelectingArea);
+        *service.runtime_active.lock() = true;
+
+        service
+            .register_hotkey(&dummy_hotkey(), |_| {}, noop_register(), noop_unregister())
+            .await
+            .expect("the registration succeeds");
+
+        assert_eq!(service.registered_hotkey(), Some(dummy_hotkey()));
+        assert_eq!(service.status(), OcrStatus::SelectingArea);
+    }
+
+    /// Model-stage start failures report `StartFailed` and leave nothing
+    /// behind — this is the only outcome the command layer unticks for.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_model_stage_failure_reports_start_failed() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.settings.write().await.model_id = None;
+
+        let outcome = service
+            .start(&dummy_hotkey(), |_| {}, noop_register())
+            .await;
+
+        assert_eq!(outcome, StartOutcome::StartFailed);
+        assert!(matches!(service.status(), OcrStatus::Error { .. }));
+        assert!(
+            !service.is_runtime_active(),
+            "a model-stage failure must not leave a runtime behind"
+        );
+    }
+
+    /// A start that finds another equivalent one running reports the no-op,
+    /// not a failure.
+    #[tokio::test]
+    async fn start_while_starting_reports_already_running() {
+        let service = OcrService::with_packs_root(PathBuf::new());
+        service.set_status(OcrStatus::Starting);
+
+        let outcome = service
+            .start(&dummy_hotkey(), |_| {}, noop_register())
+            .await;
+
+        assert_eq!(outcome, StartOutcome::AlreadyRunning);
     }
 
     // --- Presented-overlay session identity and guards ---

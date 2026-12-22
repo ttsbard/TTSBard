@@ -1323,11 +1323,12 @@ fn init_hooks(
     crate::capture::initialize(app_handle.clone());
     info!("[CAPTURE] No-focus capture controller initialized");
 
-    // The hotkey recorder runtime shares the same hook and the same
-    // mutual-exclusion rules (ROADMAP-151): it emits the recording events and
-    // closes abandoned sessions by its emergency timeout.
-    crate::hotkey_recorder::runtime::initialize(app_handle);
-    info!("[HOTKEY_RECORDER] Recording runtime initialized");
+    // The hotkey recording lifecycle (ROADMAP-154) shares the same hook and
+    // the same mutual-exclusion rules: it suspends the own registrations
+    // around the window-side recording and restores them afterwards, and the
+    // monitor thread restores a session the window abandoned.
+    crate::hotkey_sessions::initialize(app_handle);
+    info!("[HOTKEY_RECORDING] Recording lifecycle initialized");
 
     Ok(())
 }

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, h, nextTick, type App } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
-import { useNoFocusCapture, toggleNoFocusCapture, retryNoFocusCapture, captureStatus, captureSessionId, captureErrorKey } from './useNoFocusCapture'
+import { useNoFocusCapture, toggleNoFocusCapture, dismissCaptureError, captureStatus, captureSessionId, captureErrorKey } from './useNoFocusCapture'
 import { isNoFocusCaptureActive } from './noFocusCaptureState'
 import type { CaptureKeyPayload } from '../types/capture'
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }))
@@ -159,8 +159,13 @@ describe('arming recovery when the request is lost', () => {
     expect(captureStatus.value).toBe('error')
     expect(captureErrorKey.value).toBe('capture.error.ack_timeout')
     expect(captureSessionId.value).toBe(null)
+    const calls = vi.mocked(invoke).mock.calls.length
+    dismissCaptureError()
+    expect(captureStatus.value).toBe('off')
+    expect(captureErrorKey.value).toBeNull()
+    expect(invoke).toHaveBeenCalledTimes(calls)
     armOnce(6)
-    retryNoFocusCapture(); await flush()
+    toggleNoFocusCapture(); await flush()
     expect(captureStatus.value).toBe('arming')
     request(6); await flush()
     expect(captureStatus.value).toBe('active')
@@ -178,7 +183,7 @@ describe('arming recovery when the request is lost', () => {
     toggleNoFocusCapture(); await flush()
     end(5, 'ack_timeout'); await flush()
     expect(captureStatus.value).toBe('error')
-    retryNoFocusCapture(); await flush()
+    toggleNoFocusCapture(); await flush()
     request(6); await flush()
     expect(captureStatus.value).toBe('active')
     expect(captureSessionId.value).toBe(6)
@@ -214,7 +219,7 @@ describe('arming recovery when the request is lost', () => {
     toggleNoFocusCapture()
     end(1, 'cancelled'); await flush()
     expect(captureStatus.value).toBe('off')
-    retryNoFocusCapture(); await flush()
+    toggleNoFocusCapture(); await flush()
     expect(captureStatus.value).toBe('arming')
     // A duplicate ended of the old session is not a reason to settle the new arm.
     end(1, 'heartbeat_expired'); await flush()
@@ -284,7 +289,7 @@ describe('arming recovery when the request is lost', () => {
     toggleNoFocusCapture()
     toggleNoFocusCapture(); await flush()
     expect(captureStatus.value).toBe('off')
-    retryNoFocusCapture()
+    toggleNoFocusCapture()
     expect(captureStatus.value).toBe('arming')
     // The first reply lands after the second start began: orphan out, second arm tracked.
     arms[0].resolve(10); await flush()
