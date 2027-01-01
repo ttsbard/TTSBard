@@ -44,7 +44,10 @@ use super::runtime::{
     EngineError, EngineFactory, SynthEngine, SynthesisJob, VoiceSamples, Zonos3Runtime,
 };
 use super::text;
-use super::types::{InstallState, RequestState, Zonos3ComponentDto, Zonos3ModelDto};
+use super::types::{
+    InstallState, RequestState, Zonos3BackboneDto, Zonos3BackboneOptionDto, Zonos3ComponentDto,
+    Zonos3ModelDto,
+};
 use super::{Zonos3Error, Zonos3ErrorCode};
 use crate::tts::engine::TtsEngine;
 
@@ -434,16 +437,217 @@ fn encode_wav_mono16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>, Strin
 /// without it, the stub whose every load fails. The returned engines hand
 /// their PCM straight to the runtime slot — no wrapper needed.
 pub fn engine_factory(descriptor: &ModelDescriptor) -> Arc<dyn EngineFactory> {
+    engine_factory_with_backbone(descriptor, None)
+}
+
+/// [`EngineFactory`] over `descriptor` with the kit's backbone replaced by
+/// `backbone_override` when a main-model selection is active (see
+/// [`resolve_backbone_override`]). Everything else stays shared: the ZAC
+/// decoder, the speaker encoder and the RU LACI heads are common components
+/// without a choice.
+pub fn engine_factory_with_backbone(
+    descriptor: &ModelDescriptor,
+    backbone_override: Option<&Path>,
+) -> Arc<dyn EngineFactory> {
     #[cfg(feature = "zonos3-native")]
     {
-        Arc::new(super::native::NativeFactory::new(
-            descriptor.engine_config.clone(),
-        ))
+        let layout = effective_layout(descriptor, backbone_override);
+        Arc::new(super::native::NativeFactory::new(layout))
     }
     #[cfg(not(feature = "zonos3-native"))]
     {
-        let _ = descriptor;
+        let _ = (descriptor, backbone_override);
         unavailable_engine_factory()
+    }
+}
+
+/// The kit layout with the backbone path replaced when a main-model
+/// selection is active; the other kit components stay untouched.
+pub fn effective_layout(
+    descriptor: &ModelDescriptor,
+    backbone_override: Option<&Path>,
+) -> models::EngineLayout {
+    match backbone_override {
+        Some(backbone) => models::EngineLayout {
+            backbone: backbone.to_path_buf(),
+            ..descriptor.engine_config.clone()
+        },
+        None => descriptor.engine_config.clone(),
+    }
+}
+
+/// Resolve a persisted main-model selection to the backbone path the engine
+/// config must use. `None` (or the empty value) keeps the stock file of the
+/// kit layout; a bare file name addresses the kit's `backbone/` folder; an
+/// absolute path is used in place. The result is never verified here — a
+/// missing file surfaces as an engine load failure, never as a silently
+/// different model.
+pub fn resolve_backbone_override(selection: Option<&str>, kit_root: &Path) -> Option<PathBuf> {
+    let value = selection?;
+    if value.is_empty() {
+        return None;
+    }
+    if Path::new(value).is_absolute() {
+        return Some(PathBuf::from(value));
+    }
+    Some(kit_root.join(models::BACKBONE_DIR).join(value))
+}
+
+/// Pure core of `select_zonos3_backbone`: normalize the requested value into
+/// the persisted form. Empty → stock (`None`); an absolute path to an
+/// existing `.gguf` is kept as-is (external file, used in place); anything
+/// else must be a bare file name of an existing `.gguf` in the kit's
+/// `backbone/` folder. Alternatives are never hashed or size-checked — the
+/// audited verification stays with the stock kit files (contract §3).
+pub fn validate_backbone_selection(
+    value: &str,
+    kit_root: &Path,
+) -> Result<Option<String>, Zonos3Error> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let requested = Path::new(trimmed);
+    if requested.is_absolute() {
+        if is_gguf_file(requested) {
+            return Ok(Some(trimmed.to_string()));
+        }
+        return Err(Zonos3Error::new(
+            Zonos3ErrorCode::ModelNotInstalled,
+            format!(
+                "select: {} is not a readable .gguf file",
+                requested.display()
+            ),
+        ));
+    }
+    // A relative selection must be a bare file name, not a sub-path.
+    if requested.file_name().and_then(|name| name.to_str()) != Some(trimmed) {
+        return Err(Zonos3Error::new(
+            Zonos3ErrorCode::ModelNotInstalled,
+            format!("select: {trimmed} is not a backbone file name"),
+        ));
+    }
+    if is_gguf_file(&kit_root.join(models::BACKBONE_DIR).join(trimmed)) {
+        Ok(Some(trimmed.to_string()))
+    } else {
+        Err(Zonos3Error::new(
+            Zonos3ErrorCode::ModelNotInstalled,
+            format!("select: {trimmed} is missing in the kit backbone folder"),
+        ))
+    }
+}
+
+/// Whether `path` is a regular file with the `.gguf` extension.
+fn is_gguf_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("gguf"))
+}
+
+/// File name without its `.gguf` extension (case-insensitive).
+fn strip_gguf_extension(file_name: &str) -> &str {
+    if file_name.len() >= 5 && file_name[file_name.len() - 5..].eq_ignore_ascii_case(".gguf") {
+        &file_name[..file_name.len() - 5]
+    } else {
+        file_name
+    }
+}
+
+/// Selectable main-model options of one kit: the stock backbone first, then
+/// every other `.gguf` in the kit's `backbone/` folder by name, then the
+/// external selection when it still exists. Existence + size only.
+fn kit_backbone_options(kit_root: &Path, external: Option<&str>) -> Vec<Zonos3BackboneOptionDto> {
+    let stock_path = kit_root
+        .join(models::BACKBONE_DIR)
+        .join(models::STOCK_BACKBONE_FILE_NAME);
+    let mut options = vec![Zonos3BackboneOptionDto {
+        value: String::new(),
+        display_name: strip_gguf_extension(models::STOCK_BACKBONE_FILE_NAME).to_string(),
+        stock: true,
+        size_bytes: std::fs::metadata(&stock_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0),
+    }];
+    if let Ok(entries) = std::fs::read_dir(kit_root.join(models::BACKBONE_DIR)) {
+        let mut files: Vec<(String, u64)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_str()?.to_string();
+                let metadata = entry.metadata().ok()?;
+                metadata.is_file().then_some((name, metadata.len()))
+            })
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case(models::STOCK_BACKBONE_FILE_NAME)
+                    && strip_gguf_extension(name) != name.as_str()
+            })
+            .collect();
+        files.sort_by(|(a, _), (b, _)| a.to_lowercase().cmp(&b.to_lowercase()));
+        for (name, size_bytes) in files {
+            options.push(Zonos3BackboneOptionDto {
+                display_name: strip_gguf_extension(&name).to_string(),
+                value: name,
+                stock: false,
+                size_bytes,
+            });
+        }
+    }
+    if let Some(value) = external {
+        let path = Path::new(value);
+        if Path::new(value).is_absolute() && is_gguf_file(path) {
+            let display_name = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("gguf")
+                .to_string();
+            let size_bytes = std::fs::metadata(path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            options.push(Zonos3BackboneOptionDto {
+                value: value.to_string(),
+                display_name,
+                stock: false,
+                size_bytes,
+            });
+        }
+    }
+    options
+}
+
+/// Main-model section of the status snapshot from cheap disk checks over the
+/// real model search roots.
+pub fn backbone_options(selected: Option<&str>) -> Zonos3BackboneDto {
+    backbone_options_in_roots(&crate::paths::model_search_roots(), selected)
+}
+
+/// Pure core of [`backbone_options`] with injected roots (tests never touch
+/// the process cwd). Without a discovered kit the options list is empty and
+/// the selection reports unavailable; the stock default is always available.
+pub(crate) fn backbone_options_in_roots(
+    roots: &[crate::paths::ModelSearchRoot],
+    selected: Option<&str>,
+) -> Zonos3BackboneDto {
+    let selected_value = selected
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let Some(descriptor) = scan_kits_in_roots(roots).into_iter().next() else {
+        let available = selected_value.is_none();
+        return Zonos3BackboneDto {
+            options: Vec::new(),
+            selected_value,
+            available,
+        };
+    };
+    let options = kit_backbone_options(&descriptor.root, selected);
+    let available = match selected_value.as_deref() {
+        None => true,
+        Some(value) => options.iter().any(|option| option.value == value),
+    };
+    Zonos3BackboneDto {
+        options,
+        selected_value,
+        available,
     }
 }
 
@@ -970,6 +1174,201 @@ mod tests {
         let provider = Zonos3Tts::new(descriptor, runtime, Some(root.clone()), None);
         let result = provider.synthesize_voice("привет").await;
         assert!(result.is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backbone_selection_resolves_to_override_paths() {
+        let kit_root = PathBuf::from("D:/Kit/zonos3-mini");
+        // No selection (or the empty stock value) keeps the kit layout.
+        assert_eq!(resolve_backbone_override(None, &kit_root), None);
+        assert_eq!(resolve_backbone_override(Some(""), &kit_root), None);
+        // A bare file name addresses the kit's backbone folder.
+        assert_eq!(
+            resolve_backbone_override(Some("alt.gguf"), &kit_root),
+            Some(kit_root.join("backbone").join("alt.gguf"))
+        );
+        // An absolute path is used in place, without copying.
+        let external = PathBuf::from("D:/Models/big-l.gguf");
+        assert_eq!(
+            resolve_backbone_override(Some(external.to_str().unwrap()), &kit_root),
+            Some(external)
+        );
+    }
+
+    #[test]
+    fn effective_layout_replaces_only_the_backbone() {
+        let root = temp_root("backbone-layout");
+        let descriptor = test_descriptor(root.join("kit"));
+        let external = root.join("alt").join("alt.gguf");
+        let layout = effective_layout(&descriptor, Some(&external));
+        assert_eq!(layout.backbone, external);
+        assert_eq!(layout.zac, descriptor.engine_config.zac);
+        assert_eq!(layout.spk_encoder, descriptor.engine_config.spk_encoder);
+        assert_eq!(layout.laci_heads_ru, descriptor.engine_config.laci_heads_ru);
+        // Without an override the kit layout is kept as-is.
+        assert_eq!(
+            effective_layout(&descriptor, None),
+            descriptor.engine_config
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backbone_selection_validation_accepts_stock_kit_and_external_files() {
+        let root = temp_root("backbone-validate");
+        let kit = root.join(models::CATEGORY_DIR).join(models::PACKAGE_ID);
+        write_kit(&kit);
+
+        // The empty value is the stock model.
+        assert_eq!(validate_backbone_selection("", &kit).unwrap(), None);
+        assert_eq!(validate_backbone_selection("   ", &kit).unwrap(), None);
+
+        // An existing kit file name is accepted and persisted as the bare
+        // name; surrounding whitespace is trimmed.
+        fs::write(
+            kit.join(models::BACKBONE_DIR).join("alt.gguf"),
+            vec![0u8; 3],
+        )
+        .unwrap();
+        assert_eq!(
+            validate_backbone_selection(" alt.gguf ", &kit)
+                .unwrap()
+                .as_deref(),
+            Some("alt.gguf")
+        );
+
+        // An absolute path to an existing .gguf is kept as-is (external
+        // file, used in place).
+        let external = root.join("external").join("big-l.gguf");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, vec![0u8; 5]).unwrap();
+        assert_eq!(
+            validate_backbone_selection(external.to_str().unwrap(), &kit)
+                .unwrap()
+                .as_deref(),
+            Some(external.to_str().unwrap())
+        );
+
+        // Missing kit files, non-gguf files, sub-paths and missing absolute
+        // paths are rejected with the stable model code.
+        let not_installed = Zonos3ErrorCode::ModelNotInstalled;
+        assert_eq!(
+            validate_backbone_selection("absent.gguf", &kit)
+                .unwrap_err()
+                .code(),
+            not_installed
+        );
+        fs::write(kit.join(models::BACKBONE_DIR).join("notes.txt"), "x").unwrap();
+        assert_eq!(
+            validate_backbone_selection("notes.txt", &kit)
+                .unwrap_err()
+                .code(),
+            not_installed
+        );
+        assert_eq!(
+            validate_backbone_selection("sub/dir.gguf", &kit)
+                .unwrap_err()
+                .code(),
+            not_installed
+        );
+        let not_gguf = root.join("external").join("voice.wav");
+        fs::write(&not_gguf, vec![0u8; 2]).unwrap();
+        assert_eq!(
+            validate_backbone_selection(not_gguf.to_str().unwrap(), &kit)
+                .unwrap_err()
+                .code(),
+            not_installed
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backbone_options_list_the_kit_files_and_track_the_selection() {
+        let root = temp_root("backbone-options");
+        let roots = [search_root(&root, true)];
+        // The kit lives below the search root's models directory (the
+        // `scan_kits_in_roots` contract).
+        let kit = root
+            .join("models")
+            .join(models::CATEGORY_DIR)
+            .join(models::PACKAGE_ID);
+
+        // No kit: no options, and a persisted selection is unavailable.
+        let empty = backbone_options_in_roots(&roots, Some("alt.gguf"));
+        assert!(empty.options.is_empty());
+        assert_eq!(empty.selected_value.as_deref(), Some("alt.gguf"));
+        assert!(!empty.available);
+        assert!(backbone_options_in_roots(&roots, None).available);
+
+        fs::create_dir_all(kit.join(models::BACKBONE_DIR)).unwrap();
+        fs::write(
+            kit.join(models::BACKBONE_DIR)
+                .join(models::STOCK_BACKBONE_FILE_NAME),
+            vec![0u8; 8],
+        )
+        .unwrap();
+        fs::write(
+            kit.join(models::BACKBONE_DIR).join("Zulu.gguf"),
+            vec![0u8; 4],
+        )
+        .unwrap();
+        fs::write(
+            kit.join(models::BACKBONE_DIR).join("alpha.GGUF"),
+            vec![0u8; 2],
+        )
+        .unwrap();
+        fs::write(kit.join(models::BACKBONE_DIR).join("notes.txt"), "skip").unwrap();
+
+        // Stock first, then kit .gguf files by name; non-gguf files stay out.
+        let options = backbone_options_in_roots(&roots, None);
+        assert_eq!(options.selected_value, None);
+        assert!(options.available);
+        let values: Vec<(String, bool)> = options
+            .options
+            .iter()
+            .map(|option| (option.value.clone(), option.stock))
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                (String::new(), true),
+                ("alpha.GGUF".to_string(), false),
+                ("Zulu.gguf".to_string(), false)
+            ]
+        );
+        assert_eq!(options.options[0].display_name, "backbone-ptq");
+        assert_eq!(options.options[0].size_bytes, 8);
+        assert_eq!(options.options[1].display_name, "alpha");
+        assert_eq!(options.options[2].size_bytes, 4);
+
+        // A selected kit file resolves to its option.
+        let selected = backbone_options_in_roots(&roots, Some("Zulu.gguf"));
+        assert_eq!(selected.selected_value.as_deref(), Some("Zulu.gguf"));
+        assert!(selected.available);
+
+        // An existing external selection joins the options at the end.
+        let external = root.join("elsewhere").join("big-l.gguf");
+        fs::create_dir_all(external.parent().unwrap()).unwrap();
+        fs::write(&external, vec![0u8; 7]).unwrap();
+        let external_selected = backbone_options_in_roots(&roots, Some(external.to_str().unwrap()));
+        assert_eq!(external_selected.options.len(), 4);
+        assert_eq!(
+            external_selected.options[3].value,
+            external.to_str().unwrap()
+        );
+        assert_eq!(external_selected.options[3].display_name, "big-l");
+        assert_eq!(external_selected.options[3].size_bytes, 7);
+        assert!(!external_selected.options[3].stock);
+        assert!(external_selected.available);
+
+        // A selection whose file disappeared stays reported but unavailable.
+        let gone = backbone_options_in_roots(&roots, Some("gone.gguf"));
+        assert_eq!(gone.selected_value.as_deref(), Some("gone.gguf"));
+        assert!(!gone.available);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

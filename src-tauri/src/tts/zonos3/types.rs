@@ -89,6 +89,34 @@ pub struct Zonos3VoiceDto {
     pub available: bool,
 }
 
+/// One selectable main-model option: the stock backbone or an alternative
+/// `.gguf` (kit `backbone/` folder or an external file).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Zonos3BackboneOptionDto {
+    /// Stable value sent back to `select_zonos3_backbone`: empty for the
+    /// stock backbone, a bare file name for a kit `.gguf`, an absolute path
+    /// for an external file used in place (no copy).
+    pub value: String,
+    /// File stem shown in the select.
+    pub display_name: String,
+    /// `true` for the kit's stock backbone (the empty `value` option).
+    pub stock: bool,
+    pub size_bytes: u64,
+}
+
+/// Main-model (backbone) section of the status snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Zonos3BackboneDto {
+    /// Stock option first, then kit `.gguf` files by name, then the external
+    /// selection when it still exists.
+    pub options: Vec<Zonos3BackboneOptionDto>,
+    /// Persisted selection (`None` = stock backbone).
+    pub selected_value: Option<String>,
+    /// `true` when the persisted selection is the stock default or resolves
+    /// to one of `options`; `false` means the selected file disappeared.
+    pub available: bool,
+}
+
 /// Full status snapshot behind `zonos3_status` (contract §6).
 ///
 /// The public interface must stay usable without an installed model: empty
@@ -99,6 +127,8 @@ pub struct Zonos3StatusDto {
     pub runtime: Zonos3RuntimeDto,
     pub voices: Vec<Zonos3VoiceDto>,
     pub selected_voice_id: Option<String>,
+    /// Main-model (backbone) choices and the persisted selection.
+    pub backbone: Zonos3BackboneDto,
 }
 
 /// Terminal result of a synthesis request (contract §6 examples).
@@ -182,6 +212,24 @@ mod tests {
                 available: true,
             }],
             selected_voice_id: Some(VOICE_ID.to_string()),
+            backbone: Zonos3BackboneDto {
+                options: vec![
+                    Zonos3BackboneOptionDto {
+                        value: String::new(),
+                        display_name: "backbone-ptq".to_string(),
+                        stock: true,
+                        size_bytes: 663_150_624,
+                    },
+                    Zonos3BackboneOptionDto {
+                        value: "big-l.gguf".to_string(),
+                        display_name: "big-l".to_string(),
+                        stock: false,
+                        size_bytes: 1_310_720_000,
+                    },
+                ],
+                selected_value: Some("big-l.gguf".to_string()),
+                available: true,
+            },
         }
     }
 
@@ -201,7 +249,16 @@ mod tests {
     #[test]
     fn status_snapshot_uses_contract_field_names() {
         let value = serde_json::to_value(sample_status()).unwrap();
-        assert_keys(&value, &["model", "runtime", "voices", "selected_voice_id"]);
+        assert_keys(
+            &value,
+            &[
+                "model",
+                "runtime",
+                "voices",
+                "selected_voice_id",
+                "backbone",
+            ],
+        );
 
         let model = &value["model"];
         assert_keys(
@@ -254,6 +311,22 @@ mod tests {
         assert_eq!(voices[0]["display_name"], "Мой голос");
         assert_eq!(voices[0]["available"], true);
         assert_eq!(value["selected_voice_id"], VOICE_ID);
+
+        let backbone = &value["backbone"];
+        assert_keys(backbone, &["options", "selected_value", "available"]);
+        assert_eq!(backbone["available"], true);
+        assert_eq!(backbone["selected_value"], "big-l.gguf");
+        let options = backbone["options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        assert_keys(
+            &options[0],
+            &["value", "display_name", "stock", "size_bytes"],
+        );
+        assert_eq!(options[0]["value"], "");
+        assert_eq!(options[0]["stock"], true);
+        assert_eq!(options[0]["size_bytes"].as_u64(), Some(663_150_624));
+        assert_eq!(options[1]["value"], "big-l.gguf");
+        assert_eq!(options[1]["stock"], false);
     }
 
     #[test]
@@ -279,6 +352,11 @@ mod tests {
             },
             voices: Vec::new(),
             selected_voice_id: None,
+            backbone: Zonos3BackboneDto {
+                options: Vec::new(),
+                selected_value: None,
+                available: true,
+            },
         };
         let value = serde_json::to_value(empty).unwrap();
         assert_eq!(value["model"]["install_state"], "missing");
@@ -288,6 +366,9 @@ mod tests {
         assert_eq!(value["runtime"]["active_request_id"], Value::Null);
         assert_eq!(value["voices"], json!([]));
         assert_eq!(value["selected_voice_id"], Value::Null);
+        assert_eq!(value["backbone"]["options"], json!([]));
+        assert_eq!(value["backbone"]["selected_value"], Value::Null);
+        assert_eq!(value["backbone"]["available"], true);
     }
 
     /// The §6 completed example: audio fields present, `error_code` null,

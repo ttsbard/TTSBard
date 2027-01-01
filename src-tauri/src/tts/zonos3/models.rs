@@ -65,6 +65,14 @@ pub const HEADS_VERSION: &str = "ru-9d9dfaae";
 /// (contract §3).
 pub const OPTIONAL_STEER_RELATIVE_PATH: &str = "steering/steer.gguf";
 
+/// Kit folder holding the selectable `.gguf` main models. The stock backbone
+/// of the mandatory set lives there, so alternative main models dropped next
+/// to it are discovered by the same relative location.
+pub const BACKBONE_DIR: &str = "backbone";
+/// File name of the stock backbone inside [`BACKBONE_DIR`]; the audited
+/// mandatory file of [`FileRole::Backbone`].
+pub const STOCK_BACKBONE_FILE_NAME: &str = "backbone-ptq.gguf";
+
 /// Component group of the kit (contract §1.2, §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComponentGroupKind {
@@ -654,5 +662,26 @@ mod tests {
         assert_eq!(MARKER_FILE_NAME, "zonos3.json");
         assert_eq!(LANGUAGE, "ru");
         assert_eq!(DISPLAY_NAME, "ZONOS3-Mini");
+    }
+
+    /// The main-model select constants stay anchored to the mandatory table:
+    /// the stock file is the audited backbone file and lives in
+    /// [`BACKBONE_DIR`].
+    #[test]
+    fn backbone_select_constants_match_the_mandatory_backbone_file() {
+        let backbone_file = MANDATORY_FILES
+            .iter()
+            .find(|(_, role)| *role == FileRole::Backbone)
+            .map(|(path, _)| PathBuf::from(path))
+            .expect("the mandatory table declares one backbone file");
+        assert_eq!(
+            backbone_file.parent().and_then(Path::to_str),
+            Some(BACKBONE_DIR)
+        );
+        assert_eq!(
+            backbone_file.file_name().and_then(std::ffi::OsStr::to_str),
+            Some(STOCK_BACKBONE_FILE_NAME)
+        );
+        assert!(STOCK_BACKBONE_FILE_NAME.ends_with(".gguf"));
     }
 }

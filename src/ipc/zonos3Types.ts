@@ -58,11 +58,39 @@ export interface Zonos3VoiceDto {
   available: boolean
 }
 
+/**
+ * One selectable main-model option: the stock backbone or an alternative
+ * `.gguf` (kit `backbone/` folder or an external file used in place).
+ */
+export interface Zonos3BackboneOptionDto {
+  /**
+   * Stable value sent back to `select_zonos3_backbone`: empty for the stock
+   * backbone, a bare file name for a kit `.gguf`, an absolute path for an
+   * external file.
+   */
+  value: string
+  /** File stem shown in the select. */
+  display_name: string
+  /** `true` for the kit's stock backbone (the empty `value` option). */
+  stock: boolean
+  size_bytes: number
+}
+
+/** Main-model (backbone) section of the status snapshot. */
+export interface Zonos3BackboneDto {
+  options: Zonos3BackboneOptionDto[]
+  /** Persisted selection (`null` = stock backbone). */
+  selected_value: string | null
+  /** `false` when the persisted selection is set but its file disappeared. */
+  available: boolean
+}
+
 export interface Zonos3StatusDto {
   model: Zonos3ModelDto
   runtime: Zonos3RuntimeDto
   voices: Zonos3VoiceDto[]
   selected_voice_id: string | null
+  backbone: Zonos3BackboneDto
 }
 
 export interface Zonos3RequestResultDto {
@@ -187,6 +215,17 @@ export function zonos3InstallStatusKind(state: Zonos3InstallState): Zonos3Status
 export function zonos3SelectedVoice(status: Zonos3StatusDto): Zonos3VoiceDto | null {
   if (!status.selected_voice_id) return null
   return status.voices.find((voice) => voice.voice_id === status.selected_voice_id) ?? null
+}
+
+/**
+ * The backbone option matching the persisted selection, or `null` when the
+ * stock model is selected (`selected_value` null/empty) or the selection has
+ * no option (its file disappeared; `available` is false then).
+ */
+export function zonos3SelectedBackboneOption(status: Zonos3StatusDto): Zonos3BackboneOptionDto | null {
+  const value = status.backbone.selected_value
+  if (!value) return null
+  return status.backbone.options.find((option) => option.value === value) ?? null
 }
 
 /**

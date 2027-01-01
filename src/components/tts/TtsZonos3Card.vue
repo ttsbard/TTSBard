@@ -3,7 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type Event as TauriEvent } from '@tauri-apps/api/event';
 import { confirm, open } from '@tauri-apps/plugin-dialog';
-import { Check, Cpu, Loader2, Pencil, Play, RefreshCw, Square, Trash2, X } from 'lucide-vue-next';
+import {
+  Check, Cpu, FolderOpen, Loader2, Pencil, Play, RefreshCw, Square, Trash2, X,
+} from 'lucide-vue-next';
 import ProviderCard from '../shared/ProviderCard.vue';
 import { locale, t } from '../../i18n';
 import { presentCommandError } from '../../ipc/commandError';
@@ -54,6 +56,7 @@ const IMPORT_ZONOS3_VOICE_COMMAND = 'import_zonos3_voice';
 const RENAME_ZONOS3_VOICE_COMMAND = 'rename_zonos3_voice';
 const DELETE_ZONOS3_VOICE_COMMAND = 'delete_zonos3_voice';
 const SELECT_ZONOS3_VOICE_COMMAND = 'select_zonos3_voice';
+const SELECT_ZONOS3_BACKBONE_COMMAND = 'select_zonos3_backbone';
 const PREVIEW_ZONOS3_VOICE_COMMAND = 'preview_zonos3_voice';
 
 interface Feedback {
@@ -71,6 +74,7 @@ const voiceBusy = ref<string | null>(null);
 const previewingVoiceId = ref<string | null>(null);
 const renamingVoiceId = ref<string | null>(null);
 const renameDraft = ref('');
+const backboneBusy = ref(false);
 // Radio visual state: the panel owns the truth, the card restores the DOM
 // radio itself when an activation attempt fails (same as ProviderCard).
 const selectedProviderId = ref<string | null>(props.activeProviderId);
@@ -84,6 +88,41 @@ const model = computed(() => status.value?.model ?? null);
 const runtime = computed(() => status.value?.runtime ?? null);
 const voices = computed(() => status.value?.voices ?? []);
 const selectedVoiceId = computed(() => status.value?.selected_voice_id ?? null);
+const backbone = computed(() => status.value?.backbone ?? null);
+
+/** Main-model options for the select (stock first, then kit files, then the external pick). */
+const backboneOptions = computed(() => backbone.value?.options ?? []);
+
+/**
+ * Value the select shows: the persisted choice — a matched option, or the
+ * disabled stand-in option when its file vanished — else the stock option.
+ * Showing the missing value keeps it resettable: without it the select would
+ * already sit on stock and no `change` could ever fire to clear the path.
+ */
+const backboneSelectValue = computed(() => status.value?.backbone.selected_value ?? '');
+
+/**
+ * Disabled option standing in for a persisted selection whose file
+ * disappeared (the backend reports it as `available: false` with no matching
+ * option). The stock option below stays selectable and resets the choice.
+ */
+const backboneMissingOption = computed(() => {
+  const current = backbone.value;
+  const selected = current?.selected_value;
+  if (!current || !selected || current.available) return null;
+  return { value: selected };
+});
+
+const backboneUnavailable = computed(() => {
+  const current = backbone.value;
+  return !!current && current.selected_value !== null && !current.available;
+});
+
+/** The select exists as soon as a kit directory is present on disk. */
+const showBackboneSection = computed(() => {
+  const state = model.value?.install_state;
+  return state !== undefined && state !== 'missing';
+});
 
 const isActive = computed(() => {
   const providerId = model.value?.provider_id;
@@ -351,6 +390,72 @@ function stopPreview() {
   invoke('stop_preview').catch(() => {});
 }
 
+/**
+ * Select the main model (backbone GGUF). Success replaces the snapshot (the
+ * backend reports the persisted choice); a failure leaves the DOM select on
+ * the user's pick, so the caller restores the persisted value.
+ */
+async function selectBackboneValue(value: string): Promise<boolean> {
+  if (backboneBusy.value) return false;
+  backboneBusy.value = true;
+  clearFeedback();
+
+  try {
+    const result = await invoke<unknown>(SELECT_ZONOS3_BACKBONE_COMMAND, { value });
+    if (!applySnapshot(result)) {
+      setFeedback('error', t('tts.zonos3.error.contract'));
+      return false;
+    }
+    setFeedback('success', t('tts.zonos3.backbone.selected'));
+    return true;
+  } catch (error) {
+    setFeedback('error', presentCommandError(error, t('tts.zonos3.error.select_backbone')));
+    // Re-read the status so the select shows the persisted choice again.
+    void loadStatus();
+    return false;
+  } finally {
+    backboneBusy.value = false;
+  }
+}
+
+async function onBackboneChange(event: Event): Promise<void> {
+  const target = event.target as HTMLSelectElement;
+  const value = target.value;
+  const applied = await selectBackboneValue(value);
+  if (!applied) target.value = backboneSelectValue.value;
+}
+
+/** Pick an external GGUF via the dialog; the file is used in place, no copy. */
+async function chooseBackboneFile(): Promise<void> {
+  if (backboneBusy.value) return;
+  backboneBusy.value = true;
+  clearFeedback();
+
+  let picked: string | string[] | null = null;
+  try {
+    picked = await open({
+      filters: [{ name: t('tts.zonos3.backbone.dialog_filter'), extensions: ['gguf'] }],
+      multiple: false,
+    });
+  } catch {
+    setFeedback('error', t('tts.zonos3.error.backbone_dialog'));
+    return;
+  } finally {
+    backboneBusy.value = false;
+  }
+
+  const path = Array.isArray(picked) ? picked[0] : picked;
+  if (!path) return;
+  await selectBackboneValue(path);
+}
+
+/** Localized select label: the stock option is named, everything else shows its file stem. */
+function backboneOptionLabel(option: { stock: boolean; display_name: string }): string {
+  return option.stock
+    ? `${t('tts.zonos3.backbone.stock')} (${option.display_name})`
+    : option.display_name;
+}
+
 async function playVoice(voice: Zonos3VoiceDto): Promise<void> {
   if (!voice.available || previewingVoiceId.value !== null || isVoiceBusy.value) return;
 
@@ -518,6 +623,49 @@ onBeforeUnmount(() => {
             @click="emit('open-install')"
           >{{ t('tts.zonos3.open_install') }}</button>
         </template>
+
+        <div v-if="showBackboneSection" class="zonos3-backbone-section">
+          <span class="ui-label zonos3-field-label">{{ t('tts.zonos3.backbone.label') }}</span>
+          <div class="zonos3-backbone-row">
+            <select
+              class="ui-select zonos3-backbone-select"
+              :value="backboneSelectValue"
+              :aria-label="t('tts.zonos3.backbone.label')"
+              :disabled="backboneBusy"
+              @change="onBackboneChange"
+            >
+              <option v-for="option in backboneOptions" :key="option.value" :value="option.value">
+                {{ backboneOptionLabel(option) }}
+              </option>
+              <option v-if="backboneMissingOption" :value="backboneMissingOption.value" disabled>
+                {{ backboneMissingOption.value }} — {{ t('tts.zonos3.backbone.missing') }}
+              </option>
+            </select>
+            <button
+              type="button"
+              class="ui-icon-button zonos3-backbone-refresh-button"
+              :title="t('tts.zonos3.backbone.refresh')"
+              :aria-label="t('tts.zonos3.backbone.refresh')"
+              :disabled="backboneBusy || loading"
+              @click="refreshStatus"
+            >
+              <RefreshCw :size="16" :class="{ 'ui-spin': loading }" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              class="ui-button ui-button--compact zonos3-backbone-file-button"
+              :disabled="backboneBusy"
+              @click="chooseBackboneFile"
+            >
+              <FolderOpen :size="16" aria-hidden="true" />
+              {{ t('tts.zonos3.backbone.pick_file') }}
+            </button>
+          </div>
+          <p v-if="backboneUnavailable" class="ui-hint zonos3-backbone-unavailable">
+            {{ t('tts.zonos3.backbone.unavailable') }}
+          </p>
+          <p class="ui-hint">{{ t('tts.zonos3.backbone.hint') }}</p>
+        </div>
 
         <div class="zonos3-voice-section">
           <span class="ui-label zonos3-field-label">{{ t('tts.zonos3.voice_label') }} — {{ model.display_name }}</span>
@@ -694,6 +842,32 @@ onBeforeUnmount(() => {
 
 .zonos3-runtime-state {
   white-space: nowrap;
+}
+
+.zonos3-backbone-section {
+  margin-top: 12px;
+  min-width: 0;
+}
+
+.zonos3-backbone-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.zonos3-backbone-select {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.zonos3-backbone-file-button {
+  flex-shrink: 0;
+}
+
+.zonos3-backbone-unavailable {
+  color: var(--color-text-secondary);
 }
 
 .zonos3-voice-section {

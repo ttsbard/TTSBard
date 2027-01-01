@@ -139,6 +139,12 @@ pub struct AppState {
     /// engine) when the discovered kit actually changed.
     zonos3_factory_root: Arc<Mutex<Option<std::path::PathBuf>>>,
 
+    /// Main-model (backbone) override the ZONOS3 runtime factory was last
+    /// built with (`None` = stock kit backbone). Tracked next to
+    /// [`Self::zonos3_factory_root`] so a changed selection swaps the engine
+    /// even though the kit root stayed the same.
+    zonos3_factory_backbone: Arc<Mutex<Option<std::path::PathBuf>>>,
+
     /// Thread-safe snapshot of discovered local RUAccent packs.
     ///
     /// Produced purely from filesystem/metadata discovery: no ONNX session is
@@ -274,6 +280,7 @@ impl AppState {
                 crate::tts::zonos3::provider::unavailable_engine_factory(),
             )),
             zonos3_factory_root: Arc::new(Mutex::new(None)),
+            zonos3_factory_backbone: Arc::new(Mutex::new(None)),
             ruaccent_packs: Arc::new(RwLock::new(Vec::new())),
             ruaccent_runtime_slots: Arc::new(RwLock::new(HashMap::new())),
             editor,
@@ -966,22 +973,29 @@ impl AppState {
         count
     }
 
-    /// Swap the runtime factory to the discovered kit when its root differs
-    /// from the attached one. Fire-and-forget: `replace_model` waits for an
-    /// active FFI call, which must never block the caller (setup scan or the
-    /// status command).
+    /// Swap the runtime factory to the discovered kit when its root or the
+    /// selected main model differs from the attached one. Fire-and-forget:
+    /// `replace_model` waits for an active FFI call, which must never block
+    /// the caller (setup scan or the status command).
     pub(crate) fn attach_zonos3_factory(
         &self,
         descriptor: &crate::tts::zonos3::models::ModelDescriptor,
     ) {
+        let backbone = self.zonos3_backbone_override(descriptor);
         {
             let mut root = self.zonos3_factory_root.lock();
-            if root.as_deref() == Some(descriptor.root.as_path()) {
+            if root.as_deref() == Some(descriptor.root.as_path())
+                && self.zonos3_factory_backbone.lock().as_ref() == backbone.as_ref()
+            {
                 return;
             }
             *root = Some(descriptor.root.clone());
+            *self.zonos3_factory_backbone.lock() = backbone.clone();
         }
-        let factory = crate::tts::zonos3::provider::engine_factory(descriptor);
+        let factory = crate::tts::zonos3::provider::engine_factory_with_backbone(
+            descriptor,
+            backbone.as_deref(),
+        );
         let runtime = Arc::clone(&self.zonos3_runtime);
         self.runtime.spawn(async move {
             if let Err(error) = runtime.replace_model(factory).await {
@@ -994,27 +1008,52 @@ impl AppState {
         });
     }
 
-    /// Await the factory swap on the async context (the load command): the
-    /// engine is guaranteed to be attached (or the swap reported) when this
-    /// returns.
+    /// Await the factory swap on the async context (the load command and the
+    /// main-model selection): the engine is guaranteed to be attached (or the
+    /// swap reported) when this returns.
     pub(crate) async fn attach_zonos3_factory_async(
         &self,
         descriptor: &crate::tts::zonos3::models::ModelDescriptor,
     ) -> Result<(), crate::tts::zonos3::Zonos3Error> {
+        let backbone = self.zonos3_backbone_override(descriptor);
         {
             let mut root = self.zonos3_factory_root.lock();
             if root.as_deref() != Some(descriptor.root.as_path()) {
                 *root = Some(descriptor.root.clone());
             }
+            *self.zonos3_factory_backbone.lock() = backbone.clone();
         }
-        let factory = crate::tts::zonos3::provider::engine_factory(descriptor);
+        let factory = crate::tts::zonos3::provider::engine_factory_with_backbone(
+            descriptor,
+            backbone.as_deref(),
+        );
         self.zonos3_runtime.replace_model(factory).await
+    }
+
+    /// The persisted main-model selection resolved against the kit root
+    /// (`None` = stock backbone).
+    fn zonos3_backbone_override(
+        &self,
+        descriptor: &crate::tts::zonos3::models::ModelDescriptor,
+    ) -> Option<std::path::PathBuf> {
+        let selection = self
+            .settings_cache
+            .read()
+            .tts
+            .zonos3
+            .selected_backbone
+            .clone();
+        crate::tts::zonos3::provider::resolve_backbone_override(
+            selection.as_deref(),
+            &descriptor.root,
+        )
     }
 
     /// Drop the attached factory marker after the kit was deleted, so a later
     /// re-install re-attaches it.
     pub(crate) fn detach_zonos3_factory(&self) {
         *self.zonos3_factory_root.lock() = None;
+        *self.zonos3_factory_backbone.lock() = None;
     }
 
     /// Snapshot the currently discovered RUAccent packs.
@@ -2368,6 +2407,83 @@ mod tests {
             "the stale entry is dropped"
         );
         assert_eq!(state.zonos3_factory_root.lock().as_ref(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A persisted main-model selection (backbone GGUF) is resolved against
+    /// the kit root and re-attaches the factory when it changes; clearing the
+    /// selection and deleting the kit reset the markers too.
+    #[test]
+    fn zonos3_backbone_selection_reattaches_the_factory() {
+        use crate::tts::zonos3::models::{ComponentFile, FileRole};
+
+        let state = AppState::new();
+        let root = crate::stress::packs::test_util::unique_test_root("zonos3-backbone-attach");
+        let kit = root
+            .join("models")
+            .join(crate::tts::zonos3::models::CATEGORY_DIR)
+            .join(crate::tts::zonos3::models::PACKAGE_ID);
+        let file = |relative: &str, size: usize| {
+            let path = kit.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; size]).unwrap();
+            ComponentFile {
+                role: FileRole::Backbone,
+                relative_path: std::path::PathBuf::from(relative),
+                sha256: "11".repeat(32),
+                size_bytes: size as u64,
+            }
+        };
+        file("backbone/backbone-ptq.gguf", 8);
+        // The alternative main model of the kit backbone folder.
+        file("backbone/alt.gguf", 4);
+
+        let roots = [crate::paths::ModelSearchRoot {
+            path: root.clone(),
+            managed: true,
+        }];
+
+        // Stock selection (no override): the marker stays None.
+        assert_eq!(state.register_zonos3_in_roots(&roots), 1);
+        let kit_marker = state.zonos3_factory_root.lock().clone().unwrap();
+        assert_eq!(state.zonos3_factory_backbone.lock().as_ref(), None);
+
+        // Selecting the alternative re-attaches the factory on the next
+        // registration scan, although the kit root stayed the same.
+        state.settings_cache.write().tts.zonos3.selected_backbone = Some("alt.gguf".to_string());
+        assert_eq!(state.register_zonos3_in_roots(&roots), 1);
+        assert_eq!(
+            state.zonos3_factory_backbone.lock().as_deref(),
+            Some(kit.join("backbone").join("alt.gguf").as_path())
+        );
+
+        // An external selection resolves to its absolute path.
+        let external = root.join("elsewhere").join("big-l.gguf");
+        std::fs::create_dir_all(external.parent().unwrap()).unwrap();
+        std::fs::write(&external, vec![0u8; 2]).unwrap();
+        state.settings_cache.write().tts.zonos3.selected_backbone =
+            Some(external.to_string_lossy().into_owned());
+        assert_eq!(state.register_zonos3_in_roots(&roots), 1);
+        assert_eq!(
+            state.zonos3_factory_backbone.lock().as_deref(),
+            Some(external.as_path())
+        );
+        assert_eq!(
+            state.zonos3_factory_root.lock().as_deref(),
+            Some(kit_marker.as_path())
+        );
+
+        // Back to stock: the override marker clears.
+        state.settings_cache.write().tts.zonos3.selected_backbone = None;
+        assert_eq!(state.register_zonos3_in_roots(&roots), 1);
+        assert_eq!(state.zonos3_factory_backbone.lock().as_ref(), None);
+
+        // Kit disappears: both markers clear with the factory.
+        std::fs::remove_dir_all(&kit).unwrap();
+        assert_eq!(state.register_zonos3_in_roots(&roots), 0);
+        assert_eq!(state.zonos3_factory_root.lock().as_ref(), None);
+        assert_eq!(state.zonos3_factory_backbone.lock().as_ref(), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }

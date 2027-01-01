@@ -75,7 +75,18 @@ const ZONOS3_EN_MESSAGES: Record<string, string> = {
   'tts.zonos3.voice_unavailable': 'Voice file is unavailable',
   'tts.zonos3.hint.voice_unavailable': 'The selected voice file is missing. Import the WAV again or choose another voice.',
   'tts.zonos3.language.ru': 'Russian',
+  'tts.zonos3.backbone.label': 'Main model',
+  'tts.zonos3.backbone.stock': 'Stock',
+  'tts.zonos3.backbone.refresh': 'Refresh the model list',
+  'tts.zonos3.backbone.pick_file': 'Pick GGUF file…',
+  'tts.zonos3.backbone.dialog_filter': 'GGUF model',
+  'tts.zonos3.backbone.hint': 'The selected model is loaded at the next synthesis. The kit files stay untouched.',
+  'tts.zonos3.backbone.unavailable': 'The selected model file is missing. Choose another model.',
+  'tts.zonos3.backbone.missing': 'File missing',
+  'tts.zonos3.backbone.selected': 'Main model saved. The engine switches at the next synthesis.',
   'tts.zonos3.error.dialog': 'Could not open the WAV dialog',
+  'tts.zonos3.error.backbone_dialog': 'Could not open the model file dialog',
+  'tts.zonos3.error.select_backbone': 'Could not select the main model',
   'tts.zonos3.error.refresh': 'Could not load the ZONOS3 status',
   'tts.zonos3.error.contract': 'The ZONOS3 response does not match the expected format.',
   'tts.zonos3.error.import': 'Could not import the WAV. Use mono 44.1 kHz or 16 kHz, 16-bit or float.',
@@ -123,6 +134,14 @@ function zonosStatus(
     runtime: { load_state: 'unloaded', active_request_id: null, error_code: null },
     voices: [],
     selected_voice_id: null,
+    backbone: {
+      options: [
+        { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+        { value: 'alt.gguf', display_name: 'alt', stock: false, size_bytes: 4 },
+      ],
+      selected_value: null,
+      available: true,
+    },
     ...overrides,
   }
 }
@@ -827,6 +846,188 @@ describe('TtsZonos3Card', () => {
     await flush()
     expect(openInstall).toHaveBeenCalledTimes(1)
   })
+
+  it('hides the main-model select while the kit is missing and shows it once installed', async () => {
+    statusResponses(() => zonosStatus({}, { install_state: 'missing' }))
+    const { host } = await mountCard()
+    expect(host.querySelector('.zonos3-backbone-section')).toBeNull()
+
+    statusResponses(() => zonosStatus())
+    ;(host.querySelector('.zonos3-refresh-button') as HTMLButtonElement).click()
+    await flush()
+
+    expect(host.querySelector('.zonos3-backbone-section')).not.toBeNull()
+  })
+
+  it('lists the stock option first with kit files and preselects the persisted choice', async () => {
+    statusResponses(() => zonosStatus({
+      backbone: {
+        options: [
+          { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+          { value: 'alt.gguf', display_name: 'alt', stock: false, size_bytes: 4 },
+        ],
+        selected_value: 'alt.gguf',
+        available: true,
+      },
+    }))
+    const { host } = await mountCard()
+
+    const select = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')
+    expect(select).not.toBeNull()
+    expect(select!.value).toBe('alt.gguf')
+    const options = [...select!.options].map(option => ({ value: option.value, text: option.textContent }))
+    expect(options).toEqual([
+      { value: '', text: 'Stock (backbone-ptq)' },
+      { value: 'alt.gguf', text: 'alt' },
+    ])
+    expect(select!.getAttribute('aria-label')).toContain('Main model')
+    expect(host.querySelector('.zonos3-backbone-unavailable')).toBeNull()
+  })
+
+  it('selects a kit main model, confirms the choice and applies the snapshot', async () => {
+    const after = zonosStatus({
+      backbone: {
+        options: [
+          { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+          { value: 'alt.gguf', display_name: 'alt', stock: false, size_bytes: 4 },
+        ],
+        selected_value: 'alt.gguf',
+        available: true,
+      },
+    })
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'zonos3_status') return Promise.resolve(zonosStatus())
+      if (command === 'select_zonos3_backbone') return Promise.resolve(after)
+      return Promise.resolve()
+    })
+
+    const { host } = await mountCard()
+    const select = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!
+    expect(select.value).toBe('')
+
+    select.value = 'alt.gguf'
+    select.dispatchEvent(new Event('change'))
+    await flush()
+
+    expect(invokeMock).toHaveBeenCalledWith('select_zonos3_backbone', { value: 'alt.gguf' })
+    expect((host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!).value).toBe('alt.gguf')
+    const statusMessage = host.querySelector('[role="status"]')
+    expect(statusMessage?.textContent).toContain('Main model saved. The engine switches at the next synthesis.')
+  })
+
+  it('restores the persisted choice in the select when the command fails', async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'zonos3_status') return Promise.resolve(zonosStatus())
+      if (command === 'select_zonos3_backbone') {
+        return Promise.reject({ code: 'zonos3.model_not_installed', message: 'gone', retryable: false })
+      }
+      return Promise.resolve()
+    })
+
+    const { host } = await mountCard()
+    const select = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!
+
+    select.value = 'alt.gguf'
+    select.dispatchEvent(new Event('change'))
+    await flush()
+    await flush()
+
+    expect(select.value).toBe('')
+    const alert = host.querySelector('[role="alert"]')
+    expect(alert?.textContent).toContain('Could not select the main model')
+  })
+
+  it('picks an external GGUF via the dialog and selects it by absolute path', async () => {
+    const external = 'D:\\Models\\zonos3\\big-l.gguf'
+    const after = zonosStatus({
+      backbone: {
+        options: [
+          { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+          { value: external, display_name: 'big-l', stock: false, size_bytes: 1310720000 },
+        ],
+        selected_value: external,
+        available: true,
+      },
+    })
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'zonos3_status') return Promise.resolve(zonosStatus())
+      if (command === 'select_zonos3_backbone') return Promise.resolve(after)
+      return Promise.resolve()
+    })
+    openMock.mockResolvedValue(external)
+
+    const { host } = await mountCard()
+    ;(host.querySelector('.zonos3-backbone-file-button') as HTMLButtonElement).click()
+    await flush()
+
+    expect(openMock).toHaveBeenCalledTimes(1)
+    expect(openMock.mock.calls[0][0]).toMatchObject({
+      multiple: false,
+      filters: [{ extensions: ['gguf'] }],
+    })
+    expect(invokeMock).toHaveBeenCalledWith('select_zonos3_backbone', { value: external })
+    const select = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!
+    expect(select.value).toBe(external)
+    expect(select.options[select.options.length - 1].textContent).toContain('big-l')
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Main model saved.')
+  })
+
+  it('keeps the current model when the file dialog is cancelled', async () => {
+    statusResponses(() => zonosStatus())
+    openMock.mockResolvedValue(null)
+    const { host } = await mountCard()
+
+    ;(host.querySelector('.zonos3-backbone-file-button') as HTMLButtonElement).click()
+    await flush()
+
+    expect(openMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock.mock.calls.some(([command]) => command === 'select_zonos3_backbone')).toBe(false)
+    expect((host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!).value).toBe('')
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('shows the vanished model as a disabled option and lets the user reset to stock', async () => {
+    const vanished = zonosStatus({
+      backbone: {
+        options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 }],
+        selected_value: 'gone.gguf',
+        available: false,
+      },
+    })
+    statusResponses(() => vanished)
+    const { host } = await mountCard()
+
+    const select = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!
+    // The missing selection holds its own disabled option, so the select is
+    // NOT on stock: choosing the stock option is an explicit change again.
+    const missing = select.querySelector<HTMLOptionElement>('option[disabled]')
+    expect(missing).not.toBeNull()
+    expect(missing!.value).toBe('gone.gguf')
+    expect(missing!.selected).toBe(true)
+    expect(missing!.textContent).toContain('gone.gguf')
+    expect(missing!.textContent).toContain('File missing')
+    expect(host.querySelector('.zonos3-backbone-unavailable')?.textContent)
+      .toContain('The selected model file is missing.')
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+
+    // An explicit stock selection resets the persisted path.
+    const after = zonosStatus()
+    invokeMock.mockImplementation((command: string) => {
+      if (command === 'zonos3_status') return Promise.resolve(vanished)
+      if (command === 'select_zonos3_backbone') return Promise.resolve(after)
+      return Promise.resolve()
+    })
+    select.value = ''
+    select.dispatchEvent(new Event('change'))
+    await flush()
+
+    expect(invokeMock).toHaveBeenCalledWith('select_zonos3_backbone', { value: '' })
+    const reset = host.querySelector<HTMLSelectElement>('.zonos3-backbone-select')!
+    expect(reset.value).toBe('')
+    expect(reset.querySelector('option[disabled]')).toBeNull()
+    expect(host.querySelector('.zonos3-backbone-unavailable')).toBeNull()
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('Main model saved.')
+  })
 })
 
 describe('zonos3Card helpers', () => {
@@ -840,6 +1041,54 @@ describe('zonos3Card helpers', () => {
     ).toBeNull()
     const converted = convertZonos3Status(zonosStatus({}, { install_state: 'gone' as never }))
     expect(converted?.model.install_state).toBe('gone')
+  })
+
+  it('validates the backbone section and tolerates older payloads without it', () => {
+    // An older backend without the section: the card falls back to an empty
+    // backbone state instead of dropping the whole snapshot.
+    const legacy = zonosStatus()
+    delete (legacy as Partial<Zonos3StatusDto>).backbone
+    expect(convertZonos3Status(legacy)?.backbone).toEqual({
+      options: [],
+      selected_value: null,
+      available: true,
+    })
+
+    // A present but malformed section rejects the whole payload.
+    expect(
+      convertZonos3Status(zonosStatus({ backbone: { options: 'nope' } as never })),
+    ).toBeNull()
+    expect(
+      convertZonos3Status(zonosStatus({
+        backbone: {
+          options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 1 }],
+          selected_value: 5,
+          available: true,
+        } as never,
+      })),
+    ).toBeNull()
+    expect(
+      convertZonos3Status(zonosStatus({
+        backbone: {
+          options: [{ value: '', display_name: 'backbone-ptq', stock: true }],
+          selected_value: null,
+          available: true,
+        } as never,
+      })),
+    ).toBeNull()
+
+    const valid = convertZonos3Status(zonosStatus({
+      backbone: {
+        options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 1 }],
+        selected_value: 'alt.gguf',
+        available: false,
+      },
+    }))
+    expect(valid?.backbone).toEqual({
+      options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 1 }],
+      selected_value: 'alt.gguf',
+      available: false,
+    })
   })
 
   it('guards the voices-changed payload', () => {

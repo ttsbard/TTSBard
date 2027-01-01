@@ -19,6 +19,7 @@ export const IMPORT_ZONOS3_VOICE_COMMAND = 'import_zonos3_voice'
 export const RENAME_ZONOS3_VOICE_COMMAND = 'rename_zonos3_voice'
 export const DELETE_ZONOS3_VOICE_COMMAND = 'delete_zonos3_voice'
 export const SELECT_ZONOS3_VOICE_COMMAND = 'select_zonos3_voice'
+export const SELECT_ZONOS3_BACKBONE_COMMAND = 'select_zonos3_backbone'
 export const PREVIEW_ZONOS3_VOICE_COMMAND = 'preview_zonos3_voice'
 
 export const ZONOS3_MODELS_CHANGED_EVENT = 'zonos3-models-changed'
@@ -97,6 +98,20 @@ export async function deleteZonos3Voice(voiceId: string): Promise<Zonos3StatusDt
 export async function selectZonos3Voice(voiceId: string): Promise<Zonos3StatusDto> {
   try {
     return await invoke<Zonos3StatusDto>(SELECT_ZONOS3_VOICE_COMMAND, { voiceId })
+  } catch (error) {
+    throw normalizeCommandError(error)
+  }
+}
+
+/**
+ * Select the main model (backbone GGUF): the empty string restores the stock
+ * backbone, a bare file name addresses a kit `backbone/` `.gguf`, an absolute
+ * path uses an external file in place (no copy). The engine swaps without an
+ * app restart; the next synthesis loads the chosen model.
+ */
+export async function selectZonos3Backbone(value: string): Promise<Zonos3StatusDto> {
+  try {
+    return await invoke<Zonos3StatusDto>(SELECT_ZONOS3_BACKBONE_COMMAND, { value })
   } catch (error) {
     throw normalizeCommandError(error)
   }

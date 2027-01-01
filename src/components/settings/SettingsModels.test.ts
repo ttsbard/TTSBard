@@ -343,6 +343,11 @@ describe('SettingsModels', () => {
       runtime: { load_state: 'unloaded', active_request_id: null, error_code: null },
       voices: [],
       selected_voice_id: null,
+      backbone: {
+        options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 }],
+        selected_value: null,
+        available: true,
+      },
     }
     let failing = false
     vi.mocked(invoke).mockImplementation(async (command) => {

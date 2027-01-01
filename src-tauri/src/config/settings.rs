@@ -571,10 +571,19 @@ fn default_visible_provider_ids() -> Vec<String> {
 /// deleted voice clears the persisted value through the delete command.
 /// Missing fields deserialize to the defaults, so settings written before
 /// ROADMAP-155 stay compatible.
+///
+/// `selected_backbone` is the main-model (GGUF) choice of the kit: `None`
+/// keeps the stock backbone, a bare file name addresses a `.gguf` inside the
+/// kit's `backbone/` folder, an absolute path uses an external file in place
+/// (no copy). The value survives restarts like the voice selection; a file
+/// that disappears afterwards surfaces as an engine load failure, not as a
+/// silently different model.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Zonos3Settings {
     #[serde(default)]
     pub selected_voice_id: Option<String>,
+    #[serde(default)]
+    pub selected_backbone: Option<String>,
 }
 
 /// Per-model Piper synthesis settings (ROADMAP-146), stored by provider ID.
@@ -2993,6 +3002,17 @@ impl SettingsManager {
     pub fn set_zonos3_selected_voice(&self, voice_id: Option<String>) -> Result<()> {
         self.update_settings_atomically(move |settings| {
             settings.tts.zonos3.selected_voice_id = voice_id;
+            Ok(())
+        })
+    }
+
+    /// Atomically persist the selected ZONOS3 main model (backbone GGUF).
+    /// `None` restores the stock backbone. The runtime reads the selection
+    /// from the shared settings cache (`AppState::settings_cache` aliases this
+    /// manager's cache), so no separate getter is exposed.
+    pub fn set_zonos3_selected_backbone(&self, value: Option<String>) -> Result<()> {
+        self.update_settings_atomically(move |settings| {
+            settings.tts.zonos3.selected_backbone = value;
             Ok(())
         })
     }
@@ -10794,6 +10814,64 @@ mod tests {
         let loaded = legacy_manager.load().unwrap();
         assert_eq!(loaded.tts.zonos3, Zonos3Settings::default());
         assert_eq!(loaded.tts.zonos3.selected_voice_id, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The main-model (backbone) selection persists like the voice selection:
+    /// survives restarts, clears back to the stock model on demand, and a
+    /// file without the field loads with the default (`None`).
+    #[test]
+    fn zonos3_backbone_selection_persists_and_clears_to_stock() {
+        let selected = |manager: &SettingsManager| {
+            manager.load().unwrap().tts.zonos3.selected_backbone.clone()
+        };
+        let (manager, dir) = atomic_settings_tmp_manager("zonos3-backbone");
+        let external = "D:\\Models\\zonos3\\big-l.gguf".to_string();
+
+        assert_eq!(
+            selected(&manager),
+            None,
+            "fresh settings keep the stock backbone"
+        );
+
+        manager
+            .set_zonos3_selected_backbone(Some(external.clone()))
+            .unwrap();
+        assert_eq!(selected(&manager).as_deref(), Some(external.as_str()));
+        let disk = read_disk_settings(&dir);
+        assert_eq!(
+            disk.tts.zonos3.selected_backbone.as_deref(),
+            Some(external.as_str())
+        );
+
+        // Reload from disk (a "restart") keeps the choice.
+        let reloaded = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        assert_eq!(selected(&reloaded).as_deref(), Some(external.as_str()));
+
+        // Back to the stock model: the persisted value clears entirely.
+        manager.set_zonos3_selected_backbone(None).unwrap();
+        assert_eq!(selected(&manager), None);
+        assert_eq!(read_disk_settings(&dir).tts.zonos3.selected_backbone, None);
+
+        // A settings file without the field (pre-backbone-select) loads with
+        // the default instead of failing.
+        let path = dir.join("settings.json");
+        let mut legacy_value =
+            serde_json::to_value(AppSettings::default()).expect("serialize defaults");
+        let zonos3 = legacy_value
+            .get_mut("tts")
+            .and_then(|tts| tts.as_object_mut())
+            .and_then(|tts| tts.get_mut("zonos3"))
+            .and_then(|zonos3| zonos3.as_object_mut())
+            .expect("default settings serialize a tts.zonos3 object");
+        zonos3.remove("selected_backbone");
+        std::fs::write(&path, serde_json::to_string(&legacy_value).unwrap()).unwrap();
+        let legacy_manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        assert_eq!(
+            legacy_manager.load().unwrap().tts.zonos3.selected_backbone,
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

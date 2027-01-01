@@ -123,6 +123,11 @@ function buildStatusPayload(overrides: StatusOverrides = {}) {
     },
     voices: [],
     selected_voice_id: null,
+    backbone: {
+      options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 }],
+      selected_value: null,
+      available: true,
+    },
   }
 }
 
@@ -249,6 +254,24 @@ describe('Zonos3Models', () => {
 
     expect(findButton(root, 'Download')).not.toBeNull()
     expect(findButton(root, 'Delete from disk')).toBeNull()
+  })
+
+  it('rejects a status payload whose backbone section is malformed', async () => {
+    const { root, setStatus } = await mountSection()
+    expect(root.textContent).toContain('ZONOS3-Mini')
+
+    // backbone.options is not an array: the payload must be rejected as a
+    // whole instead of rendering a half-valid state.
+    const payload = buildStatusPayload({
+      install_state: 'installed',
+      components: INSTALLED_COMPONENTS,
+    }) as Record<string, unknown>
+    payload.backbone = { options: 'nope', selected_value: null, available: true }
+    setStatus(payload)
+    emitEvent(ZONOS3_MODELS_CHANGED_EVENT, {})
+    await flushAsync()
+
+    expect(root.textContent).toContain('Could not load the ZONOS3 status.')
   })
 
   it('shows download progress and completes the installation', async () => {

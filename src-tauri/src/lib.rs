@@ -107,8 +107,8 @@ use commands::{
     validate_pocket_reference, window::remove_main_bounds, window::resize_main_window,
     window::return_to_previous_window, window::set_main_bounds, zonos3::delete_zonos3_voice,
     zonos3::import_zonos3_voice, zonos3::preview_zonos3_voice, zonos3::rename_zonos3_voice,
-    zonos3::select_zonos3_voice, zonos3::zonos3_delete_model, zonos3::zonos3_load_model,
-    zonos3::zonos3_status, zonos3::zonos3_unload_model,
+    zonos3::select_zonos3_backbone, zonos3::select_zonos3_voice, zonos3::zonos3_delete_model,
+    zonos3::zonos3_load_model, zonos3::zonos3_status, zonos3::zonos3_unload_model,
 };
 use config::{SettingsManager, WindowsManager};
 use soundpanel::{
@@ -497,6 +497,7 @@ pub fn run() {
             rename_zonos3_voice,
             delete_zonos3_voice,
             select_zonos3_voice,
+            select_zonos3_backbone,
             preview_zonos3_voice,
             get_local_tts_url,
             set_local_tts_url,

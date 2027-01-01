@@ -8,6 +8,7 @@ import {
   zonos3InstallStatusLabelKey,
   zonos3LoadStatusLabelKey,
   zonos3RequestStateLabelKey,
+  zonos3SelectedBackboneOption,
   zonos3SelectedVoice,
   type Zonos3RequestResultDto,
   type Zonos3RequestState,
@@ -39,6 +40,13 @@ const INSTALLED_STATUS: Zonos3StatusDto = {
     { voice_id: VOICE_ID, display_name: 'Мой голос', duration_seconds: 6.2, available: true },
   ],
   selected_voice_id: VOICE_ID,
+  backbone: {
+    options: [
+      { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+    ],
+    selected_value: null,
+    available: true,
+  },
 }
 
 /** No installed model, no voices: a valid public payload, not an error. */
@@ -57,6 +65,7 @@ const EMPTY_STATUS: Zonos3StatusDto = {
   runtime: { load_state: 'unloaded', active_request_id: null, error_code: null },
   voices: [],
   selected_voice_id: null,
+  backbone: { options: [], selected_value: null, available: true },
 }
 
 describe('zonos3 error codes', () => {
@@ -114,7 +123,13 @@ describe('zonos3 status snapshot helpers', () => {
       ['voice_id', 'display_name', 'duration_seconds', 'available'].sort(),
     )
     expect(Object.keys(INSTALLED_STATUS).sort()).toEqual(
-      ['model', 'runtime', 'voices', 'selected_voice_id'].sort(),
+      ['model', 'runtime', 'voices', 'selected_voice_id', 'backbone'].sort(),
+    )
+    expect(Object.keys(INSTALLED_STATUS.backbone).sort()).toEqual(
+      ['options', 'selected_value', 'available'].sort(),
+    )
+    expect(Object.keys(INSTALLED_STATUS.backbone.options[0]).sort()).toEqual(
+      ['value', 'display_name', 'stock', 'size_bytes'].sort(),
     )
     expect(INSTALLED_STATUS.voices[0].voice_id).toBe(VOICE_ID)
     expect(INSTALLED_STATUS.selected_voice_id).toBe(VOICE_ID)
@@ -172,6 +187,42 @@ describe('zonos3 voice selection', () => {
     const staleSelection: Zonos3StatusDto = { ...INSTALLED_STATUS, voices: [] }
     expect(zonos3SelectedVoice(staleSelection)).toBeNull()
     expect(zonos3CanSynthesize(staleSelection)).toBe(false)
+  })
+})
+
+describe('zonos3 backbone selection', () => {
+  it('finds the selected main-model option and reports the stock default as null', () => {
+    const kitModel: Zonos3StatusDto = {
+      ...INSTALLED_STATUS,
+      backbone: {
+        options: [
+          { value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 },
+          { value: 'alt.gguf', display_name: 'alt', stock: false, size_bytes: 4 },
+        ],
+        selected_value: 'alt.gguf',
+        available: true,
+      },
+    }
+    expect(zonos3SelectedBackboneOption(kitModel)?.value).toBe('alt.gguf')
+    // Stock selection (null or empty persisted value) resolves to null.
+    expect(zonos3SelectedBackboneOption(INSTALLED_STATUS)).toBeNull()
+    const stockEmpty: Zonos3StatusDto = {
+      ...INSTALLED_STATUS,
+      backbone: { ...INSTALLED_STATUS.backbone, selected_value: '' },
+    }
+    expect(zonos3SelectedBackboneOption(stockEmpty)).toBeNull()
+  })
+
+  it('returns null when the selected main-model file has no option', () => {
+    const gone: Zonos3StatusDto = {
+      ...INSTALLED_STATUS,
+      backbone: {
+        options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 1 }],
+        selected_value: 'gone.gguf',
+        available: false,
+      },
+    }
+    expect(zonos3SelectedBackboneOption(gone)).toBeNull()
   })
 })
 

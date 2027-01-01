@@ -79,8 +79,9 @@ fn native_unavailable_error() -> CommandError {
 }
 
 /// Status snapshot (contract §6): cheap disk checks for the kit, the live
-/// runtime slot, the voice store and the persisted selection. A selection is
-/// reported only while its record still exists in the store.
+/// runtime slot, the voice store, the persisted selection and the main-model
+/// (backbone) choices. A voice selection is reported only while its record
+/// still exists in the store.
 pub(crate) fn status_snapshot(state: &AppState) -> Zonos3StatusDto {
     let model = provider::model_status();
     let runtime = state.zonos3_runtime.snapshot();
@@ -93,20 +94,22 @@ pub(crate) fn status_snapshot(state: &AppState) -> Zonos3StatusDto {
                 .collect()
         })
         .unwrap_or_default();
-    let persisted = state
-        .settings_cache
-        .read()
-        .tts
-        .zonos3
-        .selected_voice_id
-        .clone();
-    let selected_voice_id =
-        persisted.filter(|voice_id| voices_list.iter().any(|voice| voice.voice_id == *voice_id));
+    let settings = state.settings_cache.read();
+    let persisted_voice = settings.tts.zonos3.selected_voice_id.clone();
+    let persisted_backbone = settings.tts.zonos3.selected_backbone.clone();
+    drop(settings);
+    let selected_voice_id = persisted_voice
+        .filter(|voice_id| voices_list.iter().any(|voice| voice.voice_id == *voice_id));
+    let backbone = provider::backbone_options_in_roots(
+        &crate::paths::model_search_roots(),
+        persisted_backbone.as_deref(),
+    );
     Zonos3StatusDto {
         model,
         runtime,
         voices: voices_list,
         selected_voice_id,
+        backbone,
     }
 }
 
@@ -373,6 +376,65 @@ pub async fn select_zonos3_voice(
         Some(voice_id.clone()),
     )?;
     info!(voice_id = %voice_id, "ZONOS3 voice selected");
+    Ok(status_snapshot(state.inner()))
+}
+
+/// Select the main model (backbone GGUF) of the kit (contract §4 selection
+/// over a shared component). The empty value restores the stock backbone; a
+/// bare file name addresses a `.gguf` in the kit's `backbone/` folder; an
+/// absolute path uses an external file in place (no copy). The choice
+/// persists and the engine swaps right away — unload, then a factory
+/// replacement — so the next synthesis loads the chosen model without an app
+/// restart. The selection persists even while the native adapter is absent
+/// (like a voice selection); the swap itself only happens with the adapter.
+#[tauri::command]
+pub async fn select_zonos3_backbone(
+    value: String,
+    app_handle: AppHandle,
+    state: State<'_, AppState>,
+    settings_manager: State<'_, SettingsManager>,
+) -> Result<Zonos3StatusDto, CommandError> {
+    let trimmed = value.trim().to_string();
+    let descriptor = provider::scan_kits().into_iter().next();
+    let normalized = match descriptor.as_ref() {
+        Some(descriptor) => provider::validate_backbone_selection(&trimmed, &descriptor.root)
+            .map_err(zonos3_error)?,
+        // Without a kit only "back to stock" is meaningful: an alternative
+        // main model needs the kit folder to resolve.
+        None if trimmed.is_empty() => None,
+        None => {
+            return Err(zonos3_error(Zonos3Error::from(
+                Zonos3ErrorCode::ModelNotInstalled,
+            )));
+        }
+    };
+
+    settings_manager
+        .set_zonos3_selected_backbone(normalized.clone())
+        .map_err(|error| {
+            CommandError::new(
+                Zonos3ErrorCode::VoicePersistenceFailed.as_str(),
+                format!("Failed to persist the ZONOS3 main-model selection: {error}"),
+                false,
+            )
+        })?;
+
+    if NATIVE_ADAPTER_AVAILABLE {
+        if let Some(descriptor) = descriptor.as_ref() {
+            // Unload (waits for an active synthesis) + factory replace; the
+            // next synthesis lazily loads the chosen backbone.
+            state
+                .attach_zonos3_factory_async(descriptor)
+                .await
+                .map_err(zonos3_error)?;
+        }
+        emit_runtime_changed(&app_handle, state.inner());
+    }
+    info!(
+        value = %trimmed,
+        stock = normalized.is_none(),
+        "ZONOS3 main model selected"
+    );
     Ok(status_snapshot(state.inner()))
 }
 

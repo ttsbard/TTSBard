@@ -10,6 +10,8 @@
  */
 
 import type {
+  Zonos3BackboneDto,
+  Zonos3BackboneOptionDto,
   Zonos3InstallState,
   Zonos3LoadState,
   Zonos3StatusDto,
@@ -114,6 +116,46 @@ function convertVoices(raw: unknown): Zonos3VoiceDto[] | null {
   return voices
 }
 
+function convertBackboneOption(raw: unknown): Zonos3BackboneOptionDto | null {
+  if (!isRecord(raw)) return null
+  const value = asString(raw.value)
+  const displayName = asString(raw.display_name)
+  const sizeBytes = asFiniteNumber(raw.size_bytes)
+  if (value === null || displayName === null || sizeBytes === null) return null
+  return {
+    value,
+    display_name: displayName,
+    stock: raw.stock === true,
+    size_bytes: sizeBytes,
+  }
+}
+
+/**
+ * Structural guard for the backbone section. `undefined` is tolerated (an
+ * older backend without the section — the card falls back to an empty one);
+ * a present but malformed section rejects the whole payload.
+ */
+function convertBackbone(raw: unknown): Zonos3BackboneDto | null {
+  if (raw === undefined) {
+    return { options: [], selected_value: null, available: true }
+  }
+  if (!isRecord(raw)) return null
+  const optionsRaw = raw.options
+  if (!Array.isArray(optionsRaw)) return null
+  const options: Zonos3BackboneOptionDto[] = []
+  for (const entry of optionsRaw) {
+    const option = convertBackboneOption(entry)
+    if (option === null) return null
+    options.push(option)
+  }
+  if (!isOptionalString(raw.selected_value) || raw.available === undefined) return null
+  return {
+    options,
+    selected_value: asString(raw.selected_value),
+    available: raw.available === true,
+  }
+}
+
 /**
  * Structural guard for the `zonos3_status` payload. Returns null when the
  * snapshot does not match the contract shape; the card then shows the refresh
@@ -158,6 +200,8 @@ export function convertZonos3Status(raw: unknown): Zonos3StatusDto | null {
   if (loadState === null) return null
   const voices = convertVoices(raw.voices)
   if (voices === null) return null
+  const backbone = convertBackbone(raw.backbone)
+  if (backbone === null) return null
   if (
     !isOptionalString(raw.selected_voice_id)
     || !isOptionalString(model.error_code)
@@ -187,6 +231,7 @@ export function convertZonos3Status(raw: unknown): Zonos3StatusDto | null {
     },
     voices,
     selected_voice_id: selectedVoiceId,
+    backbone,
   }
 }
 

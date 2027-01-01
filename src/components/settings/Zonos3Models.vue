@@ -154,6 +154,30 @@ function convertZonos3Status(raw: unknown): Zonos3StatusDto | null {
     }
   }
 
+  // Main-model section (contract §6): shape-checked like the rest, even
+  // though this settings section does not consume the options itself.
+  const backbone = raw.backbone
+  if (!isRecord(backbone) || !Array.isArray(backbone.options)) return null
+  const backboneOptions: unknown[] = backbone.options
+  if (
+    (backbone.selected_value !== null && !isNonEmptyString(backbone.selected_value))
+    || typeof backbone.available !== 'boolean'
+  ) {
+    return null
+  }
+  for (const option of backboneOptions) {
+    if (
+      !isRecord(option)
+      || typeof option.value !== 'string'
+      || !isNonEmptyString(option.display_name)
+      || typeof option.stock !== 'boolean'
+      || !isFiniteNumber(option.size_bytes)
+      || option.size_bytes < 0
+    ) {
+      return null
+    }
+  }
+
   return {
     model: {
       package_id: model.package_id,
@@ -173,6 +197,11 @@ function convertZonos3Status(raw: unknown): Zonos3StatusDto | null {
     },
     voices: raw.voices as Zonos3StatusDto['voices'],
     selected_voice_id: raw.selected_voice_id,
+    backbone: {
+      options: backboneOptions as Zonos3StatusDto['backbone']['options'],
+      selected_value: backbone.selected_value as string | null,
+      available: backbone.available,
+    },
   }
 }
 

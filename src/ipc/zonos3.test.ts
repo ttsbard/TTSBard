@@ -5,6 +5,7 @@ import {
   IMPORT_ZONOS3_VOICE_COMMAND,
   PREVIEW_ZONOS3_VOICE_COMMAND,
   RENAME_ZONOS3_VOICE_COMMAND,
+  SELECT_ZONOS3_BACKBONE_COMMAND,
   SELECT_ZONOS3_VOICE_COMMAND,
   ZONOS3_DELETE_MODEL_COMMAND,
   ZONOS3_LOAD_MODEL_COMMAND,
@@ -20,6 +21,7 @@ import {
   loadZonos3Model,
   previewZonos3Voice,
   renameZonos3Voice,
+  selectZonos3Backbone,
   selectZonos3Voice,
   unloadZonos3Model,
   zonos3VoiceById,
@@ -54,6 +56,11 @@ function statusFixture(overrides: Partial<Zonos3StatusDto> = {}): Zonos3StatusDt
       },
     ],
     selected_voice_id: 'zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ',
+    backbone: {
+      options: [{ value: '', display_name: 'backbone-ptq', stock: true, size_bytes: 663150624 }],
+      selected_value: null,
+      available: true,
+    },
     ...overrides,
   }
 }
@@ -72,6 +79,7 @@ describe('zonos3 IPC client', () => {
     expect(RENAME_ZONOS3_VOICE_COMMAND).toBe('rename_zonos3_voice')
     expect(DELETE_ZONOS3_VOICE_COMMAND).toBe('delete_zonos3_voice')
     expect(SELECT_ZONOS3_VOICE_COMMAND).toBe('select_zonos3_voice')
+    expect(SELECT_ZONOS3_BACKBONE_COMMAND).toBe('select_zonos3_backbone')
     expect(PREVIEW_ZONOS3_VOICE_COMMAND).toBe('preview_zonos3_voice')
     expect(ZONOS3_MODELS_CHANGED_EVENT).toBe('zonos3-models-changed')
     expect(ZONOS3_RUNTIME_CHANGED_EVENT).toBe('zonos3-runtime-changed')
@@ -117,6 +125,17 @@ describe('zonos3 IPC client', () => {
     })
     expect(invokeMock).toHaveBeenNthCalledWith(7, 'select_zonos3_voice', {
       voiceId: 'zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ',
+    })
+
+    // The main-model selection passes the raw value: empty for the stock
+    // backbone, a kit file name, or an absolute external path.
+    await selectZonos3Backbone('')
+    await selectZonos3Backbone('alt.gguf')
+    await selectZonos3Backbone('D:/models/big-l.gguf')
+    expect(invokeMock).toHaveBeenNthCalledWith(8, 'select_zonos3_backbone', { value: '' })
+    expect(invokeMock).toHaveBeenNthCalledWith(9, 'select_zonos3_backbone', { value: 'alt.gguf' })
+    expect(invokeMock).toHaveBeenNthCalledWith(10, 'select_zonos3_backbone', {
+      value: 'D:/models/big-l.gguf',
     })
   })
 
