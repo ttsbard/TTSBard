@@ -1,6 +1,6 @@
 [package]
 name = "ttsbard"
-version = "1.11.0"
+version = "1.12.0-zonos3.1"
 description = "Fast text-to-speech for communication and streaming — for people with speech limitations and streamers"
 authors = ["Aleksey Efimov"]
 license = "GPL-3.0-only"
@@ -155,6 +155,10 @@ rapidocr-core = { version = "0.2.2", default-features = false, features = ["toki
 # Native RUAccent stress runtime (local sibling repository, see ROADMAP-082).
 ruaccent_rs = { git = "https://github.com/alksef/ruaccent-rs.git", tag = "v0.3.0" }
 
+# Native ZONOS3-Mini runtime (ROADMAP-155 task 006): in-process FFI to
+# zonos3-rs (Windows x64 CPU, AVX2 required; version 0.2.0).
+zonos3 = { git = "https://github.com/ttsbard/zonos3-rs.git", tag = "v0.2.0", optional = true }
+
 [target.'cfg(windows)'.dependencies]
 webview2-com = "0.38.2"
 windows-core = "0.61"
@@ -183,8 +187,11 @@ windows = { version = "0.58", features = [
 ] }
 
 [features]
-default = ["mtproxy"]
+default = ["mtproxy", "zonos3-native"]
 mtproxy = ["grammers-mtsender/mtproxy"]
+# Real in-process ZONOS3 adapter (ROADMAP-155 task 006). Turn off (remove from
+# `default`) to build without the native zonos3-rs library.
+zonos3-native = ["dep:zonos3"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -4,6 +4,8 @@
 
 ## Get started
 
+- [ZONOS3-Mini](zonos3.md) — install the preview model and clone a voice.
+
 - [First launch](guide.md): setup and your first spoken phrase.
 - [Interface language and packs](language-packs.md).
 - [TTS providers](tts.md): Silero, OpenAI, ElevenLabs, Fish Audio, local HTTP, Piper, and Pocket TTS.

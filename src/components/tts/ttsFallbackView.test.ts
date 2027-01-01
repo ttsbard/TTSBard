@@ -31,6 +31,7 @@ describe('fallbackCardIdForProvider', () => {
   it('maps concrete local provider IDs by prefix', () => {
     expect(fallbackCardIdForProvider('local-pocket:shtorm', candidates)).toBe('pocket')
     expect(fallbackCardIdForProvider('local-piper:amy', candidates)).toBe('piper')
+    expect(fallbackCardIdForProvider('local-zonos3:zonos3-mini', candidates)).toBe('zonos3')
   })
 
   it('falls back to the candidate kind for IDs without a known prefix', () => {
@@ -59,6 +60,7 @@ describe('primaryKindForProviderId', () => {
   it('maps local concrete providers by prefix', () => {
     expect(primaryKindForProviderId('local-piper:amy')).toBe('piper')
     expect(primaryKindForProviderId('local-pocket:shtorm')).toBe('pocket')
+    expect(primaryKindForProviderId('local-zonos3:zonos3-mini')).toBe('zonos3')
     expect(primaryKindForProviderId(null)).toBeNull()
   })
 })
@@ -83,6 +85,10 @@ describe('candidateDisplayLabel', () => {
     expect(candidateDisplayLabel({ id: 'local-piper:amy', kind: 'piper', label: 'Amy', voice: 'local-piper:amy' })).toBe('Piper — Amy')
     expect(candidateDisplayLabel({ id: 'local-pocket:shtorm', kind: 'pocket', label: 'Shtorm', voice: 'Shtorm' })).toBe('Pocket TTS — Shtorm — Shtorm')
     expect(candidateDisplayLabel({ id: 'x', kind: 'pocket-tts-onnx', label: 'Extra', voice: '' })).toBe('Pocket TTS — Extra')
+  })
+
+  it('keeps the zonos3 kit label unprefixed: the kit name is engine-specific', () => {
+    expect(candidateDisplayLabel({ id: 'local-zonos3:zonos3-mini', kind: 'zonos3', label: 'ZONOS3-Mini', voice: 'zv_01' })).toBe('ZONOS3-Mini — zv_01')
   })
 })
 

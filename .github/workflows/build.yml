@@ -110,9 +110,11 @@ jobs:
             echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
             echo "Using tag version: $VERSION"
           else
-            # Use default dev version for PRs and manual runs
-            echo "VERSION=0.3.0-dev" >> $GITHUB_OUTPUT
-            echo "Using dev version"
+            # Checked-out package.json version for PRs and manual runs, so
+            # --locked stays consistent with the committed Cargo.lock
+            VERSION=$(node -p "require('./package.json').version")
+            echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+            echo "Using package.json version: $VERSION"
           fi
         shell: bash
 
@@ -151,6 +153,12 @@ jobs:
             throw 'compiled espeak-ng-data is missing en_dict'
           }
           "PIPER_ESPEAKNG_DATA_DIRECTORY=$($espeakData.FullName)" >> $env:GITHUB_ENV
+
+      # The native zonos3 build needs the pinned upstream tree; the script
+      # exports ZONOS3_UPSTREAM via GITHUB_ENV for the steps below.
+      - name: Prepare ZONOS3 upstream
+        shell: pwsh
+        run: .\scripts\prepare-zonos3.ps1 -Destination 'C:\zt'
 
       - name: Build application
         shell: pwsh

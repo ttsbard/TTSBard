@@ -127,6 +127,18 @@ pub struct AppState {
     /// TTS провайдеры (registry)
     pub tts_registry: Arc<Mutex<TtsProviderRegistry>>,
 
+    /// Single ZONOS3 engine slot (ROADMAP-155) shared by the provider
+    /// instances and the status/IPC layer. Created with the adapter-stub
+    /// factory; registration swaps in the descriptor factory when the kit is
+    /// discovered (the stub stays until task 006 connects the native
+    /// adapter, so working builds never load an engine).
+    pub zonos3_runtime: Arc<crate::tts::zonos3::runtime::Zonos3Runtime>,
+
+    /// Kit root the ZONOS3 runtime factory was last built from. Repeated
+    /// registration scans only call `replace_model` (which unloads a live
+    /// engine) when the discovered kit actually changed.
+    zonos3_factory_root: Arc<Mutex<Option<std::path::PathBuf>>>,
+
     /// Thread-safe snapshot of discovered local RUAccent packs.
     ///
     /// Produced purely from filesystem/metadata discovery: no ONNX session is
@@ -258,6 +270,10 @@ impl AppState {
             hotkey_enabled: Arc::new(Mutex::new(true)), // default true
             tts_config: Arc::new(RwLock::new(TtsConfig::default())),
             tts_registry: Arc::new(Mutex::new(TtsProviderRegistry::new())),
+            zonos3_runtime: Arc::new(crate::tts::zonos3::runtime::Zonos3Runtime::new(
+                crate::tts::zonos3::provider::unavailable_engine_factory(),
+            )),
+            zonos3_factory_root: Arc::new(Mutex::new(None)),
             ruaccent_packs: Arc::new(RwLock::new(Vec::new())),
             ruaccent_runtime_slots: Arc::new(RwLock::new(HashMap::new())),
             editor,
@@ -870,6 +886,137 @@ impl AppState {
         count
     }
 
+    /// Discover the ZONOS3 kit across the shared model search roots and
+    /// reconcile the registry (ROADMAP-155, contract §10).
+    ///
+    /// Mirrors [`Self::register_pocket_providers`]: discovery is a cheap
+    /// existence/size scan (full SHA-256 verification belongs to the
+    /// engine-load path), entries for a disappeared kit are dropped, and the
+    /// saved provider ID is restored only while nothing else is active.
+    ///
+    /// Until task 006 connects the native adapter
+    /// (`zonos3::provider::NATIVE_ADAPTER_AVAILABLE == false`) this is a
+    /// no-op: the provider never enters the working registry, so a build
+    /// without the native library cannot select or synthesize ZONOS3.
+    /// Called from setup and after every status read (so a finished install
+    /// registers without a separate hook); idempotent.
+    pub fn register_zonos3_providers(&self) -> usize {
+        if !crate::tts::zonos3::provider::NATIVE_ADAPTER_AVAILABLE {
+            debug!(
+                "ZONOS3 registration skipped: the native adapter is not connected yet (task 006)"
+            );
+            return 0;
+        }
+        self.register_zonos3_in_roots(&crate::paths::model_search_roots())
+    }
+
+    /// Registration core with injected search roots (tests never touch the
+    /// process cwd or the real data root).
+    fn register_zonos3_in_roots(&self, roots: &[crate::paths::ModelSearchRoot]) -> usize {
+        let kits = crate::tts::zonos3::provider::scan_kits_in_roots(roots);
+        let Some(descriptor) = kits.into_iter().next() else {
+            // The kit disappeared: drop the registry entry and detach the
+            // factory. The engine slot is unloaded off-thread; an empty slot
+            // finishes instantly.
+            let stale: Vec<String> = {
+                let registry = self.tts_registry.lock();
+                registry
+                    .iter()
+                    .filter(|entry| matches!(entry.provider, TtsProvider::Zonos3(_)))
+                    .map(|entry| entry.id.clone())
+                    .collect()
+            };
+            let mut registry = self.tts_registry.lock();
+            for id in stale {
+                registry.remove(&id);
+            }
+            drop(registry);
+            self.detach_zonos3_factory();
+            let runtime = Arc::clone(&self.zonos3_runtime);
+            self.runtime.spawn(async move {
+                let _ = runtime.unload().await;
+            });
+            return 0;
+        };
+
+        // Keep the runtime factory in sync with the discovered kit. The swap
+        // waits for an active engine, so it runs off the caller thread; a
+        // live engine is only disturbed when the kit root actually changed.
+        self.attach_zonos3_factory(&descriptor);
+
+        let saved_id = self.settings_cache.read().tts.provider_id.clone();
+        let selected_voice = self
+            .settings_cache
+            .read()
+            .tts
+            .zonos3
+            .selected_voice_id
+            .clone();
+        let store_root = crate::tts::zonos3::voices::default_store_root();
+        let mut registry = self.tts_registry.lock();
+        let count = reconcile_zonos3_registry(
+            &mut registry,
+            &descriptor,
+            Arc::clone(&self.zonos3_runtime),
+            store_root.as_deref(),
+            selected_voice,
+            saved_id.as_deref(),
+        );
+        info!(count = count, "ZONOS3 provider registration complete");
+        count
+    }
+
+    /// Swap the runtime factory to the discovered kit when its root differs
+    /// from the attached one. Fire-and-forget: `replace_model` waits for an
+    /// active FFI call, which must never block the caller (setup scan or the
+    /// status command).
+    pub(crate) fn attach_zonos3_factory(
+        &self,
+        descriptor: &crate::tts::zonos3::models::ModelDescriptor,
+    ) {
+        {
+            let mut root = self.zonos3_factory_root.lock();
+            if root.as_deref() == Some(descriptor.root.as_path()) {
+                return;
+            }
+            *root = Some(descriptor.root.clone());
+        }
+        let factory = crate::tts::zonos3::provider::engine_factory(descriptor);
+        let runtime = Arc::clone(&self.zonos3_runtime);
+        self.runtime.spawn(async move {
+            if let Err(error) = runtime.replace_model(factory).await {
+                warn!(
+                    code = error.code().as_str(),
+                    detail = error.detail(),
+                    "ZONOS3 factory swap failed"
+                );
+            }
+        });
+    }
+
+    /// Await the factory swap on the async context (the load command): the
+    /// engine is guaranteed to be attached (or the swap reported) when this
+    /// returns.
+    pub(crate) async fn attach_zonos3_factory_async(
+        &self,
+        descriptor: &crate::tts::zonos3::models::ModelDescriptor,
+    ) -> Result<(), crate::tts::zonos3::Zonos3Error> {
+        {
+            let mut root = self.zonos3_factory_root.lock();
+            if root.as_deref() != Some(descriptor.root.as_path()) {
+                *root = Some(descriptor.root.clone());
+            }
+        }
+        let factory = crate::tts::zonos3::provider::engine_factory(descriptor);
+        self.zonos3_runtime.replace_model(factory).await
+    }
+
+    /// Drop the attached factory marker after the kit was deleted, so a later
+    /// re-install re-attaches it.
+    pub(crate) fn detach_zonos3_factory(&self) {
+        *self.zonos3_factory_root.lock() = None;
+    }
+
     /// Snapshot the currently discovered RUAccent packs.
     #[allow(dead_code)]
     pub fn get_ruaccent_packs(&self) -> Vec<RuAccentPackDescriptor> {
@@ -1082,6 +1229,48 @@ fn reconcile_piper_registry(
         registry.restore_saved_or_first(saved_id);
     }
     descriptors.len()
+}
+
+/// Reconcile the ZONOS3 provider entry (ROADMAP-155) with the discovered kit.
+///
+/// One kit → one entry (`local-zonos3:<package_id>`). The persisted voice
+/// selection is applied only while the voice still exists in the store; a
+/// deleted or damaged voice leaves the provider without a selection instead
+/// of arming a synthesis that would fail later. Existing entries are replaced
+/// (fresh readiness/descriptor), queue snapshots keep their clone.
+fn reconcile_zonos3_registry(
+    registry: &mut TtsProviderRegistry,
+    descriptor: &crate::tts::zonos3::models::ModelDescriptor,
+    runtime: Arc<crate::tts::zonos3::runtime::Zonos3Runtime>,
+    store_root: Option<&std::path::Path>,
+    selected_voice: Option<String>,
+    saved_id: Option<&str>,
+) -> usize {
+    let provider_id = descriptor.provider_id.clone();
+    let display_name = crate::tts::zonos3::models::DISPLAY_NAME.to_string();
+
+    let voice = selected_voice.filter(|voice_id| {
+        crate::tts::zonos3::voices::is_valid_voice_id(voice_id)
+            && store_root
+                .map(|root| crate::tts::zonos3::voices::wav_path(root, voice_id).is_file())
+                .unwrap_or(false)
+    });
+    let tts = crate::tts::zonos3::provider::Zonos3Tts::new(
+        descriptor.clone(),
+        runtime,
+        store_root.map(std::path::Path::to_path_buf),
+        voice,
+    );
+    registry.add_or_replace(TtsProviderEntry {
+        id: provider_id,
+        display_name,
+        provider: TtsProvider::Zonos3(Arc::new(tts)),
+    });
+
+    if registry.active_id().is_none() {
+        registry.restore_saved_or_first(saved_id);
+    }
+    1
 }
 
 /// Bounded RUAccent retry policy with injectable scan and pause.
@@ -2088,6 +2277,219 @@ mod tests {
             PiperSynthesisSettings::default(),
             "a model without a stored record starts from defaults"
         );
+    }
+
+    /// ROADMAP-155: the registration gate keeps builds without the native
+    /// adapter (feature `zonos3-native` off) unregistered
+    /// (`zonos3.native_unavailable`), while the core reconciles only over the
+    /// injected roots.
+    #[test]
+    fn zonos3_registration_gate_and_kit_reconciliation() {
+        use crate::tts::zonos3::models::{ComponentFile, FileRole};
+
+        let state = AppState::new();
+
+        // Gate closed (feature off): registration is a no-op even if a kit
+        // existed on the real roots. With the adapter connected (task 006)
+        // the gate is open, so the scan runs over the real roots; the fixture
+        // below re-registers over the injected roots either way.
+        if !crate::tts::zonos3::provider::NATIVE_ADAPTER_AVAILABLE {
+            assert_eq!(state.register_zonos3_providers(), 0);
+            assert!(!state
+                .tts_registry
+                .lock()
+                .iter()
+                .any(|entry| matches!(entry.provider, TtsProvider::Zonos3(_))));
+        }
+
+        // A temp kit with files matching small test references. The search
+        // root is the data root: the kit lives below its `models` directory.
+        let root = crate::stress::packs::test_util::unique_test_root("zonos3-register");
+        let kit = root
+            .join("models")
+            .join(crate::tts::zonos3::models::CATEGORY_DIR)
+            .join(crate::tts::zonos3::models::PACKAGE_ID);
+        let file = |relative: &str, size: usize| {
+            let path = kit.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0u8; size]).unwrap();
+            ComponentFile {
+                role: FileRole::Backbone,
+                relative_path: std::path::PathBuf::from(relative),
+                sha256: "11".repeat(32),
+                size_bytes: size as u64,
+            }
+        };
+        // The registration core discovers the kit itself; the fixture only
+        // has to satisfy the canonical package layout.
+        file("backbone/backbone-ptq.gguf", 8);
+
+        let roots = [crate::paths::ModelSearchRoot {
+            path: root.clone(),
+            managed: true,
+        }];
+        let count = state.register_zonos3_in_roots(&roots);
+        assert_eq!(count, 1, "the kit registers once discovered");
+        let provider_id = crate::tts::zonos3::models::provider_id();
+        let registry = state.tts_registry.lock();
+        let entry = registry
+            .get(&provider_id)
+            .expect("the ZONOS3 entry exists after registration");
+        let tts = match &entry.provider {
+            TtsProvider::Zonos3(tts) => Arc::clone(tts),
+            _ => panic!("the entry must hold a Zonos3 provider"),
+        };
+        let display_name = entry.display_name.clone();
+        drop(registry);
+        assert_eq!(display_name, crate::tts::zonos3::models::DISPLAY_NAME);
+        // Without the native adapter readiness stays native-unavailable; with
+        // it connected the fixture's junk bytes fail the audited sizes, so
+        // the kit reads as model_incomplete — never falsely ready.
+        let expected_readiness = if crate::tts::zonos3::provider::NATIVE_ADAPTER_AVAILABLE {
+            crate::tts::zonos3::provider::Zonos3Readiness::ModelIncomplete
+        } else {
+            crate::tts::zonos3::provider::Zonos3Readiness::NativeUnavailable
+        };
+        assert_eq!(tts.readiness(), expected_readiness);
+        assert_eq!(tts.voice(), None, "no voice selection without settings");
+
+        // The runtime factory was attached for the kit root.
+        assert_eq!(
+            state.zonos3_factory_root.lock().as_deref(),
+            Some(kit.as_path())
+        );
+
+        // Kit disappears: the entry is dropped and the factory detached.
+        std::fs::remove_dir_all(&kit).unwrap();
+        let count = state.register_zonos3_in_roots(&roots);
+        assert_eq!(count, 0);
+        assert!(
+            state.tts_registry.lock().get(&provider_id).is_none(),
+            "the stale entry is dropped"
+        );
+        assert_eq!(state.zonos3_factory_root.lock().as_ref(), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ROADMAP-155: reconcile applies the persisted voice only while its
+    /// sample still exists, keeps a fresh instance after re-registration, and
+    /// restores the saved selection without overriding an active provider.
+    #[test]
+    fn zonos3_reconcile_applies_persisted_voice_and_safe_fallback() {
+        use crate::tts::zonos3::models::{
+            ComponentFile, ComponentGroup, ComponentGroupKind, EngineLayout, FileRole,
+        };
+
+        let root = crate::stress::packs::test_util::unique_test_root("zonos3-reconcile");
+        let kit = root.join("kit");
+        std::fs::create_dir_all(&kit).unwrap();
+        let descriptor = crate::tts::zonos3::models::ModelDescriptor {
+            provider_id: crate::tts::zonos3::models::provider_id(),
+            package_id: crate::tts::zonos3::models::PACKAGE_ID.to_string(),
+            root: kit.clone(),
+            groups: vec![ComponentGroup {
+                kind: ComponentGroupKind::Backbone,
+                version: "test-backbone".to_string(),
+                files: vec![ComponentFile {
+                    role: FileRole::Backbone,
+                    relative_path: std::path::PathBuf::from("backbone-ptq.gguf"),
+                    sha256: "22".repeat(32),
+                    size_bytes: 8,
+                }],
+            }],
+            engine_config: EngineLayout {
+                backbone: kit.join("backbone-ptq.gguf"),
+                zac: kit.join("zac.gguf"),
+                spk_encoder: kit.join("spk.gguf"),
+                laci_heads_ru: kit.join("heads.json"),
+            },
+            asset_paths: Vec::new(),
+        };
+        std::fs::write(kit.join("backbone-ptq.gguf"), vec![0u8; 8]).unwrap();
+
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let voice_id = "zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ";
+        let runtime = Arc::new(crate::tts::zonos3::runtime::Zonos3Runtime::new(
+            crate::tts::zonos3::provider::unavailable_engine_factory(),
+        ));
+        let mut registry = TtsProviderRegistry::new();
+
+        // Unknown persisted voice: the provider registers without a
+        // selection instead of arming a guaranteed failure.
+        reconcile_zonos3_registry(
+            &mut registry,
+            &descriptor,
+            Arc::clone(&runtime),
+            Some(&store),
+            Some("zv_00000000000000000000000000".to_string()),
+            None,
+        );
+        let provider_id = descriptor.provider_id.clone();
+        let tts = match &registry.get(&provider_id).unwrap().provider {
+            TtsProvider::Zonos3(tts) => tts.clone(),
+            _ => panic!("the entry must hold a Zonos3 provider"),
+        };
+        assert_eq!(tts.voice(), None);
+        assert_eq!(tts.voice_identity(), "none");
+
+        // A selected voice with an existing sample is applied.
+        std::fs::write(
+            crate::tts::zonos3::voices::wav_path(&store, voice_id),
+            b"RIFF",
+        )
+        .unwrap();
+        reconcile_zonos3_registry(
+            &mut registry,
+            &descriptor,
+            Arc::clone(&runtime),
+            Some(&store),
+            Some(voice_id.to_string()),
+            None,
+        );
+        let tts = match &registry.get(&provider_id).unwrap().provider {
+            TtsProvider::Zonos3(tts) => tts.clone(),
+            _ => panic!("the entry must hold a Zonos3 provider"),
+        };
+        assert_eq!(tts.voice(), Some(voice_id));
+        assert_eq!(tts.voice_identity(), voice_id);
+        assert!(
+            Arc::ptr_eq(tts.runtime(), &runtime),
+            "provider instances share the app engine slot"
+        );
+
+        // Selection restore: an empty registry picks the saved ID.
+        let mut registry = TtsProviderRegistry::new();
+        reconcile_zonos3_registry(
+            &mut registry,
+            &descriptor,
+            Arc::clone(&runtime),
+            Some(&store),
+            None,
+            Some(provider_id.as_str()),
+        );
+        assert_eq!(registry.active_id(), Some(provider_id.as_str()));
+
+        // An already-active built-in stays selected (never auto-switch).
+        let mut registry = TtsProviderRegistry::new();
+        registry.add_or_replace(TtsProviderEntry {
+            id: "silero".to_string(),
+            display_name: "Silero".to_string(),
+            provider: TtsProvider::Silero(SileroTts::new()),
+        });
+        registry.select("silero").unwrap();
+        reconcile_zonos3_registry(
+            &mut registry,
+            &descriptor,
+            Arc::clone(&runtime),
+            Some(&store),
+            None,
+            Some(provider_id.as_str()),
+        );
+        assert_eq!(registry.active_id(), Some("silero"));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Deterministic regression for the ROADMAP-146 review race: a later

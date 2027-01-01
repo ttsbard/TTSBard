@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, defineComponent, h, nextTick, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import SettingsModels from './SettingsModels.vue'
 import { MODEL_DOWNLOADS_STATUS_COMMAND } from '../../composables/useModelDownloads'
@@ -174,7 +174,9 @@ describe('SettingsModels', () => {
 
     expect(root.textContent).not.toContain('settings.models.')
 
-    const actionLabels = Array.from(root.querySelectorAll('.section-actions button')).map((btn) =>
+    const actionLabels = Array.from(
+      root.querySelector('.downloads-section')!.querySelectorAll('.section-actions button'),
+    ).map((btn) =>
       btn.getAttribute('aria-label'),
     )
     expect(actionLabels).toEqual([
@@ -319,5 +321,84 @@ describe('SettingsModels', () => {
     expect(meta?.textContent).toContain('Catalog from')
     expect(meta?.textContent).not.toContain('Catalog fetched')
     expect(label?.getAttribute('title')).toContain('Catalog fetched')
+  })
+
+  it('renders the ZONOS3 section, forwards its messages and focuses the anchor', async () => {
+    const zonos3Payload = {
+      model: {
+        package_id: 'zonos3-mini',
+        provider_id: 'local-zonos3:zonos3-mini',
+        display_name: 'ZONOS3-Mini',
+        language: 'ru',
+        install_state: 'installed',
+        outdated: false,
+        components: [
+          { group: 'backbone', version: 'base-r1', present: true },
+          { group: 'shared', version: 'base-r1', present: true },
+          { group: 'heads', version: 'heads-r1', present: true },
+        ],
+        disk_bytes: 3221225472,
+        error_code: null,
+      },
+      runtime: { load_state: 'unloaded', active_request_id: null, error_code: null },
+      voices: [],
+      selected_voice_id: null,
+    }
+    let failing = false
+    vi.mocked(invoke).mockImplementation(async (command) => {
+      if (command === 'zonos3_status') {
+        if (failing) throw new Error('ipc down')
+        return zonos3Payload
+      }
+      if (command === MODEL_DOWNLOADS_STATUS_COMMAND) return buildStatusPayload()
+      return undefined
+    })
+    openUrlMock.mockResolvedValue(undefined)
+
+    const messages: Array<{ message: string; severity?: string }> = []
+    const modelsRef = ref<{ focusZonos3: () => void } | null>(null)
+    host = document.createElement('div')
+    document.body.appendChild(host)
+    const hostComponent = defineComponent({
+      setup() {
+        return () =>
+          h(SettingsModels, {
+            ref: modelsRef,
+            active: true,
+            onShowMessage: (message: string, severity?: string) => {
+              messages.push({ message, severity })
+            },
+          })
+      },
+    })
+    app = createApp(hostComponent)
+    app.mount(host)
+    await flushAsync()
+
+    // The section renders below the catalog and the accent section, reading
+    // its own status snapshot (real Zonos3Models, no mock of the child).
+    const section = host.querySelector('.zonos3-section')!
+    expect(section).not.toBeNull()
+    expect(section.textContent).toContain('ZONOS3-Mini')
+    expect(section.textContent).toContain('On disk: 3 GB')
+    expect(section.textContent).toContain('Kit: 3 of 3')
+    // No raw keys leak through the real EN catalog.
+    expect(section.textContent).not.toContain('tts.zonos3.')
+    expect(section.textContent).not.toContain('settings.models.')
+
+    // focusZonos3 lands on the focusable anchor exposed to the app shell.
+    const anchor = host.querySelector<HTMLElement>('.zonos3-anchor')!
+    const focusSpy = vi.spyOn(anchor, 'focus')
+    modelsRef.value?.focusZonos3()
+    expect(focusSpy).toHaveBeenCalled()
+
+    // A failing status read is reported through the shared message channel.
+    failing = true
+    const refreshButton = section.querySelector<HTMLButtonElement>(
+      'button[aria-label="Refresh ZONOS3 status"]',
+    )!
+    refreshButton.click()
+    await flushAsync()
+    expect(messages.some((entry) => entry.severity === 'error')).toBe(true)
   })
 })

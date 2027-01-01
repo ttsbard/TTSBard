@@ -228,6 +228,10 @@ fn resolve_silero_speaker(provider: &TtsProvider, settings_voice: &str) -> Optio
 /// - Silero: the saved Telegram voice must resolve (no code — no speech).
 /// - Pocket: the saved voice selection must be `Ready` (a model without a
 ///   ready reference/voice cannot synthesize).
+/// - Zonos3: the kit must be intact and a stored voice selected — the
+///   readiness gate mirrors the primary synthesis gate, so an unarmed
+///   provider (missing kit, no voice) is never reported as a usable
+///   fallback.
 /// - Piper: always selectable — the ONNX runtime loads lazily, so a valid
 ///   model without a warm session is NOT a catalog removal.
 fn fallback_provider_ready(provider: &TtsProvider, silero_settings_voice: &str) -> bool {
@@ -235,6 +239,9 @@ fn fallback_provider_ready(provider: &TtsProvider, silero_settings_voice: &str) 
         TtsProvider::Silero(_) => resolve_silero_speaker(provider, silero_settings_voice).is_some(),
         TtsProvider::Pocket(tts) => {
             matches!(tts.readiness(), crate::tts::pocket::PocketReadiness::Ready)
+        }
+        TtsProvider::Zonos3(tts) => {
+            tts.readiness() == crate::tts::zonos3::provider::Zonos3Readiness::Ready
         }
         // Fish rejects an empty reference_id outright — no configured voice
         // model, no usable fallback.

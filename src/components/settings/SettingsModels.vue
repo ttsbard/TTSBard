@@ -21,6 +21,7 @@ import {
   type ModelDownloadProgressDto,
 } from '../../composables/useModelDownloads'
 import SettingsRuAccent from './SettingsRuAccent.vue'
+import Zonos3Models from './Zonos3Models.vue'
 
 type MessageSeverity = 'error' | 'success' | 'warning' | 'info'
 
@@ -49,6 +50,7 @@ const {
 } = useModelDownloads()
 
 const accentorRef = ref<{ refreshFromDisk: () => Promise<void> } | null>(null)
+const zonos3AnchorRef = ref<HTMLElement | null>(null)
 const expandedPackages = ref(new Set<string>())
 const expandedExtras = ref(new Set<ModelCategory>())
 const groupElements: Partial<Record<ModelCategory, HTMLElement>> = {}
@@ -69,6 +71,9 @@ const packagesByCategory = computed<Record<ModelCategory, ModelCatalogPackageDto
     ruaccent: [],
     ocr: [],
     pocket: [],
+    // ZONOS3 kits are parsed (a mixed catalog must not break the page) but
+    // install through the dedicated ZONOS3 section below, not the catalog.
+    zonos3: [],
   }
   for (const pkg of status.value.catalog?.packages ?? []) {
     grouped[pkg.category].push(pkg)
@@ -155,7 +160,22 @@ function focusCategory(category: ModelCategory): void {
   element.focus({ preventScroll: true })
 }
 
-defineExpose({ focusCategory })
+/**
+ * Open the ZONOS3 section from the TTS card («Открыть установку»): the app
+ * shell switches to the models tab and calls this, mirroring
+ * `focusCategory`. The section is outside the catalog groups, so it carries
+ * its own focusable anchor.
+ */
+function focusZonos3(): void {
+  const element = zonos3AnchorRef.value
+  if (!element) return
+  if (typeof element.scrollIntoView === 'function') {
+    element.scrollIntoView({ block: 'nearest' })
+  }
+  element.focus({ preventScroll: true })
+}
+
+defineExpose({ focusCategory, focusZonos3 })
 
 function normalizeDate(value: string): Date | null {
   const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value)
@@ -352,6 +372,10 @@ async function handleOpenFolder(): Promise<void> {
 }
 
 function forwardRuAccentMessage(message: string, severity?: MessageSeverity): void {
+  emit('show-message', message, severity)
+}
+
+function forwardZonos3Message(message: string, severity?: MessageSeverity): void {
   emit('show-message', message, severity)
 }
 </script>
@@ -671,6 +695,15 @@ function forwardRuAccentMessage(message: string, severity?: MessageSeverity): vo
     </section>
 
     <SettingsRuAccent ref="accentorRef" @show-message="forwardRuAccentMessage" />
+
+    <!-- ZONOS3 voice cloning kit (ROADMAP-155): standalone section outside the
+         catalog; the TTS card's «Открыть установку» lands on the anchor. -->
+    <div ref="zonos3AnchorRef" class="zonos3-anchor" tabindex="-1">
+      <Zonos3Models
+        :active="props.active === true"
+        @show-message="forwardZonos3Message"
+      />
+    </div>
   </div>
 </template>
 
@@ -800,6 +833,23 @@ function forwardRuAccentMessage(message: string, severity?: MessageSeverity): vo
   margin-top: var(--ui-section-gap);
   border-top: 1px solid var(--color-border);
   scroll-margin-top: var(--ui-section-gap);
+}
+
+/* Focusable anchor of the ZONOS3 section, same keyboard contract as the
+   catalog groups (focusCategory/focusZonos3). */
+.zonos3-anchor {
+  scroll-margin-top: var(--ui-section-gap);
+  min-width: 0;
+}
+
+.zonos3-anchor:focus:not(:focus-visible) {
+  outline: none;
+}
+
+.zonos3-anchor:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 4px;
+  border-radius: 4px;
 }
 
 .models-group:focus:not(:focus-visible) {

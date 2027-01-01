@@ -426,7 +426,9 @@ describe('TtsPanel fallback integration (mock backend)', () => {
       .filter(slot => slot.style.display !== 'none')
     // Stage 4: the valid enabled reserve stays visible even though the ⋯
     // menu hides its card, with the calm mark instead of the active ring.
-    expect(renderedSlots()).toHaveLength(3)
+    // The always-present ZONOS3 card (ROADMAP-155) adds one slot on top of
+    // the visibility-driven ones.
+    expect(renderedSlots()).toHaveLength(4)
     expect(host.querySelector('.provider-slot--fallback')).toBeNull()
     const idleSlot = host.querySelector('.provider-slot--fallback-idle') as HTMLElement
     expect(idleSlot).not.toBeNull()
@@ -488,7 +490,9 @@ describe('TtsPanel fallback integration (mock backend)', () => {
       }),
     })
     await flush()
-    expect(renderedSlots()).toHaveLength(3)
+    // The always-present ZONOS3 card adds one slot to the visibility-driven
+    // three (see the first count in this test).
+    expect(renderedSlots()).toHaveLength(4)
     expect(host.querySelector('.provider-slot--fallback-idle')).toBeNull()
     expect(host.textContent).toContain('Local server')
     const pinnedUnavailable = findMenuCheckbox('Local server')
@@ -517,7 +521,7 @@ describe('TtsPanel fallback integration (mock backend)', () => {
     })
     await flush()
     expect(host.querySelector('.provider-slot--fallback-idle')).toBeNull()
-    expect(renderedSlots()).toHaveLength(2)
+    expect(renderedSlots()).toHaveLength(3)
     expect(host.textContent).not.toContain('Local server')
     expect(visibilityCalls()).toHaveLength(2)
 

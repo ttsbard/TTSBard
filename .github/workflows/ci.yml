@@ -91,6 +91,12 @@ jobs:
         with:
           key: windows-2022
           workspaces: src-tauri
+      # The native zonos3 build needs the pinned upstream tree; the script
+      # exports ZONOS3_UPSTREAM via GITHUB_ENV for the steps below.
+      - name: Prepare ZONOS3 upstream
+        shell: pwsh
+        run: .\scripts\prepare-zonos3.ps1 -Destination 'C:\zt'
+
       - name: Run clippy
         shell: pwsh
         env:
@@ -142,6 +148,12 @@ jobs:
         with:
           key: windows-2022
           workspaces: src-tauri
+      # The native zonos3 build needs the pinned upstream tree; the script
+      # exports ZONOS3_UPSTREAM via GITHUB_ENV for the steps below.
+      - name: Prepare ZONOS3 upstream
+        shell: pwsh
+        run: .\scripts\prepare-zonos3.ps1 -Destination 'C:\zt'
+
       - name: Prepare Piper test data
         shell: pwsh
         run: |
@@ -187,6 +199,12 @@ jobs:
         with:
           key: windows-2022
           workspaces: src-tauri
+      # The native zonos3 build needs the pinned upstream tree; the script
+      # exports ZONOS3_UPSTREAM via GITHUB_ENV for the steps below.
+      - name: Prepare ZONOS3 upstream
+        shell: pwsh
+        run: .\scripts\prepare-zonos3.ps1 -Destination 'C:\zt'
+
       - name: Install dependencies
         run: npm ci
       - name: Build Tauri debug app without installers

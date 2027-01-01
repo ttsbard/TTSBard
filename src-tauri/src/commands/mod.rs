@@ -44,6 +44,7 @@ pub mod vrchat;
 pub mod vtube_studio;
 pub mod webview;
 pub mod window;
+pub mod zonos3;
 
 pub use self::ai::*;
 pub use self::playback::*;
@@ -176,6 +177,7 @@ fn tts_provider_infos(state: &AppState) -> Vec<TtsProviderInfoDto> {
                     }),
                 ),
                 TtsProvider::Pocket(tts) => ("pocket", Some(tts.status_string())),
+                TtsProvider::Zonos3(tts) => ("zonos3", Some(tts.readiness().as_status_str())),
             };
             TtsProviderInfoDto {
                 id: entry.id.clone(),

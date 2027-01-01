@@ -8537,7 +8537,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "ttsbard"
-version = "1.11.0"
+version = "1.12.0-zonos3.1"
 dependencies = [
  "anyhow",
  "async-openai",
@@ -8617,6 +8617,7 @@ dependencies = [
  "windows 0.58.0",
  "windows-core 0.61.2",
  "xcap",
+ "zonos3",
 ]
 
 [[package]]
@@ -10420,6 +10421,19 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zonos3"
+version = "0.2.0"
+source = "git+https://github.com/ttsbard/zonos3-rs.git?tag=v0.2.0#c6f06316b32e8ce2eec35f8682185c9e0a0e4d9c"
+dependencies = [
+ "zonos3-sys",
+]
+
+[[package]]
+name = "zonos3-sys"
+version = "0.2.0"
+source = "git+https://github.com/ttsbard/zonos3-rs.git?tag=v0.2.0#c6f06316b32e8ce2eec35f8682185c9e0a0e4d9c"
 
 [[package]]
 name = "zune-core"

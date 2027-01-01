@@ -368,6 +368,10 @@ pub fn init_app(app: &App, mut settings: AppSettings) -> Result<(), Box<dyn std:
     app_state.register_piper_providers();
     // Register discovered Pocket TTS providers (no ONNX session created yet).
     app_state.register_pocket_providers();
+    // Register the discovered ZONOS3 kit (ROADMAP-155). A no-op until task
+    // 006 connects the native adapter; the scan itself is cheap existence
+    // checks and never loads a model.
+    app_state.register_zonos3_providers();
 
     // Discover local RUAccent packs (no model/ONNX session loaded). The retry
     // wrapper keeps a transient boot-time filesystem failure from reading as

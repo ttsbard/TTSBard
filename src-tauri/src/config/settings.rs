@@ -552,10 +552,29 @@ pub struct TtsSettings {
     /// through the dedicated fallback commands, not through the settings DTO.
     #[serde(default)]
     pub fallback: TtsFallbackSettings,
+    /// Native ZONOS3 selection (ROADMAP-155). Persisted but not surfaced
+    /// through the settings DTO: the synthesis card receives it via
+    /// `zonos3_status`, mirroring the fallback settings pattern.
+    #[serde(default)]
+    pub zonos3: Zonos3Settings,
 }
 
 fn default_visible_provider_ids() -> Vec<String> {
     vec!["silero".to_string()]
+}
+
+/// Persisted ZONOS3 selection (ROADMAP-155).
+///
+/// `selected_voice_id` survives restarts and keeps its raw value when the
+/// voice record disappears (voice files live in their own store): the status
+/// snapshot reports the selection only while the voice still exists, and a
+/// deleted voice clears the persisted value through the delete command.
+/// Missing fields deserialize to the defaults, so settings written before
+/// ROADMAP-155 stay compatible.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct Zonos3Settings {
+    #[serde(default)]
+    pub selected_voice_id: Option<String>,
 }
 
 /// Per-model Piper synthesis settings (ROADMAP-146), stored by provider ID.
@@ -630,6 +649,7 @@ impl Default for TtsSettings {
             visible_provider_ids: default_visible_provider_ids(),
             piper_models: BTreeMap::new(),
             fallback: TtsFallbackSettings::default(),
+            zonos3: Zonos3Settings::default(),
         }
     }
 }
@@ -2962,6 +2982,17 @@ impl SettingsManager {
             if let Some(provider_type) = provider_type {
                 settings.tts.provider = provider_type;
             }
+            Ok(())
+        })
+    }
+
+    /// Atomically persist the selected ZONOS3 voice (ROADMAP-155). `None`
+    /// clears the selection (voice deleted or deselected). The runtime reads
+    /// the selection from the shared settings cache (`AppState::settings_cache`
+    /// aliases this manager's cache), so no separate getter is exposed.
+    pub fn set_zonos3_selected_voice(&self, voice_id: Option<String>) -> Result<()> {
+        self.update_settings_atomically(move |settings| {
+            settings.tts.zonos3.selected_voice_id = voice_id;
             Ok(())
         })
     }
@@ -10696,6 +10727,73 @@ mod tests {
         assert_eq!(disk.tts.provider_id.as_deref(), Some("silero"));
         assert_eq!(disk.tts.telegram.current_voice_id, "rene");
         assert_eq!(manager_b.load().unwrap(), disk);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// ROADMAP-155: the ZONOS3 voice selection persists across restarts,
+    /// clears on demand, and settings written before the field existed load
+    /// with the default (`None`) — old files stay compatible.
+    #[test]
+    fn zonos3_voice_selection_persists_and_old_settings_load() {
+        let selected = |manager: &SettingsManager| {
+            manager.load().unwrap().tts.zonos3.selected_voice_id.clone()
+        };
+        let (manager, dir) = atomic_settings_tmp_manager("zonos3-selection");
+        let voice_id = "zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ".to_string();
+
+        assert_eq!(
+            selected(&manager),
+            None,
+            "fresh settings start without a selection"
+        );
+
+        manager
+            .set_zonos3_selected_voice(Some(voice_id.clone()))
+            .unwrap();
+        assert_eq!(selected(&manager).as_deref(), Some(voice_id.as_str()));
+        let disk = read_disk_settings(&dir);
+        assert_eq!(
+            disk.tts.zonos3.selected_voice_id.as_deref(),
+            Some(voice_id.as_str())
+        );
+
+        // A concurrent provider transaction keeps the voice selection.
+        manager
+            .set_tts_provider_selection("silero".to_string(), Some(TtsProviderType::Silero))
+            .unwrap();
+        let disk = read_disk_settings(&dir);
+        assert_eq!(
+            disk.tts.zonos3.selected_voice_id.as_deref(),
+            Some(voice_id.as_str())
+        );
+        assert_eq!(disk.tts.provider_id.as_deref(), Some("silero"));
+
+        // Reload from disk (a "restart") keeps the selection.
+        let reloaded = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        assert_eq!(selected(&reloaded).as_deref(), Some(voice_id.as_str()));
+
+        // Deselection clears the persisted value.
+        manager.set_zonos3_selected_voice(None).unwrap();
+        assert_eq!(selected(&manager), None);
+        assert_eq!(read_disk_settings(&dir).tts.zonos3.selected_voice_id, None);
+
+        // A settings file written before ROADMAP-155 (no `zonos3` section)
+        // loads with the default section instead of failing: serde fills the
+        // new field, everything else round-trips unchanged.
+        let path = dir.join("settings.json");
+        let mut legacy_value =
+            serde_json::to_value(AppSettings::default()).expect("serialize defaults");
+        let tts = legacy_value
+            .get_mut("tts")
+            .and_then(|tts| tts.as_object_mut())
+            .expect("default settings serialize a tts object");
+        tts.remove("zonos3");
+        std::fs::write(&path, serde_json::to_string(&legacy_value).unwrap()).unwrap();
+        let legacy_manager = SettingsManager::with_config_dir(dir.clone()).unwrap();
+        let loaded = legacy_manager.load().unwrap();
+        assert_eq!(loaded.tts.zonos3, Zonos3Settings::default());
+        assert_eq!(loaded.tts.zonos3.selected_voice_id, None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

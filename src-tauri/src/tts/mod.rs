@@ -8,6 +8,7 @@ pub mod pocket;
 pub mod proxy_utils;
 pub mod registry;
 pub mod silero;
+pub mod zonos3;
 
 // Реэкспорт VoiceModel для использования в других модулях
 pub use fish::VoiceModel;
@@ -42,6 +43,10 @@ pub enum TtsProvider {
     ElevenLabs(elevenlabs::ElevenLabsTts),
     Piper(Arc<LocalModelTts>),
     Pocket(pocket::PocketTts),
+    /// Native ZONOS3-Mini (ROADMAP-155). Registered only when the kit is
+    /// discovered AND the native adapter is connected (task 006); the slot is
+    /// shared with the status/IPC layer through `AppState::zonos3_runtime`.
+    Zonos3(Arc<zonos3::provider::Zonos3Tts>),
 }
 
 impl TtsProvider {
@@ -49,6 +54,7 @@ impl TtsProvider {
         match self {
             TtsProvider::Piper(tts) => tts.prepare(),
             TtsProvider::Pocket(tts) => tts.prepare(),
+            TtsProvider::Zonos3(tts) => tts.prepare(),
             _ => Ok(()),
         }
     }
@@ -62,6 +68,7 @@ impl TtsProvider {
             TtsProvider::ElevenLabs(tts) => tts.synthesize(text).await,
             TtsProvider::Piper(tts) => tts.synthesize(text).await,
             TtsProvider::Pocket(tts) => tts.synthesize(text).await,
+            TtsProvider::Zonos3(tts) => tts.synthesize(text).await,
         }
     }
 
@@ -74,6 +81,7 @@ impl TtsProvider {
             TtsProvider::ElevenLabs(_) => "elevenlabs",
             TtsProvider::Piper(_) => "piper",
             TtsProvider::Pocket(_) => "pocket",
+            TtsProvider::Zonos3(_) => "zonos3",
         }
     }
 
@@ -86,6 +94,7 @@ impl TtsProvider {
             TtsProvider::Local(_) => "local".to_string(),
             TtsProvider::Piper(_) => "piper".to_string(),
             TtsProvider::Pocket(tts) => tts.voice_identity(),
+            TtsProvider::Zonos3(tts) => tts.voice_identity(),
         }
     }
 
@@ -97,6 +106,9 @@ impl TtsProvider {
             TtsProvider::Silero(tts) => tts.captured_speaker().unwrap_or("").to_string(),
             TtsProvider::Local(_) | TtsProvider::Piper(_) => registry_id.to_string(),
             TtsProvider::Pocket(tts) => {
+                format!("{registry_id}:{}", tts.voice_identity())
+            }
+            TtsProvider::Zonos3(tts) => {
                 format!("{registry_id}:{}", tts.voice_identity())
             }
         }
@@ -263,6 +275,45 @@ mod tests {
             piper.voice_identity_or_registry("piper-en_US-amy-low"),
             "piper-en_US-amy-low"
         );
+    }
+
+    /// The ZONOS3 provider reports the `zonos3` kind and identifies through
+    /// the selected voice id (contract §10), staying `native_unavailable`
+    /// until task 006 connects the adapter.
+    #[test]
+    fn zonos3_provider_kind_and_identity_follow_the_contract() {
+        let descriptor = crate::tts::zonos3::models::ModelDescriptor {
+            provider_id: crate::tts::zonos3::models::provider_id(),
+            package_id: crate::tts::zonos3::models::PACKAGE_ID.to_string(),
+            root: std::env::temp_dir(),
+            groups: Vec::new(),
+            engine_config: crate::tts::zonos3::models::EngineLayout {
+                backbone: std::env::temp_dir().join("backbone.gguf"),
+                zac: std::env::temp_dir().join("zac.gguf"),
+                spk_encoder: std::env::temp_dir().join("spk.gguf"),
+                laci_heads_ru: std::env::temp_dir().join("heads.json"),
+            },
+            asset_paths: Vec::new(),
+        };
+        let runtime = Arc::new(crate::tts::zonos3::runtime::Zonos3Runtime::new(
+            crate::tts::zonos3::provider::engine_factory(&descriptor),
+        ));
+        let tts = crate::tts::zonos3::provider::Zonos3Tts::new(
+            descriptor,
+            runtime,
+            None,
+            Some("zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ".to_string()),
+        );
+        let provider = TtsProvider::Zonos3(Arc::new(tts));
+
+        assert_eq!(provider.provider_kind_str(), "zonos3");
+        assert_eq!(provider.voice_identity(), "zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ");
+        assert_eq!(
+            provider.voice_identity_or_registry("local-zonos3:zonos3-mini"),
+            "local-zonos3:zonos3-mini:zv_7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+        );
+        // Native adapter gate: not ready and refuses to prepare.
+        assert!(provider.prepare().is_err());
     }
 
     /// ROADMAP-146 follow-up: only Piper exposes synthesis settings, and the

@@ -73,6 +73,11 @@ pub enum ModelCategory {
     Ruaccent,
     Ocr,
     Pocket,
+    /// ZONOS3-Mini voice cloning kit (ROADMAP-155). Install and integrity go
+    /// through the shared downloader; provider registration and the settings
+    /// UI group arrive with the native provider tasks (016/007), so no public
+    /// catalog entry is published until those land.
+    Zonos3,
 }
 
 impl ModelCategory {
@@ -81,6 +86,7 @@ impl ModelCategory {
             ModelCategory::Ruaccent => "ruaccent",
             ModelCategory::Ocr => "ocr",
             ModelCategory::Pocket => "pocket",
+            ModelCategory::Zonos3 => "zonos3",
         }
     }
 }
@@ -1014,7 +1020,8 @@ fn detect_installed_packages(
 
 /// Detect a manually installed package that has no catalog file list. The
 /// marker is the file each runtime requires before it can discover the pack:
-/// `manifest.json` for OCR and `config.yaml` for Pocket. RUAccent packages share
+/// `manifest.json` for OCR, `config.yaml` for Pocket and `zonos3.json` for
+/// ZONOS3 (contract Q2, see `tts::zonos3::models`). RUAccent packages share
 /// a single variant root and are only represented when the catalog lists files.
 fn manual_package_present(models_root: &Path, package: &CatalogPackage) -> bool {
     if validate_package_id(&package.id).is_err() {
@@ -1023,6 +1030,7 @@ fn manual_package_present(models_root: &Path, package: &CatalogPackage) -> bool 
     let marker = match package.category {
         ModelCategory::Ocr => "manifest.json",
         ModelCategory::Pocket => "config.yaml",
+        ModelCategory::Zonos3 => crate::tts::zonos3::models::MARKER_FILE_NAME,
         ModelCategory::Ruaccent => return false,
     };
 
@@ -1515,6 +1523,9 @@ where
             .ok_or_else(|| "Package size overflows u64".to_string())?;
         files.push((file, relative));
     }
+    // Fail on a full disk before any download starts; the transactional
+    // rollback stays as the safety net for space that vanishes mid-install.
+    ensure_free_disk_space(models_root, total_bytes)?;
     let progress = SharedProgress::new(total_bytes, progress);
     progress.emit_current();
 
@@ -2437,6 +2448,91 @@ where
         ));
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Free-space precheck
+// ---------------------------------------------------------------------------
+
+/// A staged install peaks at roughly twice the package size: every reused or
+/// downloaded file coexists with the already installed copy, and commit keeps
+/// backups of replaced files until the metadata update succeeds.
+const INSTALL_FREE_SPACE_FACTOR: u64 = 2;
+
+/// Free bytes available to the current user on the volume holding `path`.
+/// The path may not exist yet on a fresh install, so the query walks up to
+/// the nearest existing ancestor (same volume). `None` when the platform has
+/// no precheck implementation (non-Windows builds keep the write-error
+/// rollback path).
+#[cfg(windows)]
+fn free_disk_bytes(path: &Path) -> Result<Option<u64>, String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let mut probe = path.to_path_buf();
+    while !probe.is_dir() {
+        match probe.parent() {
+            Some(parent) => probe = parent.to_path_buf(),
+            None => {
+                return Err(format!(
+                    "Failed to locate an existing directory to check free space for '{}'",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let Some(text) = probe.to_str() else {
+        return Err(format!(
+            "Cannot check free space for a non-UTF-8 path '{}'",
+            probe.display()
+        ));
+    };
+    let wide = HSTRING::from(text);
+    let mut free_bytes = 0u64;
+    unsafe {
+        GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_bytes), None, None).map_err(
+            |error| {
+                format!(
+                    "Failed to query free disk space for '{}': {error}",
+                    probe.display()
+                )
+            },
+        )?;
+    }
+    Ok(Some(free_bytes))
+}
+
+#[cfg(not(windows))]
+fn free_disk_bytes(_path: &Path) -> Result<Option<u64>, String> {
+    Ok(None)
+}
+
+fn check_free_space(free_bytes: u64, required_bytes: u64) -> Result<(), String> {
+    // A doubled requirement that overflows u64 is unrepresentable and no
+    // volume can ever provide it; saturating it down to u64::MAX would
+    // wrongly accept a completely full volume (free_bytes == u64::MAX).
+    let Some(needed) = required_bytes.checked_mul(INSTALL_FREE_SPACE_FACTOR) else {
+        return Err(format!(
+            "Insufficient disk space: {free_bytes} bytes available, more than {} bytes are \
+             required to install a {required_bytes}-byte package (staging copies included)",
+            u64::MAX
+        ));
+    };
+    if free_bytes < needed {
+        Err(format!(
+            "Insufficient disk space: {free_bytes} bytes available, at least {needed} bytes are \
+             required to install a {required_bytes}-byte package (staging copies included)"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_free_disk_space(models_root: &Path, required_bytes: u64) -> Result<(), String> {
+    match free_disk_bytes(models_root)? {
+        Some(free) => check_free_space(free, required_bytes),
+        None => Ok(()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3768,5 +3864,526 @@ mod tests {
             std::fs::read(models_root.join("pocket/multi/f4.bin")).unwrap(),
             b"dddddddd"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // ZONOS3 kit (ROADMAP-155, task 005 acceptance scenarios)
+    // -----------------------------------------------------------------------
+
+    const ZONOS3_BACKBONE_V1: &[u8] = b"backbone-v1-payload";
+    const ZONOS3_BACKBONE_V2: &[u8] = b"backbone-v2-payload-longer";
+    const ZONOS3_CODEC: &[u8] = b"zac-keep2-bytes";
+    const ZONOS3_SPEAKER: &[u8] = b"spk-encoder-bytes";
+    const ZONOS3_HEADS: &[u8] = br#"{"laci":"ru"}"#;
+
+    fn zonos3_url_file(base: &str, kit_relative: &str, route: &str, content: &[u8]) -> CatalogFile {
+        CatalogFile {
+            path: crate::tts::zonos3::models::catalog_relative_path(kit_relative),
+            url: Some(format!("{base}/{route}")),
+            content: None,
+            sha256: sha256_hex(content),
+            size_bytes: content.len() as u64,
+        }
+    }
+
+    /// v1 kit: four mandatory files, no `steer` (contract §3). The backbone
+    /// swaps between versions; the shared components keep identical bytes so
+    /// the reuse path must kick in.
+    fn zonos3_package(base: &str, version: &str) -> CatalogPackage {
+        let files = vec![
+            zonos3_url_file(
+                base,
+                "backbone/backbone-ptq.gguf",
+                if version == "2" {
+                    "backbone-v2"
+                } else {
+                    "backbone-v1"
+                },
+                if version == "2" {
+                    ZONOS3_BACKBONE_V2
+                } else {
+                    ZONOS3_BACKBONE_V1
+                },
+            ),
+            zonos3_url_file(base, "codec/zac-keep2.gguf", "codec", ZONOS3_CODEC),
+            zonos3_url_file(base, "speaker/spk-encoder.gguf", "speaker", ZONOS3_SPEAKER),
+            zonos3_url_file(
+                base,
+                "laci_heads/zonos3_mini_heads_ru.json",
+                "heads",
+                ZONOS3_HEADS,
+            ),
+        ];
+        let mut package = package(
+            crate::tts::zonos3::models::PACKAGE_ID,
+            ModelCategory::Zonos3,
+            files,
+        );
+        package.version = version.to_string();
+        package
+    }
+
+    /// Serve the kit routes with per-route hit counters to prove (non-)reuse.
+    /// Counter order: backbone-v1, backbone-v2, backbone-corrupt, codec,
+    /// speaker, heads.
+    async fn spawn_zonos3_server() -> (
+        String,
+        Vec<StdArc<AtomicUsize>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let counters: Vec<StdArc<AtomicUsize>> =
+            (0..6).map(|_| StdArc::new(AtomicUsize::new(0))).collect();
+        let bodies: [(&str, &[u8]); 6] = [
+            ("/backbone-v1", ZONOS3_BACKBONE_V1),
+            ("/backbone-v2", ZONOS3_BACKBONE_V2),
+            ("/backbone-corrupt", b"corrupted-backbone"),
+            ("/codec", ZONOS3_CODEC),
+            ("/speaker", ZONOS3_SPEAKER),
+            ("/heads", ZONOS3_HEADS),
+        ];
+        let mut router = Router::new();
+        // Handlers own their counters ('static), so they get clones; the
+        // originals are returned to the caller for assertions.
+        for ((route, body), counter) in bodies.into_iter().zip(counters.iter().cloned()) {
+            router = router.route(
+                route,
+                get(move || {
+                    let data = body.to_vec();
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        data
+                    }
+                }),
+            );
+        }
+        let (base, server) = spawn_server(router).await;
+        (base, counters, server)
+    }
+
+    fn static_route(router: Router, route: &str, body: &'static [u8]) -> Router {
+        router.route(
+            route,
+            get(move || {
+                let data = body.to_vec();
+                async move { data }
+            }),
+        )
+    }
+
+    async fn install_zonos3(
+        models_root: &Path,
+        config_dir: &Path,
+        package: &CatalogPackage,
+    ) -> Result<(), String> {
+        install_package_core(
+            models_root,
+            &metadata_path_for(config_dir),
+            package,
+            &build_http_client().unwrap(),
+            &CancellationToken::new(),
+            &mut |_, _| {},
+        )
+        .await
+    }
+
+    fn zonos3_kit_hits(counters: &[StdArc<AtomicUsize>]) -> Vec<usize> {
+        counters
+            .iter()
+            .map(|counter| counter.load(Ordering::SeqCst))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn zonos3_kit_installs_through_the_shared_downloader() {
+        let (base, counters, server) = spawn_zonos3_server().await;
+        let temp = TestDir::new("zonos3-install");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let package = zonos3_package(&base, "1");
+        validate_catalog(&catalog(vec![package.clone()])).unwrap();
+
+        install_zonos3(&models_root, &config_dir, &package)
+            .await
+            .unwrap();
+        server.abort();
+
+        let kit_root = models_root.join("zonos3").join("zonos3-mini");
+        assert_eq!(
+            std::fs::read(kit_root.join("backbone/backbone-ptq.gguf")).unwrap(),
+            ZONOS3_BACKBONE_V1
+        );
+        assert_eq!(
+            std::fs::read(kit_root.join("codec/zac-keep2.gguf")).unwrap(),
+            ZONOS3_CODEC
+        );
+        assert_eq!(
+            std::fs::read(kit_root.join("speaker/spk-encoder.gguf")).unwrap(),
+            ZONOS3_SPEAKER
+        );
+        assert_eq!(
+            std::fs::read(kit_root.join("laci_heads/zonos3_mini_heads_ru.json")).unwrap(),
+            ZONOS3_HEADS
+        );
+        // steer is not part of the kit: the download never requires it.
+        assert!(!kit_root.join("steering/steer.gguf").exists());
+        assert_eq!(zonos3_kit_hits(&counters), vec![1, 0, 0, 1, 1, 1]);
+
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed.len(), 1);
+        assert_eq!(metadata.installed[0].id, "zonos3-mini");
+        assert_eq!(metadata.installed[0].version, "1");
+        assert_eq!(
+            metadata.installed[0].files_sha256,
+            Some(package_files_sha256(&package))
+        );
+    }
+
+    #[tokio::test]
+    async fn zonos3_checksum_mismatch_preserves_the_working_kit() {
+        // Same byte length as the corrupt payload so the download passes the
+        // size gate and fails exactly on the SHA-256 verification.
+        let mut router = Router::new();
+        router = static_route(router, "/backbone-v1", ZONOS3_BACKBONE_V1);
+        router = static_route(router, "/backbone-corrupt", b"corrupted-backbone");
+        router = static_route(router, "/codec", ZONOS3_CODEC);
+        router = static_route(router, "/speaker", ZONOS3_SPEAKER);
+        router = static_route(router, "/heads", ZONOS3_HEADS);
+        let (base, server) = spawn_server(router).await;
+
+        let temp = TestDir::new("zonos3-bad-hash");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let v1 = zonos3_package(&base, "1");
+        install_zonos3(&models_root, &config_dir, &v1)
+            .await
+            .unwrap();
+
+        // A new catalog revision whose backbone declares a wrong digest must
+        // fail the staged verification and keep the working v1 kit.
+        let mut tampered = zonos3_package(&base, "2");
+        tampered.files[0].sha256 = sha256_hex(b"expected---backbone");
+        tampered.files[0].size_bytes = b"corrupted-backbone".len() as u64;
+        tampered.files[0].url = Some(format!("{base}/backbone-corrupt"));
+
+        let result = install_zonos3(&models_root, &config_dir, &tampered).await;
+        server.abort();
+
+        assert!(result.unwrap_err().contains("SHA-256"));
+        assert_eq!(
+            std::fs::read(
+                models_root
+                    .join("zonos3")
+                    .join("zonos3-mini")
+                    .join("backbone/backbone-ptq.gguf")
+            )
+            .unwrap(),
+            ZONOS3_BACKBONE_V1
+        );
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed[0].version, "1");
+        assert_eq!(
+            metadata.installed[0].files_sha256,
+            Some(package_files_sha256(&v1))
+        );
+        let staging = models_root.join(STAGING_SUBDIR);
+        assert!(
+            staging
+                .read_dir()
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+                == 0,
+            "staging must be cleaned after the failed install"
+        );
+    }
+
+    #[test]
+    fn zonos3_free_space_precheck_boundaries() {
+        // free == 2 * required passes, one byte less fails; a doubled
+        // requirement that overflows u64 fails the check even with
+        // u64::MAX bytes free.
+        assert!(check_free_space(100, 50).is_ok());
+        assert!(check_free_space(99, 50).is_err());
+        assert!(check_free_space(0, 1).is_err());
+        assert!(check_free_space(u64::MAX, u64::MAX).is_err());
+        // Exact equality holds at the ceiling of the representable margin.
+        assert!(check_free_space(u64::MAX - 1, u64::MAX / INSTALL_FREE_SPACE_FACTOR).is_ok());
+        assert!(check_free_space(u64::MAX, u64::MAX / INSTALL_FREE_SPACE_FACTOR).is_ok());
+        // The first required magnitude whose doubling overflows u64.
+        assert!(check_free_space(u64::MAX, u64::MAX / INSTALL_FREE_SPACE_FACTOR + 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn zonos3_disk_full_precheck_rejects_before_any_download() {
+        let (base, counters, server) = spawn_zonos3_server().await;
+        let temp = TestDir::new("zonos3-disk-full");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+
+        // Declare a backbone larger than the volume can hold (twice the
+        // observed free space is never available) and prove the install is
+        // rejected before a single HTTP request happens.
+        let free = free_disk_bytes(&models_root).unwrap().unwrap();
+        let mut package = zonos3_package(&base, "1");
+        package.files[0].size_bytes = free;
+        package.files[0].sha256 = sha256_hex(ZONOS3_BACKBONE_V1);
+
+        let result = install_zonos3(&models_root, &config_dir, &package).await;
+        server.abort();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("Insufficient disk space"), "{error}");
+        assert_eq!(zonos3_kit_hits(&counters), vec![0, 0, 0, 0, 0, 0]);
+        assert!(!models_root.join("zonos3").exists());
+        assert!(read_metadata(&metadata_path_for(&config_dir))
+            .unwrap()
+            .installed
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn zonos3_connection_drop_mid_stream_preserves_the_working_kit() {
+        use axum::body::{Body, Bytes};
+
+        // Every route is healthy except the v2 backbone: its response ends
+        // after one chunk, well before the declared length. This is the
+        // deterministic model of a dropped connection — the transfer dies
+        // mid-download, so the staged file never passes verification.
+        let mut router = Router::new();
+        router = static_route(router, "/backbone-v1", ZONOS3_BACKBONE_V1);
+        router = router.route(
+            "/backbone-v2",
+            get(|| async {
+                Body::from_stream(futures::stream::iter(vec![Ok::<Bytes, std::io::Error>(
+                    Bytes::from_static(b"partial-"),
+                )]))
+            }),
+        );
+        router = static_route(router, "/codec", ZONOS3_CODEC);
+        router = static_route(router, "/speaker", ZONOS3_SPEAKER);
+        router = static_route(router, "/heads", ZONOS3_HEADS);
+        let (base, server) = spawn_server(router).await;
+
+        let temp = TestDir::new("zonos3-drop");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let v1 = zonos3_package(&base, "1");
+        install_zonos3(&models_root, &config_dir, &v1)
+            .await
+            .unwrap();
+
+        let mut v2 = zonos3_package(&base, "2");
+        v2.files[0].sha256 = sha256_hex(b"partial-and-then-the-link-dies");
+        v2.files[0].size_bytes = b"partial-and-then-the-link-dies".len() as u64;
+
+        let result = install_zonos3(&models_root, &config_dir, &v2).await;
+        server.abort();
+
+        let error = result.unwrap_err();
+        assert!(error.contains("catalog expects"), "{error}");
+        assert_eq!(
+            std::fs::read(
+                models_root
+                    .join("zonos3")
+                    .join("zonos3-mini")
+                    .join("backbone/backbone-ptq.gguf")
+            )
+            .unwrap(),
+            ZONOS3_BACKBONE_V1
+        );
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed[0].version, "1");
+    }
+
+    #[tokio::test]
+    async fn zonos3_repeated_install_reuses_verified_files_without_http() {
+        let (base, counters, server) = spawn_zonos3_server().await;
+        let temp = TestDir::new("zonos3-repeat");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let package = zonos3_package(&base, "1");
+
+        install_zonos3(&models_root, &config_dir, &package)
+            .await
+            .unwrap();
+        assert_eq!(zonos3_kit_hits(&counters), vec![1, 0, 0, 1, 1, 1]);
+
+        // Second run must reuse every verified local file: no further hits.
+        install_zonos3(&models_root, &config_dir, &package)
+            .await
+            .unwrap();
+        server.abort();
+
+        assert_eq!(zonos3_kit_hits(&counters), vec![1, 0, 0, 1, 1, 1]);
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed[0].version, "1");
+        assert_eq!(
+            metadata.installed[0].files_sha256,
+            Some(package_files_sha256(&package))
+        );
+    }
+
+    #[tokio::test]
+    async fn zonos3_backbone_swap_reuses_shared_components_without_redownload() {
+        let (base, counters, server) = spawn_zonos3_server().await;
+        let temp = TestDir::new("zonos3-backbone-swap");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let v1 = zonos3_package(&base, "1");
+        let v2 = zonos3_package(&base, "2");
+
+        // Two revisions of the same backbone path cannot coexist in one
+        // catalog: a swap is a catalog entry replacement, so the old install
+        // is detected as outdated and the new install reuses shared files.
+        assert!(validate_catalog(&catalog(vec![v1.clone(), v2.clone()])).is_err());
+
+        install_zonos3(&models_root, &config_dir, &v1)
+            .await
+            .unwrap();
+        assert_eq!(zonos3_kit_hits(&counters), vec![1, 0, 0, 1, 1, 1]);
+
+        install_zonos3(&models_root, &config_dir, &v2)
+            .await
+            .unwrap();
+        server.abort();
+
+        // Only the backbone was fetched again; zac, speaker encoder and the
+        // RU heads were reused by size + sha256 without a request.
+        assert_eq!(zonos3_kit_hits(&counters), vec![1, 1, 0, 1, 1, 1]);
+        let kit_root = models_root.join("zonos3").join("zonos3-mini");
+        assert_eq!(
+            std::fs::read(kit_root.join("backbone/backbone-ptq.gguf")).unwrap(),
+            ZONOS3_BACKBONE_V2
+        );
+        assert_eq!(
+            std::fs::read(kit_root.join("codec/zac-keep2.gguf")).unwrap(),
+            ZONOS3_CODEC
+        );
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed[0].version, "2");
+        assert_eq!(
+            metadata.installed[0].files_sha256,
+            Some(package_files_sha256(&v2))
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn zonos3_replacement_of_in_use_backbone_fails_cleanly() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (base, _counters, server) = spawn_zonos3_server().await;
+        let temp = TestDir::new("zonos3-in-use");
+        let models_root = temp.path().join("data/models");
+        let config_dir = temp.path().join("config");
+        let v1 = zonos3_package(&base, "1");
+        let v2 = zonos3_package(&base, "2");
+        install_zonos3(&models_root, &config_dir, &v1)
+            .await
+            .unwrap();
+
+        // A consumer holding the backbone without share modes models "the
+        // file is in use": Windows refuses the backup rename and the install
+        // must abort without corrupting anything.
+        let backbone_path = models_root
+            .join("zonos3")
+            .join("zonos3-mini")
+            .join("backbone/backbone-ptq.gguf");
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&backbone_path)
+            .unwrap();
+
+        let result = install_zonos3(&models_root, &config_dir, &v2).await;
+        server.abort();
+
+        assert!(result.is_err());
+        drop(held);
+        assert_eq!(std::fs::read(&backbone_path).unwrap(), ZONOS3_BACKBONE_V1);
+        let metadata = read_metadata(&metadata_path_for(&config_dir)).unwrap();
+        assert_eq!(metadata.installed[0].version, "1");
+        assert_eq!(
+            metadata.installed[0].files_sha256,
+            Some(package_files_sha256(&v1))
+        );
+        let staging = models_root.join(STAGING_SUBDIR);
+        assert!(
+            staging
+                .read_dir()
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+                == 0,
+            "staging must be cleaned after the aborted install"
+        );
+    }
+
+    #[test]
+    fn zonos3_manual_kit_detected_by_marker_and_paths_follow_category_rules() {
+        let temp = TestDir::new("zonos3-marker");
+        let data_root = temp.path().join("data");
+        let kit_root = data_root.join("models/zonos3/zonos3-mini");
+
+        let mut manual = package(
+            crate::tts::zonos3::models::PACKAGE_ID,
+            ModelCategory::Zonos3,
+            Vec::new(),
+        );
+        manual.available = false;
+        manual.unavailable_reason = Some("manual kit only".to_string());
+        let manual_catalog = catalog(vec![manual]);
+
+        // Without the marker the hand-copied kit is not detected.
+        std::fs::create_dir_all(&kit_root).unwrap();
+        let detection =
+            detect_installed_packages(&manual_catalog, std::slice::from_ref(&data_root), &[]);
+        assert!(detection.installed.is_empty());
+
+        // A non-empty zonos3.json marker makes it appear (contract Q2).
+        std::fs::write(
+            kit_root.join(crate::tts::zonos3::models::MARKER_FILE_NAME),
+            b"{}",
+        )
+        .unwrap();
+        let detection =
+            detect_installed_packages(&manual_catalog, std::slice::from_ref(&data_root), &[]);
+        assert_eq!(detection.installed, vec!["zonos3-mini".to_string()]);
+
+        // Catalog paths must start with the zonos3 category…
+        assert!(validate_catalog_file_path(
+            ModelCategory::Zonos3,
+            "zonos3/zonos3-mini/backbone/backbone-ptq.gguf"
+        )
+        .is_ok());
+        // …and foreign categories are rejected for zonos3 packages.
+        assert!(validate_catalog_file_path(ModelCategory::Zonos3, "pocket/kit/x.gguf").is_err());
+
+        // Identical bytes may be shared across zonos3 packages; conflicting
+        // bytes at the same path stay forbidden (backbone swap rule).
+        let shared = file_with_content("zonos3/zonos3-mini/codec/zac-keep2.gguf", "same");
+        let ok = catalog(vec![
+            package("zonos3-mini", ModelCategory::Zonos3, vec![shared.clone()]),
+            package("zonos3-mini-r64", ModelCategory::Zonos3, vec![shared]),
+        ]);
+        validate_catalog(&ok).unwrap();
+        let conflict = catalog(vec![
+            package(
+                "zonos3-mini",
+                ModelCategory::Zonos3,
+                vec![file_with_content(
+                    "zonos3/zonos3-mini/codec/zac-keep2.gguf",
+                    "one",
+                )],
+            ),
+            package(
+                "zonos3-mini-r64",
+                ModelCategory::Zonos3,
+                vec![file_with_content(
+                    "zonos3/zonos3-mini/codec/zac-keep2.gguf",
+                    "two",
+                )],
+            ),
+        ]);
+        assert!(validate_catalog(&conflict).is_err());
     }
 }

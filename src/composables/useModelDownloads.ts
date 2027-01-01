@@ -12,7 +12,11 @@ export const MODEL_DOWNLOADS_REFRESH_CATALOG_COMMAND = 'model_downloads_refresh_
 export const MODEL_DOWNLOADS_OPEN_FOLDER_COMMAND = 'model_downloads_open_folder'
 export const MODEL_DOWNLOADS_PROGRESS_EVENT = 'model-downloads-progress'
 
-export const MODEL_CATEGORIES = ['ruaccent', 'ocr', 'pocket'] as const
+// Mirrors the backend `ModelCategory` of `src-tauri/src/model_downloads.rs`
+// (v1 contract). `zonos3` catalog entries are parsed so a mixed catalog never
+// breaks the whole page; the ZONOS3 install itself is owned by the dedicated
+// `Zonos3Models` section, so no catalog group renders for it yet.
+export const MODEL_CATEGORIES = ['ruaccent', 'ocr', 'pocket', 'zonos3'] as const
 export type ModelCategory = (typeof MODEL_CATEGORIES)[number]
 
 export interface ModelCatalogFileDto {
@@ -275,6 +279,13 @@ export function convertModelDownloadProgress(raw: unknown): ModelDownloadProgres
 
 type StatusLoadOutcome = 'applied' | 'superseded' | 'failed'
 
+// Install/Cancel state is shared by every useModelDownloads() instance so the
+// window keeps exactly one active install across sections: the catalog rows in
+// SettingsModels and the standalone ZONOS3 section disable each other's
+// download buttons through their own `installLocked` computed.
+const sharedPendingInstall = ref<Record<string, boolean>>({})
+const sharedPendingCancel = ref<Record<string, boolean>>({})
+
 export function useModelDownloads() {
   const status = ref<ModelDownloadsStatusDto>({
     catalog: null,
@@ -288,8 +299,8 @@ export function useModelDownloads() {
   const statusError = ref(false)
   const progressByPackage = ref<Record<string, ModelDownloadProgressDto>>({})
   const errorByPackage = ref<Record<string, string>>({})
-  const pendingInstall = ref<Record<string, boolean>>({})
-  const pendingCancel = ref<Record<string, boolean>>({})
+  const pendingInstall = sharedPendingInstall
+  const pendingCancel = sharedPendingCancel
   const catalogRefreshPending = ref(false)
   const folderPending = ref(false)
 

@@ -72,7 +72,7 @@ type Panel = 'input' | 'tts' | 'audio' | 'preprocessor' | 'webview' | 'twitch' |
 const currentPanel = ref<Panel>('input')
 
 const inputPanelRef = ref<InstanceType<typeof InputPanel> | null>(null)
-const settingsPanelRef = ref<{ openModels: (category: ModelCategory) => void; openGeneralUpdates: () => Promise<void> } | null>(null)
+const settingsPanelRef = ref<{ openModels: (category: ModelCategory) => void; openZonos3: () => void; openGeneralUpdates: () => Promise<void> } | null>(null)
 
 const { showWarning, showError } = useErrorHandler()
 
@@ -231,6 +231,13 @@ async function openOcrModelManagement() {
   currentPanel.value = 'settings'
   await nextTick()
   settingsPanelRef.value?.openModels('ocr')
+}
+
+/** «Открыть установку» карточки ZONOS3: Settings → Models on the kit section. */
+async function openZonos3ModelManagement() {
+  currentPanel.value = 'settings'
+  await nextTick()
+  settingsPanelRef.value?.openZonos3()
 }
 
 function cancelCaptureForPointer(event: MouseEvent) {
@@ -768,7 +775,7 @@ onUnmounted(() => {
 
         <main class="main-content" :class="{ 'minimal-content': isMinimalMode, 'mono-content': isMono, 'input-content': currentPanel === 'input', 'tts-content': currentPanel === 'tts' }">
           <InputPanel ref="inputPanelRef" v-show="currentPanel === 'input'" @capture-input-request="currentPanel = 'input'" />
-          <TtsPanel v-show="currentPanel === 'tts'" />
+          <TtsPanel v-show="currentPanel === 'tts'" @open-install="openZonos3ModelManagement" />
           <AudioPanel v-show="currentPanel === 'audio'" />
           <PreprocessorPanel v-show="currentPanel === 'preprocessor'" />
           <WebViewPanel v-show="currentPanel === 'webview'" />

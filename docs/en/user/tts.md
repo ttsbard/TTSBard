@@ -2,6 +2,8 @@
 
 # TTS providers
 
+[ZONOS3-Mini](zonos3.md) — install the preview model and clone a voice.
+
 Open **TTS**. The `⋯` menu shows or hides provider cards and models; the active
 provider always remains visible. Hiding a card retains its settings. Expand a
 card, fill in the fields, save, then select it with its provider switch.

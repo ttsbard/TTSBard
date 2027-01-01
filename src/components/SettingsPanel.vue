@@ -38,7 +38,7 @@ const tabDefinitions: TabDefinition[] = [
 
 const activeTab = ref<TabType>('general')
 const tabsElement = ref<HTMLElement | null>(null)
-const modelsPanelRef = ref<{ focusCategory: (category: ModelCategory) => void } | null>(null)
+const modelsPanelRef = ref<{ focusCategory: (category: ModelCategory) => void; focusZonos3: () => void } | null>(null)
 const generalPanelRef = ref<{ revealUpdates: () => Promise<void> } | null>(null)
 // 1 is the safe initial layout while the panel is hidden: once the tablist has
 // a measurable width, the observer chooses 6 (single row), 3 (preferred 3+3),
@@ -143,6 +143,17 @@ async function openModels(category: ModelCategory): Promise<void> {
 }
 
 /**
+ * Open the ZONOS3 kit section («Открыть установку» on the TTS card): the
+ * models tab is activated and the focusable anchor of the standalone section
+ * receives focus, mirroring `openModels`.
+ */
+async function openZonos3(): Promise<void> {
+  activeTab.value = 'models'
+  await nextTick()
+  modelsPanelRef.value?.focusZonos3()
+}
+
+/**
  * Open «Настройки → Общие» on the updates card (update banner «Подробнее»):
  * the general tab is already the default, but an explicit switch also covers
  * a later visit from another tab. The card scrolls itself into view.
@@ -153,7 +164,7 @@ async function openGeneralUpdates(): Promise<void> {
   await generalPanelRef.value?.revealUpdates()
 }
 
-defineExpose({ openModels, openGeneralUpdates })
+defineExpose({ openModels, openZonos3, openGeneralUpdates })
 
 // Explicit notification severity. Legacy children that emit a message without a
 // severity render as neutral info; severity is never inferred from translated

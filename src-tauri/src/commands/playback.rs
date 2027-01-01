@@ -479,6 +479,40 @@ pub async fn preview_audio_file(
     enhance_atten_db: f32,
     dsp_settings: Option<crate::config::DspSettings>,
 ) -> Result<(), String> {
+    let file_data =
+        std::fs::read(&file_path).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
+    preview_bytes_with_effects(
+        file_data,
+        speaker_device,
+        speaker_volume,
+        voice_transform_enabled,
+        pitch,
+        speed,
+        volume,
+        enhance_enabled,
+        enhance_atten_db,
+        dsp_settings,
+    )
+    .await
+}
+
+/// Shared preview pipeline over in-memory audio bytes: the same effect
+/// chain, stop-flag handling and playback as [`preview_audio_file`], used by
+/// the file preview and the ZONOS3 voice prelisten (`preview_zonos3_voice`
+/// reads the stored sample by ID — the frontend never receives a path).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn preview_bytes_with_effects(
+    file_data: Vec<u8>,
+    speaker_device: Option<String>,
+    speaker_volume: u8,
+    voice_transform_enabled: bool,
+    pitch: i16,
+    speed: i16,
+    volume: i16,
+    enhance_enabled: bool,
+    enhance_atten_db: f32,
+    dsp_settings: Option<crate::config::DspSettings>,
+) -> Result<(), String> {
     let speaker_volume = speaker_volume.clamp(0, 100);
     let pitch = pitch.clamp(-100, 100);
     let speed = speed.clamp(-100, 100);
@@ -510,9 +544,6 @@ pub async fn preview_audio_file(
     }
 
     tauri::async_runtime::spawn_blocking(move || {
-        let file_data =
-            std::fs::read(&file_path).map_err(|e| format!("Не удалось прочитать файл: {}", e))?;
-
         let voice_pitch = if voice_transform_enabled { pitch } else { 0 };
         let voice_speed = if voice_transform_enabled { speed } else { 0 };
         let voice_volume = if voice_transform_enabled { volume } else { 100 };

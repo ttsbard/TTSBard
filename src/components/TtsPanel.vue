@@ -30,6 +30,7 @@ import TtsPiperCard from './tts/TtsPiperCard.vue';
 import TtsOpenAICard from './tts/TtsOpenAICard.vue';
 import TtsFishAudioCard from './tts/TtsFishAudioCard.vue';
 import TtsElevenLabsCard from './tts/TtsElevenLabsCard.vue';
+import TtsZonos3Card from './tts/TtsZonos3Card.vue';
 import TtsFallbackForm from './tts/TtsFallbackForm.vue';
 import {
   BUILTIN_PROVIDER_ID_BY_TYPE,
@@ -57,6 +58,11 @@ interface TtsProviderState {
   configured: boolean;
   expanded: boolean;
 }
+
+// The ZONOS3 card's «Открыть установку» asks the app shell to open
+// Settings → Models (ROADMAP-155). TtsPanel only re-emits the intent; the
+// panel switch lives in App.vue (the integration-owner wiring).
+const emit = defineEmits<{ 'open-install': [] }>();
 
 // State
 const { showError: showGlobalError } = useErrorHandler();
@@ -207,6 +213,11 @@ watch(fallbackCatalogSignature, () => {
 // only the persisted active ID is owned by this panel.
 const activePocketId = ref<string | null>(null);
 
+// ZONOS3 active concrete provider (`local-zonos3:<package_id>`), same
+// ownership as the Pocket ID: the card owns the snapshot, the panel keeps the
+// persisted active ID.
+const activeZonos3Id = ref<string | null>(null);
+
 // Provider visibility
 const visibilityOpen = ref(false);
 const visibilityButtonRef = ref<HTMLButtonElement | null>(null);
@@ -276,7 +287,9 @@ const localVisible = computed(() => visibleIds.value.includes(BUILTIN_PROVIDER_I
 const piperVisible = computed(() => visibleIds.value.includes(PIPER_VISIBILITY_ID));
 
 // Visibility entry controlled by each fallback card: Piper and Pocket share
-// one checkbox per engine, and the local card's entry is `local-http`.
+// one checkbox per engine, and the local card's entry is `local-http`. Zonos3
+// has no `⋯` entry (its card is always visible), so the record value is a
+// sentinel that never matches a menu checkbox and never pins anything.
 const VISIBILITY_ID_BY_FALLBACK_CARD: Record<TtsFallbackCardId, string> = {
   silero: BUILTIN_PROVIDER_ID_BY_TYPE.silero,
   openai: BUILTIN_PROVIDER_ID_BY_TYPE.openai,
@@ -285,6 +298,7 @@ const VISIBILITY_ID_BY_FALLBACK_CARD: Record<TtsFallbackCardId, string> = {
   local: BUILTIN_PROVIDER_ID_BY_TYPE.local,
   pocket: POCKET_VISIBILITY_ID,
   piper: PIPER_VISIBILITY_ID,
+  zonos3: 'zonos3',
 };
 
 // The card of the assigned reserve (fallback enabled with a known provider),
@@ -724,6 +738,7 @@ async function setActiveProvider(provider: TtsProviderType) {
     activeProvider.value = provider;
     activePiperId.value = null;
     activePocketId.value = null;
+    activeZonos3Id.value = null;
     activeProviderId.value = BUILTIN_PROVIDER_ID_BY_TYPE[provider];
     await reloadSettings();
   } catch (error) {
@@ -742,6 +757,7 @@ async function selectPiperProvider(id: string) {
     activeProvider.value = null;
     activePiperId.value = id;
     activePocketId.value = null;
+    activeZonos3Id.value = null;
     activeProviderId.value = id;
     showSuccess(t('tts.model.loaded'));
   } catch (error) {
@@ -759,6 +775,18 @@ async function handlePocketActivated(id: string) {
   activeProvider.value = null;
   activePiperId.value = null;
   activePocketId.value = id;
+  activeZonos3Id.value = null;
+  activeProviderId.value = id;
+  await reloadSettings();
+}
+
+// Same ownership as the Pocket card: the card runs select_tts_provider_by_id
+// itself and reports the activated registry ID after success.
+async function handleZonos3Activated(id: string) {
+  activeProvider.value = null;
+  activePiperId.value = null;
+  activePocketId.value = null;
+  activeZonos3Id.value = id;
   activeProviderId.value = id;
   await reloadSettings();
 }
@@ -939,8 +967,10 @@ watch(ttsSettings, (newSettings) => {
     piperProviders.value = newSettings.providers.filter(p => p.kind === 'piper');
     const activePiper = newSettings.providers.find(p => p.kind === 'piper' && p.active);
     const activePocket = newSettings.providers.find(p => p.kind === 'pocket' && p.active);
+    const activeZonos3 = newSettings.providers.find(p => p.kind === 'zonos3' && p.active);
     activePiperId.value = activePiper?.id ?? null;
     activePocketId.value = activePocket?.id ?? null;
+    activeZonos3Id.value = activeZonos3?.id ?? null;
   }
 
   if (activePocketId.value) {
@@ -950,6 +980,10 @@ watch(ttsSettings, (newSettings) => {
   } else if (activePiperId.value) {
     activeProvider.value = null;
     activeProviderId.value = activePiperId.value;
+  } else if (activeZonos3Id.value) {
+    activeProvider.value = null;
+    activePiperId.value = null;
+    activeProviderId.value = activeZonos3Id.value;
   } else if (newSettings.provider) {
     debugLog('[TTS] Setting activeProvider to:', newSettings.provider);
     activeProvider.value = newSettings.provider;
@@ -1371,6 +1405,30 @@ function dismissStatus() {
           >{{ t('tts.fallback.badge') }}</span>
           <span
             v-else-if="isFallbackConfiguredCard('piper')"
+            class="fallback-badge fallback-badge--idle"
+          >{{ t('tts.fallback.badge') }}</span>
+        </div>
+
+        <!-- ZONOS3 local voice cloning (ROADMAP-155). The card is the entry
+             point for installation as well, so it renders in every state of
+             the kit and has no `⋯` visibility entry. -->
+        <div
+          class="provider-slot"
+          :class="providerSlotClass('zonos3')"
+        >
+          <TtsZonos3Card
+            :active-provider-id="activeProviderId"
+            :speaker-device="speakerDevice"
+            :speaker-volume="speakerVolume"
+            @activate="handleZonos3Activated"
+            @open-install="emit('open-install')"
+          />
+          <span
+            v-if="isFallbackActiveCard('zonos3')"
+            class="fallback-badge"
+          >{{ t('tts.fallback.badge') }}</span>
+          <span
+            v-else-if="isFallbackConfiguredCard('zonos3')"
             class="fallback-badge fallback-badge--idle"
           >{{ t('tts.fallback.badge') }}</span>
         </div>

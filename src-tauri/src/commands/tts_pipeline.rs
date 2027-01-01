@@ -188,6 +188,10 @@ async fn synthesize_classified(
 ///
 /// Silero consumes `+` markers; Piper/eSpeak consumes U+0301 after the
 /// stressed vowel; OpenAI/Fish/Local receive plain text.
+///
+/// ZONOS3 receives plain text: its own preparation layer (014) parses
+/// markers internally, and the shared pipeline has already stripped them by
+/// the time the provider boundary is crossed.
 fn provider_to_stress_adapter(provider: &TtsProvider) -> ProviderStressAdapter {
     match provider {
         TtsProvider::Silero(_) => ProviderStressAdapter::Silero,
@@ -199,7 +203,8 @@ fn provider_to_stress_adapter(provider: &TtsProvider) -> ProviderStressAdapter {
         | TtsProvider::Fish(_)
         | TtsProvider::Local(_)
         | TtsProvider::ElevenLabs(_)
-        | TtsProvider::Pocket(_) => ProviderStressAdapter::PlainText,
+        | TtsProvider::Pocket(_)
+        | TtsProvider::Zonos3(_) => ProviderStressAdapter::PlainText,
     }
 }
 

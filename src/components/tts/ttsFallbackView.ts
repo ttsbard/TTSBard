@@ -11,6 +11,7 @@ export type TtsFallbackCardId =
   | 'local'
   | 'pocket'
   | 'piper'
+  | 'zonos3'
 
 const CARD_ID_BY_BUILTIN_PROVIDER: Record<string, TtsFallbackCardId> = {
   [BUILTIN_PROVIDER_ID_BY_TYPE.silero]: 'silero',
@@ -22,8 +23,9 @@ const CARD_ID_BY_BUILTIN_PROVIDER: Record<string, TtsFallbackCardId> = {
 
 /**
  * Map a concrete provider ID (the active fallback) to its TtsPanel card.
- * Piper models share the `local-piper:` prefix and Pocket models the
- * `local-pocket:` prefix; unknown IDs resolve through the candidate kind.
+ * Piper models share the `local-piper:` prefix, Pocket models the
+ * `local-pocket:` prefix and Zonos3 kits the `local-zonos3:` prefix; unknown
+ * IDs resolve through the candidate kind.
  */
 export function fallbackCardIdForProvider(
   providerId: string,
@@ -33,6 +35,7 @@ export function fallbackCardIdForProvider(
   if (builtin) return builtin
   if (providerId.startsWith('local-pocket:')) return 'pocket'
   if (providerId.startsWith('local-piper:')) return 'piper'
+  if (providerId.startsWith('local-zonos3:')) return 'zonos3'
   const kind = candidates.find(candidate => candidate.id === providerId)?.kind ?? ''
   if (kind.includes('pocket')) return 'pocket'
   if (kind.includes('piper')) return 'piper'
@@ -58,6 +61,7 @@ export function primaryKindForProviderId(providerId: string | null | undefined):
   if (builtin) return builtin
   if (providerId.startsWith('local-piper:')) return 'piper'
   if (providerId.startsWith('local-pocket:')) return 'pocket'
+  if (providerId.startsWith('local-zonos3:')) return 'zonos3'
   return null
 }
 
@@ -78,7 +82,8 @@ export function candidateDisplayVoice(candidate: TtsFallbackCandidateDto): strin
 /**
  * Engine title prefixed to concrete Piper and Pocket model labels
  * (ROADMAP-147 stage 4), e.g. «Piper — ru_RU-leonid-medium». Kind matching
- * mirrors `fallbackCardIdForProvider`.
+ * mirrors `fallbackCardIdForProvider`. Zonos3 kits stay unprefixed: the kit
+ * display name («ZONOS3-Mini») is already engine-specific.
  */
 export function candidateEngineLabel(candidate: TtsFallbackCandidateDto): string | null {
   if (candidate.kind.includes('piper')) return t('tts.piper.title')

@@ -11,6 +11,28 @@ Workflow ищет `libclang.dll` в каталогах LLVM и Visual Studio, з
 `LIBCLANG_PATH` и останавливает сборку, если библиотека отсутствует. Состав
 образа можно сверить со [списком ПО Windows runner](https://github.com/actions/runner-images/blob/main/images/windows/Windows2022-Readme.md#installed-software).
 
+## Сборка прототипа ZONOS3
+
+Для ручного запуска выберите **Actions → Build and Release → Run workflow**
+и ветку `prototype/zonos3`. Номер берётся из `package.json` этой ветки.
+После успешной сборки скачайте `app-windows-x86_64-pc-windows-msvc` в разделе
+Artifacts нужного запуска. Вручную запущенный workflow не публикует релиз.
+Веса устанавливаются отдельно по [инструкции](../ru/user/zonos3.md).
+
+Cargo получает Rust-привязки из [zonos3-rs v0.2.0](https://github.com/ttsbard/zonos3-rs/tree/v0.2.0).
+Исходники C++ и нормализатора в этом теге отсутствуют. На Windows перед
+первой сборкой в текущем сеансе PowerShell выполните из корня проекта
+
+```powershell
+.\scripts\prepare-zonos3.ps1
+.\scripts\build.ps1 -Mode debug
+```
+
+Скрипт подготовки скачивает закреплённые версии ядра, подмодулей и патчей,
+задаёт `ZONOS3_UPSTREAM` в текущем процессе и передаёт переменную следующим
+шагам GitHub Actions. Для короткого пути можно указать `-Destination C:\zt`.
+При обновлении привязок сверяйте ревизии в скрипте с `Cargo.lock`.
+
 ## Релизный запуск
 
 Workflow запускается при push числового тега в формате `X.Y.Z` и вручную через

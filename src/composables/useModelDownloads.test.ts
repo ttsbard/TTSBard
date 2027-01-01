@@ -362,3 +362,119 @@ describe('catalog refresh status race', () => {
     }
   })
 })
+
+// Task-015 addendum regressions (ROADMAP-155): the frontend catalog parser
+// must accept the backend `ModelCategory::Zonos3` ("zonos3", added by task
+// 005) so a mixed catalog never breaks the whole models page, while unknown
+// categories stay rejected. Pure converter checks — no IPC.
+function zonos3Package(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    id: 'zonos3-mini',
+    category: 'zonos3',
+    name: 'ZONOS3-Mini',
+    version: 'r1',
+    available: true,
+    files: [
+      {
+        path: 'zonos3/zonos3-mini/backbone-ptq.gguf',
+        url: 'https://example.com/zonos3/backbone-ptq.gguf',
+        content: null,
+        sha256: 'a'.repeat(64),
+        size_bytes: 2_300_000_000,
+      },
+    ],
+    ...overrides,
+  }
+}
+
+function mixedStatusPayload(packages: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}) {
+  return {
+    catalog: {
+      schema_version: 1,
+      published_at: '2026-12-31',
+      packages,
+    },
+    catalog_download: null,
+    metadata: { schema_version: 1, catalog_source_url: null, installed: [] },
+    installed_package_ids: [],
+    outdated_package_ids: [],
+    ...extra,
+  }
+}
+
+describe('convertModelDownloadsStatus with a zonos3 category (task-015 addendum)', () => {
+  it('parses a mixed catalog with ruaccent, ocr, pocket and zonos3 packages', () => {
+    const converted = convertModelDownloadsStatus(
+      mixedStatusPayload([
+        zonos3Package({ id: 'ruaccent-tiny', category: 'ruaccent', files: [
+          {
+            path: 'ruaccent/ruaccent-tiny/model.onnx',
+            url: 'https://example.com/ruaccent.onnx',
+            content: null,
+            sha256: 'b'.repeat(64),
+            size_bytes: 1,
+          },
+        ] }),
+        zonos3Package({ id: 'eslav-ppocrv5', category: 'ocr', files: [
+          {
+            path: 'ocr/eslav-ppocrv5/det.onnx',
+            url: 'https://example.com/det.onnx',
+            content: null,
+            sha256: 'c'.repeat(64),
+            size_bytes: 2,
+          },
+        ] }),
+        zonos3Package({ id: 'kyutai-en-full', category: 'pocket', available: false, files: [] }),
+        zonos3Package(),
+      ]),
+    )
+
+    expect(converted).not.toBeNull()
+    const categories = converted!.catalog!.packages.map((pkg) => pkg.category)
+    expect(categories).toEqual(['ruaccent', 'ocr', 'pocket', 'zonos3'])
+    const zonos3 = converted!.catalog!.packages.find((pkg) => pkg.category === 'zonos3')!
+    expect(zonos3.id).toBe('zonos3-mini')
+    expect(zonos3.files[0].path).toBe('zonos3/zonos3-mini/backbone-ptq.gguf')
+  })
+
+  it('keeps zonos3 install bookkeeping consistent with the rest of the catalog', () => {
+    const converted = convertModelDownloadsStatus(
+      mixedStatusPayload([zonos3Package()], {
+        installed_package_ids: ['zonos3-mini'],
+        outdated_package_ids: ['zonos3-mini'],
+        metadata: {
+          schema_version: 1,
+          catalog_source_url: null,
+          installed: [
+            { id: 'zonos3-mini', version: 'r1', installed_at: '2026-12-31T00:00:00Z' },
+          ],
+        },
+      }),
+    )
+
+    expect(converted).not.toBeNull()
+    expect(converted!.installed_package_ids).toEqual(['zonos3-mini'])
+    expect(converted!.outdated_package_ids).toEqual(['zonos3-mini'])
+    expect(converted!.metadata.installed[0].id).toBe('zonos3-mini')
+  })
+
+  it('still rejects an unknown category instead of rendering a partially trusted list', () => {
+    expect(convertModelDownloadsStatus(
+      mixedStatusPayload([zonos3Package({ id: 'mystery', category: 'fridge' })]),
+    )).toBeNull()
+  })
+
+  it('still rejects a zonos3 package whose files escape the category prefix', () => {
+    expect(convertModelDownloadsStatus(
+      mixedStatusPayload([zonos3Package({ files: [
+        {
+          path: 'ocr/zonos3-mini/backbone-ptq.gguf',
+          url: 'https://example.com/zonos3/backbone-ptq.gguf',
+          content: null,
+          sha256: 'a'.repeat(64),
+          size_bytes: 2_300_000_000,
+        },
+      ] })]),
+    )).toBeNull()
+  })
+})

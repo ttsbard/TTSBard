@@ -665,6 +665,10 @@ impl From<TtsSettingsDto> for TtsSettings {
             // DTO (dedicated fallback commands own it); this DTO round-trip
             // conversion (used by tests) keeps the default.
             fallback: crate::config::settings::TtsFallbackSettings::default(),
+            // ROADMAP-155: the zonos3 section is not part of the settings
+            // DTO either (`zonos3_status` owns it); the round-trip keeps the
+            // default, mirroring the fallback section above.
+            zonos3: crate::config::settings::Zonos3Settings::default(),
         }
     }
 }
