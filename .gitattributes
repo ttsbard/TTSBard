@@ -3,3 +3,8 @@
 # and break fixture-parity tests locally.
 scripts/contract-fixtures/** text eol=lf
 scripts/settings-fixtures/**   text eol=lf
+
+# The local zonos3 patch is applied verbatim by git apply in prepare-zonos3.ps1:
+# LF keeps autocrlf on Actions checkouts from corrupting it with CRLF, and
+# -blank-at-eol keeps blank unified-diff context lines out of git diff --check.
+scripts/zonos3-avx2.patch text eol=lf whitespace=-blank-at-eol

@@ -1,0 +1,54 @@
+diff --git a/servers/ggml/CMakeLists.txt b/servers/ggml/CMakeLists.txt
+index ec4212b9..afff2fe8 100644
+--- a/servers/ggml/CMakeLists.txt
++++ b/servers/ggml/CMakeLists.txt
+@@ -1,6 +1,25 @@
+ cmake_minimum_required(VERSION 3.18)
+ project(zonos3-cpp C CXX)
+ 
++# --- app-tts-v2 (scripts/zonos3-avx2.patch): the CI artifact crashed with
++# 0xc000001d (STATUS_ILLEGAL_INSTRUCTION) on hosts without AVX512: GGML_NATIVE
++# builds for the configure host, so the artifact inherited the builder's ISA.
++# For MSVC x64 pin the CPU ISA to the portable AVX2 baseline before
++# add_subdirectory(ggml); CACHE FORCE also wins over any -DGGML_* overrides. ---
++if (MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
++    set(GGML_NATIVE      OFF CACHE BOOL "" FORCE)
++    set(GGML_AVX2        ON  CACHE BOOL "" FORCE)
++    set(GGML_AVX         ON  CACHE BOOL "" FORCE)
++    set(GGML_AVX512      OFF CACHE BOOL "" FORCE)
++    set(GGML_AVX512_VBMI OFF CACHE BOOL "" FORCE)
++    set(GGML_AVX512_VNNI OFF CACHE BOOL "" FORCE)
++    set(GGML_AVX512_BF16 OFF CACHE BOOL "" FORCE)
++    set(GGML_AVX_VNNI    OFF CACHE BOOL "" FORCE)
++    set(GGML_AMX_TILE    OFF CACHE BOOL "" FORCE)
++    set(GGML_AMX_INT8    OFF CACHE BOOL "" FORCE)
++    set(GGML_AMX_BF16    OFF CACHE BOOL "" FORCE)
++endif()
++
+ set(CMAKE_C_STANDARD 11)
+ set(CMAKE_CXX_STANDARD 17)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+@@ -65,6 +84,23 @@ set(GGML_BUILD_TESTS    OFF CACHE BOOL "" FORCE)
+ set(GGML_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+ add_subdirectory(ggml)
+ 
++# --- app-tts-v2 (scripts/zonos3-avx2.patch): configure-time guard. Verify the
++# effective ISA flags ggml-cpu ended up with (its target_compile_options, the
++# legacy COMPILE_FLAGS property and the global C/CXX flag strings) and abort
++# the configure step if any AVX512 flag sneaks past the options above. ---
++if (TARGET ggml-cpu)
++    get_target_property(_zonos3_cpu_opts ggml-cpu COMPILE_OPTIONS)
++    get_target_property(_zonos3_cpu_legacy ggml-cpu COMPILE_FLAGS)
++    set(_zonos3_cpu_all "${_zonos3_cpu_opts} ${_zonos3_cpu_legacy} ${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS}")
++    string(TOUPPER "${_zonos3_cpu_all}" _zonos3_cpu_all)
++    if (_zonos3_cpu_all MATCHES "AVX512")
++        message(FATAL_ERROR
++            "zonos3-avx2: ggml-cpu carries AVX512 flags, the artifact must stay AVX512-free: "
++            "${_zonos3_cpu_opts} ${_zonos3_cpu_legacy} ${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS}")
++    endif()
++    message(STATUS "zonos3-avx2: ggml-cpu ISA flags are AVX512-free (MSVC x64 pinned to AVX2)")
++endif()
++
+ # The CPU ZAC calls Accelerate's sgemm directly (src/zac.cpp) so each conv accumulates its taps,
+ # bias and residual into one output buffer. Every target compiling zac.cpp uses zonos3_use_zac().
+ if (APPLE)

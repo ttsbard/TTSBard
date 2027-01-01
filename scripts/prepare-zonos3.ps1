@@ -9,6 +9,12 @@
 #   - patches 0002, 0003, 0004 applied to the core from the patch repo;
 #     order matters (0004 sits on context created by 0002), 0001 is
 #     intentionally not applied
+#   - the app-local scripts/zonos3-avx2.patch applied after them: for MSVC x64
+#     it pins ggml-cpu to the AVX2 baseline (GGML_NATIVE OFF, AVX2/AVX ON,
+#     AVX512 + variants, AVX_VNNI and AMX OFF) and fails configure if AVX512
+#     flags remain - the CI artifact crashed with 0xc000001d (illegal
+#     instruction) on hosts without AVX512 while GGML_NATIVE built for the
+#     configure host
 #
 # The script never deletes anything and is safe to re-run: already prepared
 # repos are reused (fetch is skipped when the pinned SHA is already checked
@@ -16,6 +22,11 @@
 # state in a temporary index and comparing the working tree against it, so a
 # partially patched tree resumes at the first unapplied patch). Every git
 # call runs with -c core.autocrlf=false; any git failure aborts the script.
+#
+# The core is prepared in <Destination>\ZONOS3-Mini-avx2: the -avx2 suffix
+# moves with the patch set, so trees prepared by older script revisions are
+# left intact and the changed ZONOS3_UPSTREAM value triggers the zonos3-sys
+# rebuild (it declares cargo:rerun-if-env-changed=ZONOS3_UPSTREAM).
 #
 # Sets $env:ZONOS3_UPSTREAM to the prepared <core>/servers/ggml directory and,
 # when running on GitHub Actions, appends it to $env:GITHUB_ENV. Outside of
@@ -40,6 +51,11 @@ $PatchFiles = @(
     '0002-retake-an-ending-left-unread.patch'
     '0003-textnorm-staticlib-artifact-path.patch'
     '0004-engine-options.patch'
+)
+# App-local patches, resolved relative to this script and applied after the
+# patch-repo ones (their context assumes the tree left behind by 0004).
+$LocalPatchFiles = @(
+    'zonos3-avx2.patch'
 )
 $SubmodulePaths = @('servers/ggml/ggml', 'third_party/zyphra-textnorm')
 
@@ -152,7 +168,9 @@ function Test-UpstreamAlreadyPatched {
 
 $Destination = [System.IO.Path]::GetFullPath($Destination)
 $patchDir = Join-Path $Destination 'zonos3-rs'
-$coreDir = Join-Path $Destination 'ZONOS3-Mini'
+# -avx2 suffix: moves with the patch set below, so a patch-set change never
+# reuses an old tree (see the header comment).
+$coreDir = Join-Path $Destination 'ZONOS3-Mini-avx2'
 Write-Host "Preparing the pinned ZONOS3 upstream in '$Destination'"
 
 Assert-PinnedRepo -Path $patchDir -RemoteUrl $PatchRepoUrl -PinnedSha $PatchRepoSha -Name 'zonos3-rs (patches)'
@@ -163,24 +181,36 @@ $submoduleArgs = @('submodule', 'update', '--init', '--quiet', '--depth', '1') +
 Invoke-Git $coreDir $submoduleArgs 'init ZONOS3-Mini submodules'
 
 # Resolve the patch files up front; the whole-tree check needs them too.
+# $patchNames stays index-aligned with $patchPaths so the apply loop and the
+# messages can use the patch name regardless of where a patch comes from.
 $patchPaths = @()
+$patchNames = @()
 foreach ($patchName in $PatchFiles) {
     $patchPath = Join-Path $patchDir (Join-Path 'patches' $patchName)
     if (-not (Test-Path $patchPath -PathType Leaf)) {
         throw "patch file not found after checkout: $patchPath"
     }
     $patchPaths += $patchPath
+    $patchNames += $patchName
+}
+foreach ($patchName in $LocalPatchFiles) {
+    $patchPath = Join-Path $PSScriptRoot $patchName
+    if (-not (Test-Path $patchPath -PathType Leaf)) {
+        throw "local patch file not found: $patchPath"
+    }
+    $patchPaths += $patchPath
+    $patchNames += $patchName
 }
 
 # Apply the patches exactly as the guide does. A tree that already carries
 # them (re-run) passes the whole-tree check and skips the cycle; anything
 # else falls through to plain sequential application.
 if (Test-UpstreamAlreadyPatched -Repository $coreDir -PatchPaths $patchPaths) {
-    Write-Host "patches 0002-0004 are already fully applied (working tree matches the expected index); skipping the patch cycle"
+    Write-Host "patches $($patchNames -join ', ') are already fully applied (working tree matches the expected index); skipping the patch cycle"
 }
 else {
-    for ($i = 0; $i -lt $PatchFiles.Count; $i++) {
-        $patchName = $PatchFiles[$i]
+    for ($i = 0; $i -lt $patchNames.Count; $i++) {
+        $patchName = $patchNames[$i]
         $patchPath = $patchPaths[$i]
         if (Test-Git $coreDir @('apply', '--check', '--reverse', $patchPath)) {
             Write-Host "patch $patchName is already applied; skipping"
